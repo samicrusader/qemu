@@ -12,11 +12,14 @@
  *   move X Y\n     finger moved while down (clamped to the panel)
  *   up\n           finger lifted
  *
- * X/Y are pixels inside the panel region of the guest screen (x/y/width/
- * height properties; the EASyCAP draws its 320x240 UI at +0+0).  Presses
- * outside the region are ignored.  The device registers an absolute pointer
- * handler and activates it, so the UI shows the host cursor ungrabbed and
- * the guest's own mouse never moves: the panel behaves like a touchscreen.
+ * X/Y are pixels inside the panel region (x/y/width/height properties) of
+ * the console the pointer is on; the EASyCAP draws its 320x240 UI at +0+0.
+ * Presses outside the region are ignored.  The device registers an absolute
+ * pointer handler and activates it, so the guest's own mouse never moves.
+ * With display=<id> the handler is bound to that device's console only (a
+ * display-crop of the panel, say): the panel becomes a touchscreen while
+ * the full-screen console keeps the ordinary mouse.  Use the UI's
+ * show-cursor option to see where you are pointing.
  *
  * Copyright (c) 2026
  *
@@ -40,6 +43,7 @@ struct EasycapTouchState {
     DeviceState parent_obj;
 
     CharFrontend chr;
+    char *display;
     QemuInputHandlerState *hs;
     QemuConsole *src;
 
@@ -146,6 +150,17 @@ static void easycap_touch_realize(DeviceState *dev, Error **errp)
         return;
     }
     s->hs = qemu_input_handler_register(dev, &easycap_touch_handler);
+    if (s->display) {
+        Error *err = NULL;
+
+        qemu_input_handler_bind(s->hs, s->display, 0, &err);
+        if (err) {
+            error_propagate(errp, err);
+            qemu_input_handler_unregister(s->hs);
+            s->hs = NULL;
+            return;
+        }
+    }
     qemu_input_handler_activate(s->hs);
 }
 
@@ -161,6 +176,7 @@ static void easycap_touch_unrealize(DeviceState *dev)
 
 static const Property easycap_touch_properties[] = {
     DEFINE_PROP_CHR("chardev", EasycapTouchState, chr),
+    DEFINE_PROP_STRING("display", EasycapTouchState, display),
     DEFINE_PROP_UINT32("x", EasycapTouchState, x, 0),
     DEFINE_PROP_UINT32("y", EasycapTouchState, y, 0),
     DEFINE_PROP_UINT32("width", EasycapTouchState, width, 320),
