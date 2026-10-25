@@ -1243,6 +1243,17 @@ QemuConsole *qemu_console_lookup_by_device_name(const char *device_id,
 
     dev = qdev_find_recursive(sysbus_get_default(), device_id);
     if (dev == NULL) {
+        /*
+         * Bus-less devices (e.g. display-crop) are not on any bus, but
+         * -device id=... still files them under /machine/peripheral.
+         */
+        g_autofree char *path = g_strdup_printf("/machine/peripheral/%s",
+                                                device_id);
+        Object *obj = object_resolve_path_type(path, TYPE_DEVICE, NULL);
+
+        dev = obj ? DEVICE(obj) : NULL;
+    }
+    if (dev == NULL) {
         error_set(errp, ERROR_CLASS_DEVICE_NOT_FOUND,
                   "Device '%s' not found", device_id);
         return NULL;
