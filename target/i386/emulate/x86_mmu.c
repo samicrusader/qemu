@@ -244,13 +244,14 @@ static int translate_res_to_error_code(MMUTranslateResult res, bool is_write, bo
     if (is_user) {
         error_code |= PG_ERROR_U_MASK;
     }
-    if (!(res & MMU_TRANSLATE_PAGE_NOT_MAPPED)) {
+    /* the results are an enumeration, not flags */
+    if (res != MMU_TRANSLATE_PAGE_NOT_MAPPED) {
         error_code |= PG_ERROR_P_MASK;
     }
     if (is_write) {
         error_code |= PG_ERROR_W_MASK;
     }
-    if (res & MMU_TRANSLATE_INVALID_PT_FLAGS) {
+    if (res == MMU_TRANSLATE_INVALID_PT_FLAGS) {
         error_code |= PG_ERROR_RSVD_MASK;
     }
     return error_code;
@@ -331,6 +332,8 @@ static MMUTranslateResult x86_read_mem_ex(CPUState *cpu, void *data, target_ulon
         if (translate_res) {
             int error_code = translate_res_to_error_code(translate_res, false, is_user(cpu));
             env->cr[2] = gva;
+            env->exception_has_payload = 1;
+            env->exception_payload = gva;
             x86_emul_raise_exception(env, EXCP0E_PAGE, error_code);
             return translate_res;
         }
