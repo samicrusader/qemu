@@ -2023,9 +2023,16 @@ static void whpx_vcpu_pre_run(CPUState *cpu)
         }
     }
 
-    /* Get pending hard interruption or replay one that was overwritten */
+    /*
+     * Get pending hard interruption or replay one that was overwritten.
+     * Not while the instruction emulator has an exception to deliver: that
+     * goes in WHvRegisterPendingEvent and wins, and an interrupt already
+     * acknowledged from the APIC for this entry would be lost with its ISR
+     * bit left set, blocking every lower vector on this CPU for good.  The
+     * interrupt stays pending and is taken on the next entry.
+     */
     if (!whpx_irqchip_in_kernel()) {
-        if (!vcpu->interruption_pending &&
+        if (!vcpu->interruption_pending && !env->exception_injected &&
             vcpu->interruptable && (env->eflags & IF_MASK)
             && (vcpu->tpr < irr || irr == 0)) {
             assert(!new_int.InterruptionPending);
@@ -2046,7 +2053,7 @@ static void whpx_vcpu_pre_run(CPUState *cpu)
             reg_names[reg_count] = WHvRegisterPendingInterruption;
             reg_count += 1;
         }
-    } else if (vcpu->ready_for_pic_interrupt &&
+    } else if (vcpu->ready_for_pic_interrupt && !env->exception_injected &&
                cpu_test_interrupt(cpu, CPU_INTERRUPT_HARD)) {
         cpu_reset_interrupt(cpu, CPU_INTERRUPT_HARD);
         irq = cpu_get_pic_interrupt(env);
@@ -2185,6 +2192,15 @@ static void whpx_inject_exceptions(CPUState* cpu)
 
     if (env->exception_injected) {
         env->exception_injected = 0;
+        if (cpu->accel->interruption_pending) {
+            /*
+             * An event is already pending delivery and an exception would
+             * displace it.  The emulator left the faulting instruction to
+             * be restarted, so drop the fault: it recurs, and is raised
+             * again, once the event has been delivered.
+             */
+            return;
+        }
         WHV_REGISTER_VALUE reg = {};
         reg.ExceptionEvent.EventPending = 1;
         reg.ExceptionEvent.EventType = WHvX64PendingEventException;
