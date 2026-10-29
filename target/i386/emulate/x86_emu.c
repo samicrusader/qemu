@@ -537,12 +537,23 @@ static inline bool string_rep(CPUX86State *env, struct x86_decode *decode,
                                            struct x86_decode *ins), int rep)
 {
     target_ulong rcx = read_reg(env, R_ECX, decode->addressing_size);
+    bool progress = false;
 
     while (rcx != 0) {
         bool is_cmps_or_scas = decode->cmd == X86_DECODE_CMD_CMPS || decode->cmd == X86_DECODE_CMD_SCAS;
         if (func(env, decode)) {
+            if (progress && env->exception_injected) {
+                /*
+                 * A repeated string instruction may stop between
+                 * iterations.  Return to the guest with the progress made
+                 * and let the CPU run the rest, faulting natively if it
+                 * must, rather than synthesizing the fault here.
+                 */
+                env->exception_injected = 0;
+            }
             return 1;
         }
+        progress = true;
         rcx--;
         write_reg(env, R_ECX, rcx, decode->addressing_size);
         if ((PREFIX_REP == rep) && !get_ZF(env) && is_cmps_or_scas) {
@@ -1519,7 +1530,22 @@ bool exec_instruction(CPUX86State *env, struct x86_decode *ins)
         return true;
     }
 
+    target_ulong regs[CPU_NB_REGS], eip = env->eip, eflags = env->eflags;
+
+    memcpy(regs, env->regs, sizeof(regs));
+    env->exception_injected = 0;
     _cmd_handler[ins->cmd].handler(env, ins);
+    if (env->exception_injected) {
+        /*
+         * A fault: the instruction did not happen.  The handlers carry on
+         * past a failed operand access, so undo what they did to the
+         * registers and leave EIP on the instruction, for the guest to
+         * restart it once it has handled the fault.
+         */
+        memcpy(env->regs, regs, sizeof(regs));
+        env->eip = eip;
+        env->eflags = eflags;
+    }
     return true;
 }
 
