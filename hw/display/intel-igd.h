@@ -75,6 +75,23 @@ typedef struct IntelIGDSurf {
     int cpp;
 } IntelIGDSurf;
 
+#define IGD_NUM_VB              17
+#define IGD_NUM_VE              18
+
+/* 3D state the RENDER composites read, see intel-igd-render.c */
+typedef struct IntelIGD3D {
+    uint32_t general_base, surface_base;
+    uint32_t pp[6];             /* VS GS CLIP SF WM CC unit states */
+    uint32_t bt_ps;
+    uint32_t drect_min, drect_max, drect_origin;
+    struct {
+        uint32_t addr, pitch;
+    } vb[IGD_NUM_VB];
+    uint32_t ve[IGD_NUM_VE][2];
+    int nve;
+    uint32_t warned_kernel;
+} IntelIGD3D;
+
 struct IntelIGDClass {
     PCIDeviceClass parent_class;
     bool native;                /* has the i965 engine and display */
@@ -135,6 +152,7 @@ struct IntelIGDState {
     bitbang_i2c_interface crt_i2c;
 
     /* command streamer */
+    IntelIGD3D r3d;
     bool ring_busy;
     uint64_t cs_budget;
     unsigned long *unknown_seen;            /* registers logged once */
@@ -170,5 +188,8 @@ uint32_t igd_mmio_reg_read(IntelIGDState *s, uint32_t off);
 /* intel-igd-cs.c */
 void igd_ring_run(IntelIGDState *s);
 void igd_ring_reset(IntelIGDState *s);
+
+/* intel-igd-render.c */
+bool igd_render_cmd(IntelIGDState *s, const uint32_t *cmd, uint32_t len);
 
 #endif

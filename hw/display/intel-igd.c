@@ -17,8 +17,9 @@
  *  - interrupts (IIR/IER/IMR, pipe status, vblank, MSI), the hardware status
  *    page and the ring with the MI and BLT commands; see intel-igd-cs.c
  *
- * The 3D pipeline is not emulated: 3D commands are parsed, skipped and
- * logged (-d unimp) the first time each one is seen.
+ * The 3D pipeline is not emulated, except for the RENDER composites X's
+ * intel driver does with it (intel-igd-render.c); other 3D commands are
+ * parsed, skipped and logged (-d unimp) the first time each one is seen.
  *
  * intel-gma3600 is a VGA/VBE-only model with the GMA 3600 identity for
  * guests that drive that part through VESA.
@@ -1354,6 +1355,7 @@ static void igd_reset(DeviceState *dev)
     }
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->gtt, 0, sizeof(s->gtt));
+    memset(&s->r3d, 0, sizeof(s->r3d));
     s->isr_level = 0;
     s->irq_level = false;
     s->pio_index = 0;

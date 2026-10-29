@@ -2,10 +2,11 @@
  * Intel GMA integrated graphics (Gen4 / i965 class): command streamer
  *
  * The render ring is executed synchronously when the driver moves its
- * tail.  MI commands and the 2D blitter are emulated; 3D (and media)
- * commands are length-decoded and skipped, each opcode being reported
- * once under -d unimp and every one traced, so what a guest needs from
- * the 3D pipeline can be watched for.
+ * tail.  MI commands and the 2D blitter are emulated, and the 3D commands
+ * that X's RENDER composites use (intel-igd-render.c).  Other 3D (and
+ * media) commands are length-decoded and skipped, each opcode being
+ * reported once under -d unimp and every one traced, so what a guest needs
+ * from the 3D pipeline can be watched for.
  *
  * Copyright (c) 2026
  *
@@ -362,6 +363,9 @@ static void igd_cmd_3d(IntelIGDState *s, const uint32_t *cmd, uint32_t len)
     uint32_t op = cmd[0] >> 16;
 
     trace_intel_igd_3d(op, igd_3d_name(op), len);
+    if (igd_render_cmd(s, cmd, len)) {
+        return;
+    }
     if (!test_and_set_bit(op, s->warned_3d)) {
         qemu_log_mask(LOG_UNIMP,
                       "intel-igd: 3D command 0x%04x %s not emulated\n",
