@@ -1,0 +1,8 @@
+# SeaVGABIOS for intel-gme965 / intel-gma3600: bochs VBE with the linear
+# framebuffer in BAR2 (GMADR).  Needs seavgabios-intel-bar2.diff.
+CONFIG_BUILD_VGABIOS=y
+CONFIG_VGA_BOCHS=y
+CONFIG_VGA_PCI=y
+CONFIG_OVERRIDE_PCI_ID=y
+CONFIG_VGA_VID=0x8086
+CONFIG_VGA_DID=0x2a12

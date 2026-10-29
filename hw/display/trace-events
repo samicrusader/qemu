@@ -227,3 +227,16 @@ apple_gfx_iosfc_unmap_memory(void *a, void *b, void *c, void *d, void *e, void *
 apple_gfx_iosfc_unmap_memory_region(void* mem, void *region) "unmapping @ %p from memory region %p"
 apple_gfx_iosfc_raise_irq(uint32_t vector) "vector=0x%x"
 
+
+# intel-igd.c
+intel_igd_mmio_read(uint64_t addr, unsigned size, uint32_t val) "0x%05"PRIx64" size %u -> 0x%08x"
+intel_igd_mmio_write(uint64_t addr, unsigned size, uint64_t val) "0x%05"PRIx64" size %u <- 0x%08"PRIx64
+intel_igd_gtt_fault(uint32_t gaddr, int is_write) "unmapped GTT address 0x%08x write %d"
+intel_igd_pipe(int pipe, int on) "pipe %d enable %d"
+
+# intel-igd-cs.c
+intel_igd_batch(uint32_t addr) "batch at 0x%08x"
+intel_igd_mi(uint32_t op, uint32_t len) "MI 0x%02x len %u"
+intel_igd_blt(uint32_t op, uint32_t len) "2D 0x%02x len %u"
+intel_igd_blt_rect(uint32_t op, uint32_t base, int x, int y, int w, int h, unsigned rop) "2D 0x%02x dst 0x%08x %d,%d %dx%d rop 0x%02x"
+intel_igd_3d(uint32_t op, const char *name, uint32_t len) "3D 0x%04x %s len %u"
