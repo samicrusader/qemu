@@ -312,6 +312,7 @@ static void hda_audio_input_timer(void *opaque)
         int rc = hda_codec_xfer(
                 &st->state->hda, st->stream, false, st->buf + start, chunk);
         if (!rc) {
+            trace_hda_audio_xfer_refused(st->node->name, st->stream);
             break;
         }
         rpos += chunk;
@@ -390,7 +391,12 @@ static void hda_audio_output_timer_group(HDAAudioStream *st, int64_t now)
     frames = (wanted - st->dma_pos) / frame;
     for (i = 0; i < ng; i++) {
         uint32_t unit = 2 * grp[i]->as.nchannels;
-        frames = MIN(frames, (B_SIZE - (grp[i]->wpos - grp[i]->rpos)) / unit);
+        int64_t room = (B_SIZE - (grp[i]->wpos - grp[i]->rpos)) / unit;
+        if (room < frames) {
+            trace_hda_audio_group_full(st->node->name, grp[i]->node->name,
+                                       frames, room);
+            frames = room;
+        }
     }
 
     while (frames > 0) {
@@ -398,6 +404,7 @@ static void hda_audio_output_timer_group(HDAAudioStream *st, int64_t now)
         int64_t f;
 
         if (!hda_codec_xfer(&a->hda, st->stream, true, tmp, n * frame)) {
+            trace_hda_audio_xfer_refused(st->node->name, st->stream);
             break;
         }
         for (i = 0; i < ng; i++) {
@@ -579,6 +586,28 @@ static void hda_audio_setup(HDAAudioStream *st)
         timer_del(st->buft);
         st->voice.in = audio_be_open_in(st->state->audio_be, st->voice.in,
                                    st->node->name, st, cb, &st->as);
+    }
+
+    /*
+     * A format (re)programmed while the stream runs used to leave the DMA
+     * timer deleted for good: the converter stopped moving data, the guest
+     * never saw another period and its audio clients hung.  Restart the
+     * stream's clock and rings instead.
+     */
+    if (st->running) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+        trace_hda_audio_restart(st->node->name, st->stream);
+        st->rpos = 0;
+        st->wpos = 0;
+        st->dma_pos = 0;
+        st->buft_start = now;
+        timer_mod_anticipate_ns(st->buft, now + HDA_TIMER_TICKS);
+        if (st->output) {
+            audio_be_set_active_out(st->state->audio_be, st->voice.out, true);
+        } else {
+            audio_be_set_active_in(st->state->audio_be, st->voice.in, true);
+        }
     }
 }
 
