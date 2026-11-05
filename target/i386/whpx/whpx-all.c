@@ -1000,6 +1000,11 @@ static int emulate_instruction(CPUState *cpu, const uint8_t *insn_bytes, size_t 
     whpx_get_registers(cpu, WHPX_LEVEL_FAST_RUNTIME_STATE);
     decode_instruction_stream(env, &decode, &stream);
     exec_instruction(env, &decode);
+    if (env->exception_injected) {
+        trace_whpx_emulated_fault(cpu->cpu_index, env->eip, env->exception_nr,
+                                  env->error_code,
+                                  cpu->accel->exit_ctx.VpContext.ExecutionState.InterruptionPending);
+    }
     whpx_set_registers(cpu, WHPX_LEVEL_FAST_RUNTIME_STATE);
 
     return 0;
@@ -2040,6 +2045,7 @@ static void whpx_vcpu_pre_run(CPUState *cpu)
                 cpu_reset_interrupt(cpu, CPU_INTERRUPT_HARD);
                 irq = cpu_get_pic_interrupt(env);
                 if (irq >= 0) {
+                    trace_whpx_inject_interrupt(cpu->cpu_index, irq);
                     new_int.InterruptionType = WHvX64PendingInterrupt;
                     new_int.InterruptionPending = 1;
                     new_int.InterruptionVector = irq;
@@ -2192,6 +2198,9 @@ static void whpx_inject_exceptions(CPUState* cpu)
 
     if (env->exception_injected) {
         env->exception_injected = 0;
+        trace_whpx_inject_exception(cpu->cpu_index, env->exception_nr,
+                                    env->error_code, env->exception_payload,
+                                    cpu->accel->interruption_pending);
         if (cpu->accel->interruption_pending) {
             /*
              * An event is already pending delivery and an exception would
