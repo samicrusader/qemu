@@ -474,76 +474,12 @@ static void igd_tex_fini(IGDTex *t)
  * Blending
  */
 
-static float igd_factor(int f, const float *src, const float *dst, int ch)
-{
-    switch (f) {
-    case BF_ONE:
-        return 1;
-    case BF_SRC_COLOR:
-        return src[ch];
-    case BF_SRC_ALPHA:
-        return src[3];
-    case BF_DST_ALPHA:
-        return dst[3];
-    case BF_DST_COLOR:
-        return dst[ch];
-    case BF_SRC_ALPHA_SATURATE:
-        return ch == 3 ? 1 : MIN(src[3], 1 - dst[3]);
-    case BF_INV_SRC_COLOR:
-        return 1 - src[ch];
-    case BF_INV_SRC_ALPHA:
-        return 1 - src[3];
-    case BF_INV_DST_ALPHA:
-        return 1 - dst[3];
-    case BF_INV_DST_COLOR:
-        return 1 - dst[ch];
-    }
-    return 0;                   /* ZERO, and the constant colour ones */
-}
-
 typedef struct IGDBlend {
     bool enable;
     int func, sf, df;           /* colour */
     int ia_func, ia_sf, ia_df;  /* alpha, when separate */
     bool ia;
 } IGDBlend;
-
-static void igd_blend(const IGDBlend *b, const float *src, float *dst)
-{
-    float out[4];
-    int ch;
-
-    if (!b->enable) {
-        memcpy(dst, src, sizeof(out));
-        return;
-    }
-    for (ch = 0; ch < 4; ch++) {
-        bool alpha = ch == 3 && b->ia;
-        int func = alpha ? b->ia_func : b->func;
-        float s = src[ch] * igd_factor(alpha ? b->ia_sf : b->sf, src, dst, ch);
-        float d = dst[ch] * igd_factor(alpha ? b->ia_df : b->df, src, dst, ch);
-
-        switch (func) {
-        case BFN_SUBTRACT:
-            out[ch] = s - d;
-            break;
-        case BFN_REVERSE_SUBTRACT:
-            out[ch] = d - s;
-            break;
-        case BFN_MIN:
-            out[ch] = MIN(src[ch], dst[ch]);
-            break;
-        case BFN_MAX:
-            out[ch] = MAX(src[ch], dst[ch]);
-            break;
-        default:
-            out[ch] = s + d;
-            break;
-        }
-        out[ch] = MIN(MAX(out[ch], 0.0f), 1.0f);
-    }
-    memcpy(dst, out, sizeof(out));
-}
 
 /*
  * Vertex fetch: build each vertex's URB entry from the vertex elements.
@@ -646,6 +582,257 @@ static void igd_plane(const IGDRect *q, const float *val, float *p)
     p[0] = val[0] - p[1] * x0 - p[2] * y0;
 }
 
+/*
+ * The pixel pipeline works a row at a time on 8-bit RGBA: the textures are
+ * fetched for the whole span (directly when they map texel-for-pixel, as
+ * nearly every composite X does, or are a 1x1 repeating solid), combined as
+ * the shader does, and blended into the destination row.
+ */
+
+static inline unsigned mul8(unsigned a, unsigned b)
+{
+    unsigned t = a * b + 128;
+
+    return (t + (t >> 8)) >> 8;
+}
+
+static void igd_unpack_row(uint32_t fmt, const uint8_t *p, uint8_t *o, int n)
+{
+    int i;
+
+    switch (fmt) {
+    case SF_B8G8R8A8_UNORM:
+    case SF_B8G8R8X8_UNORM:
+        for (i = 0; i < n; i++, p += 4, o += 4) {
+            o[0] = p[2];
+            o[1] = p[1];
+            o[2] = p[0];
+            o[3] = fmt == SF_B8G8R8X8_UNORM ? 255 : p[3];
+        }
+        return;
+    case SF_A8_UNORM:
+        for (i = 0; i < n; i++, o += 4) {
+            o[0] = o[1] = o[2] = 0;
+            o[3] = p[i];
+        }
+        return;
+    default: {
+        int cpp = igd_fmt_cpp(fmt), c;
+        float f[4];
+
+        for (i = 0; i < n; i++, p += cpp, o += 4) {
+            igd_unpack(fmt, p, f);
+            for (c = 0; c < 4; c++) {
+                o[c] = unorm(f[c], 255);
+            }
+        }
+        return;
+    }
+    }
+}
+
+static void igd_pack_row(uint32_t fmt, uint8_t *p, const uint8_t *in, int n,
+                         int keep)
+{
+    int i, c;
+
+    if (!keep) {
+        switch (fmt) {
+        case SF_B8G8R8A8_UNORM:
+        case SF_B8G8R8X8_UNORM:
+            for (i = 0; i < n; i++, p += 4, in += 4) {
+                p[0] = in[2];
+                p[1] = in[1];
+                p[2] = in[0];
+                p[3] = in[3];
+            }
+            return;
+        case SF_A8_UNORM:
+            for (i = 0; i < n; i++, in += 4) {
+                p[i] = in[3];
+            }
+            return;
+        }
+    }
+    for (i = 0; i < n; i++, in += 4) {
+        float f[4];
+
+        for (c = 0; c < 4; c++) {
+            f[c] = in[c] / 255.0f;
+        }
+        igd_pack(fmt, p + i * igd_fmt_cpp(fmt), f, keep);
+    }
+}
+
+/* one texel, wrapped, as 8-bit RGBA */
+static void igd_texel8(IntelIGDState *s, IGDTex *t, int x, int y, uint8_t *o)
+{
+    bool border = false;
+
+    x = igd_wrap(t->wrap_s, x, t->w, &border);
+    y = igd_wrap(t->wrap_t, y, t->h, &border);
+    if (border) {
+        memset(o, 0, 4);
+        return;
+    }
+    igd_unpack_row(t->format, igd_tex_row(s, t, y) + x * t->sf.cpp, o, 1);
+}
+
+/* texels for pixels x0..x0+n-1 of row py (pixel centres) */
+static void igd_tex_span(IntelIGDState *s, IGDTex *t, const float pl[3][3],
+                         bool proj, int x0, int n, float py, uint8_t *out)
+{
+    const float eps = 1.0f / 4096;
+    float u = pl[0][0] + pl[0][1] * (x0 + 0.5f) + pl[0][2] * py;
+    float v = pl[1][0] + pl[1][1] * (x0 + 0.5f) + pl[1][2] * py;
+    int i;
+
+    if (t->w == 1 && t->h == 1 && t->wrap_s == TEXCOORD_WRAP &&
+        t->wrap_t == TEXCOORD_WRAP) {
+        /* a solid colour */
+        igd_texel8(s, t, 0, 0, out);
+        for (i = 1; i < n; i++) {
+            memcpy(out + i * 4, out, 4);
+        }
+        return;
+    }
+
+    if (!proj && fabsf(pl[0][2]) * t->w < eps && fabsf(pl[1][1]) * t->h < eps &&
+        fabsf(pl[0][1] * t->w - 1) < eps && fabsf(pl[1][2] * t->h - 1) < eps) {
+        /* one texel per pixel: a straight copy of part of a texture row */
+        float fx = u * t->w, fy = v * t->h;
+        int sx = floorf(fx), sy = floorf(fy);
+        bool aligned = fabsf(fx - sx - 0.5f) < 0.01f &&
+                       fabsf(fy - sy - 0.5f) < 0.01f;
+
+        if (!t->linear || aligned) {
+            bool border = false;
+            int wy = igd_wrap(t->wrap_t, sy, t->h, &border);
+
+            if (border) {
+                memset(out, 0, n * 4);
+                return;
+            }
+            if (sx >= 0 && sx + n <= t->w) {
+                igd_unpack_row(t->format,
+                               igd_tex_row(s, t, wy) + sx * t->sf.cpp,
+                               out, n);
+                return;
+            }
+            for (i = 0; i < n; i++) {
+                igd_texel8(s, t, sx + i, sy, out + i * 4);
+            }
+            return;
+        }
+    }
+
+    for (i = 0; i < n; i++) {
+        float px = x0 + i + 0.5f, uvw[3], c[4];
+        int k;
+
+        for (k = 0; k < 3; k++) {
+            uvw[k] = pl[k][0] + pl[k][1] * px + pl[k][2] * py;
+        }
+        if (proj && uvw[2] != 0) {
+            uvw[0] /= uvw[2];
+            uvw[1] /= uvw[2];
+        }
+        igd_sample(s, t, uvw[0], uvw[1], c);
+        for (k = 0; k < 4; k++) {
+            out[i * 4 + k] = unorm(c[k], 255);
+        }
+    }
+}
+
+static unsigned igd_factor8(int f, const uint8_t *src, const uint8_t *dst,
+                            int ch)
+{
+    switch (f) {
+    case BF_ONE:
+        return 255;
+    case BF_SRC_COLOR:
+        return src[ch];
+    case BF_SRC_ALPHA:
+        return src[3];
+    case BF_DST_ALPHA:
+        return dst[3];
+    case BF_DST_COLOR:
+        return dst[ch];
+    case BF_SRC_ALPHA_SATURATE:
+        return ch == 3 ? 255 : MIN(src[3], 255 - dst[3]);
+    case BF_INV_SRC_COLOR:
+        return 255 - src[ch];
+    case BF_INV_SRC_ALPHA:
+        return 255 - src[3];
+    case BF_INV_DST_ALPHA:
+        return 255 - dst[3];
+    case BF_INV_DST_COLOR:
+        return 255 - dst[ch];
+    }
+    return 0;
+}
+
+static void igd_blend_row(const IGDBlend *b, const uint8_t *src,
+                          uint8_t *dst, int n)
+{
+    int i, ch;
+
+    if (!b->enable) {
+        memcpy(dst, src, n * 4);
+        return;
+    }
+    if (b->func == BFN_ADD && !b->ia && b->sf == BF_ONE &&
+        b->df == BF_INV_SRC_ALPHA) {
+        /* OVER, by far the most common */
+        for (i = 0; i < n; i++, src += 4, dst += 4) {
+            unsigned ia = 255 - src[3];
+
+            if (ia == 0) {
+                memcpy(dst, src, 4);
+            } else if (ia != 255) {
+                for (ch = 0; ch < 4; ch++) {
+                    dst[ch] = MIN(255u, src[ch] + mul8(dst[ch], ia));
+                }
+            } else {
+                for (ch = 0; ch < 4; ch++) {
+                    dst[ch] = MIN(255u, src[ch] + dst[ch]);
+                }
+            }
+        }
+        return;
+    }
+    for (i = 0; i < n; i++, src += 4, dst += 4) {
+        uint8_t out[4];
+
+        for (ch = 0; ch < 4; ch++) {
+            bool alpha = ch == 3 && b->ia;
+            int sfac = igd_factor8(alpha ? b->ia_sf : b->sf, src, dst, ch);
+            int dfac = igd_factor8(alpha ? b->ia_df : b->df, src, dst, ch);
+            int sv = mul8(src[ch], sfac), dv = mul8(dst[ch], dfac), r;
+
+            switch (alpha ? b->ia_func : b->func) {
+            case BFN_SUBTRACT:
+                r = sv - dv;
+                break;
+            case BFN_REVERSE_SUBTRACT:
+                r = dv - sv;
+                break;
+            case BFN_MIN:
+                r = MIN(src[ch], dst[ch]);
+                break;
+            case BFN_MAX:
+                r = MAX(src[ch], dst[ch]);
+                break;
+            default:
+                r = sv + dv;
+                break;
+            }
+            out[ch] = MIN(MAX(r, 0), 255);
+        }
+        memcpy(dst, out, 4);
+    }
+}
+
 static void igd_draw_rect(IntelIGDState *s, const IGDRect *q, int kind,
                           bool proj, IGDTex *tex, int ntex,
                           const IntelIGDSurf *dsf, uint32_t dfmt, int dw,
@@ -655,10 +842,12 @@ static void igd_draw_rect(IntelIGDState *s, const IGDRect *q, int kind,
     float plane[2][3][3];       /* [attribute][u v w][a0 ax ay] */
     int xmin = r->drect_min & 0xffff, ymin = r->drect_min >> 16;
     int xmax = r->drect_max & 0xffff, ymax = r->drect_max >> 16;
-    int x0, x1, y0, y1, x, y, a, k, i;
+    int x0, x1, y0, y1, y, a, k, i, n;
     float lx = q->pos[0][0], hx = q->pos[0][0];
     float ly = q->pos[0][1], hy = q->pos[0][1];
     g_autofree uint8_t *row = NULL;
+    g_autofree uint8_t *buf = NULL;
+    uint8_t *c0, *c1, *src, *dst;
 
     for (i = 1; i < 3; i++) {
         lx = MIN(lx, q->pos[i][0]);
@@ -677,7 +866,8 @@ static void igd_draw_rect(IntelIGDState *s, const IGDRect *q, int kind,
     if (x1 - x0 > MAX_RENDER_DIM || y1 - y0 > MAX_RENDER_DIM) {
         return;
     }
-    s->cs_budget -= MIN(s->cs_budget, (uint64_t)(x1 - x0) * (y1 - y0) / 4);
+    n = x1 - x0;
+    s->cs_budget -= MIN(s->cs_budget, (uint64_t)n * (y1 - y0) / 16);
 
     for (a = 0; a < ntex; a++) {
         for (k = 0; k < 3; k++) {
@@ -688,54 +878,45 @@ static void igd_draw_rect(IntelIGDState *s, const IGDRect *q, int kind,
         }
     }
 
-    row = g_malloc((x1 - x0) * dsf->cpp);
+    row = g_malloc(n * dsf->cpp);
+    buf = g_malloc(n * 4 * 4);
+    c0 = buf;
+    c1 = buf + n * 4;
+    src = buf + n * 8;
+    dst = buf + n * 12;
     for (y = y0; y < y1; y++) {
-        igd_surf_rw_row(s, dsf, x0 * dsf->cpp, y, row, (x1 - x0) * dsf->cpp,
-                        false);
-        for (x = x0; x < x1; x++) {
-            float px = x + 0.5f, py = y + 0.5f;
-            float c[2][4], src[4], dst[4];
-            uint8_t *p = row + (x - x0) * dsf->cpp;
+        float py = y + 0.5f;
 
-            for (a = 0; a < ntex; a++) {
-                float uvw[3];
-
-                for (k = 0; k < 3; k++) {
-                    uvw[k] = plane[a][k][0] + plane[a][k][1] * px +
-                             plane[a][k][2] * py;
-                }
-                if (proj && uvw[2] != 0) {
-                    uvw[0] /= uvw[2];
-                    uvw[1] /= uvw[2];
-                }
-                igd_sample(s, &tex[a], uvw[0], uvw[1], c[a]);
-            }
-            switch (kind) {
-            case PS_MASKCA:
-                for (i = 0; i < 4; i++) {
-                    src[i] = c[0][i] * c[1][i];
-                }
-                break;
-            case PS_MASKCA_SRCALPHA:
-                for (i = 0; i < 4; i++) {
-                    src[i] = c[0][3] * c[1][i];
-                }
-                break;
-            case PS_MASKNOCA:
-                for (i = 0; i < 4; i++) {
-                    src[i] = c[0][i] * c[1][3];
-                }
-                break;
-            default:
-                memcpy(src, c[0], sizeof(src));
-                break;
-            }
-            igd_unpack(dfmt, p, dst);
-            igd_blend(blend, src, dst);
-            igd_pack(dfmt, p, dst, wdis);
+        igd_tex_span(s, &tex[0], plane[0], proj, x0, n, py, c0);
+        if (ntex > 1) {
+            igd_tex_span(s, &tex[1], plane[1], proj, x0, n, py, c1);
         }
-        igd_surf_rw_row(s, dsf, x0 * dsf->cpp, y, row, (x1 - x0) * dsf->cpp,
-                        true);
+        switch (kind) {
+        case PS_MASKCA:
+            for (i = 0; i < n * 4; i++) {
+                src[i] = mul8(c0[i], c1[i]);
+            }
+            break;
+        case PS_MASKCA_SRCALPHA:
+            for (i = 0; i < n * 4; i++) {
+                src[i] = mul8(c0[(i & ~3) + 3], c1[i]);
+            }
+            break;
+        case PS_MASKNOCA:
+            for (i = 0; i < n * 4; i++) {
+                src[i] = mul8(c0[i], c1[(i & ~3) + 3]);
+            }
+            break;
+        default:
+            memcpy(src, c0, n * 4);
+            break;
+        }
+
+        igd_surf_rw_row(s, dsf, x0 * dsf->cpp, y, row, n * dsf->cpp, false);
+        igd_unpack_row(dfmt, row, dst, n);
+        igd_blend_row(blend, src, dst, n);
+        igd_pack_row(dfmt, row, dst, n, wdis);
+        igd_surf_rw_row(s, dsf, x0 * dsf->cpp, y, row, n * dsf->cpp, true);
     }
 }
 
