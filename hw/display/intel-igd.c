@@ -228,6 +228,42 @@ static uint32_t igd_fence_xlate(IntelIGDState *s, uint32_t off)
  * notices.
  */
 #define IGD_MAP_AHEAD           32
+#define IGD_MAP_PAGES_MIN       (4 * IGD_MAP_AHEAD)
+
+/*
+ * The mappings come from a pool of at most map-pages regions, reused
+ * oldest first.  Every memory transaction renders the whole aperture at a
+ * cost that grows with the square of its subregions, so an unbounded set
+ * (one for each page X ever touched) ends up stalling the machine for a
+ * second at a time.
+ */
+static MemoryRegion *igd_map_take(IntelIGDState *s, uint32_t page,
+                                  MemoryRegionSection *sec)
+{
+    uint32_t slot = s->ap_pool_next;
+    MemoryRegion *mr = s->ap_pool[slot];
+
+    if (!mr) {
+        mr = g_new0(MemoryRegion, 1);
+        memory_region_init_alias(mr, OBJECT(s), "intel-igd.gtt-page",
+                                 sec->mr, sec->offset_within_region, 4096);
+        memory_region_add_subregion_overlap(&s->aperture, page * 4096ULL,
+                                            mr, 1);
+        s->ap_pool[slot] = mr;
+    } else {
+        if (mr->alias != sec->mr) {
+            return NULL;
+        }
+        s->ap_map[s->ap_pool_page[slot]] = NULL;
+        memory_region_set_alias_offset(mr, sec->offset_within_region);
+        memory_region_set_address(mr, page * 4096ULL);
+        memory_region_set_enabled(mr, true);
+    }
+    s->ap_pool_page[slot] = page;
+    s->ap_map[page] = mr;
+    s->ap_pool_next = (slot + 1) % s->map_pages;
+    return mr;
+}
 
 static bool igd_fenced(IntelIGDState *s, uint32_t page)
 {
@@ -271,13 +307,7 @@ static bool igd_map_page(IntelIGDState *s, uint32_t page)
         int128_get64(sec.size) == 4096) {
         mr = s->ap_map[page];
         if (!mr) {
-            mr = g_new0(MemoryRegion, 1);
-            memory_region_init_alias(mr, OBJECT(s), "intel-igd.gtt-page",
-                                     sec.mr, sec.offset_within_region, 4096);
-            memory_region_add_subregion_overlap(&s->aperture, page * 4096ULL,
-                                                mr, 1);
-            s->ap_map[page] = mr;
-            ok = true;
+            ok = igd_map_take(s, page, &sec) != NULL;
         } else if (mr->alias == sec.mr) {
             memory_region_set_alias_offset(mr, sec.offset_within_region);
             memory_region_set_enabled(mr, true);
@@ -292,9 +322,13 @@ static void igd_map_flush(IntelIGDState *s)
 {
     uint32_t page;
 
+    uint32_t n = 0;
+    int64_t t0;
+
     if (!s->ap_unmap_pending) {
         return;
     }
+    t0 = get_clock();
     s->ap_unmap_pending = false;
     memory_region_transaction_begin();
     for (page = find_first_bit(s->ap_unmap, s->aperture_pages);
@@ -305,9 +339,13 @@ static void igd_map_flush(IntelIGDState *s)
         if (s->ap_map[page] && s->ap_map[page]->enabled) {
             memory_region_set_enabled(s->ap_map[page], false);
             igd_map_page(s, page);
+            n++;
         }
     }
     memory_region_transaction_commit();
+    if (n) {
+        trace_intel_igd_map_flush(n, (get_clock() - t0) / SCALE_US);
+    }
 }
 
 static void igd_map_flush_bh(void *opaque)
@@ -349,6 +387,7 @@ static void igd_unmap_all(IntelIGDState *s)
 static void igd_map_around(IntelIGDState *s, hwaddr addr)
 {
     uint32_t page = addr >> 12, end;
+    int64_t t0 = get_clock();
 
     igd_map_flush(s);
     if (!igd_native(s) || !s->ap_map) {
@@ -362,6 +401,8 @@ static void igd_map_around(IntelIGDState *s, hwaddr addr)
         }
     }
     memory_region_transaction_commit();
+    trace_intel_igd_map(addr >> 12, page - (addr >> 12),
+                        (get_clock() - t0) / SCALE_US);
 }
 
 static uint64_t igd_aperture_read(void *opaque, hwaddr addr, unsigned size)
@@ -1528,9 +1569,13 @@ static void igd_realize(PCIDevice *pdev, Error **errp)
     }
 
     s->vblank_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, igd_vblank, s);
+    igd_ring_init(s);
     s->aperture_pages = s->aperture_mb * MiB / 4096;
     if (ic->native) {
         s->ap_map = g_new0(MemoryRegion *, s->aperture_pages);
+        s->map_pages = MAX(s->map_pages, IGD_MAP_PAGES_MIN);
+        s->ap_pool = g_new0(MemoryRegion *, s->map_pages);
+        s->ap_pool_page = g_new0(uint32_t, s->map_pages);
         s->ap_unmap = bitmap_new(s->aperture_pages);
         s->ap_flush_bh = qemu_bh_new_guarded(igd_map_flush_bh, s,
                                              &DEVICE(s)->mem_reentrancy_guard);
@@ -1546,18 +1591,21 @@ static void igd_exit(PCIDevice *pdev)
     int i;
 
     timer_free(s->vblank_timer);
+    igd_ring_fini(s);
     g_free(s->unknown_seen);
     if (s->ap_map) {
         uint32_t page;
 
         qemu_bh_delete(s->ap_flush_bh);
-        for (page = 0; page < s->aperture_pages; page++) {
-            if (s->ap_map[page]) {
-                memory_region_del_subregion(&s->aperture, s->ap_map[page]);
-                object_unparent(OBJECT(s->ap_map[page]));
+        for (page = 0; page < s->map_pages; page++) {
+            if (s->ap_pool[page]) {
+                memory_region_del_subregion(&s->aperture, s->ap_pool[page]);
+                object_unparent(OBJECT(s->ap_pool[page]));
             }
         }
         g_free(s->ap_map);
+        g_free(s->ap_pool);
+        g_free(s->ap_pool_page);
         g_free(s->ap_unmap);
     }
     for (i = 0; i < IGD_NUM_HEADS; i++) {
@@ -1616,6 +1664,7 @@ static const Property igd_properties[] = {
     DEFINE_PROP_UINT32("aperture-mb", IntelIGDState, aperture_mb, 256),
     DEFINE_PROP_UINT32("tv", IntelIGDState, tv, IGD_TV_COMPOSITE),
     DEFINE_PROP_BOOL("tiling", IntelIGDState, tiling, true),
+    DEFINE_PROP_UINT32("map-pages", IntelIGDState, map_pages, 2048),
     DEFINE_PROP_STRING("vbios", IntelIGDState, vbios),
     DEFINE_EDID_PROPERTIES(IntelIGDState, lvds_ddc.edid_info),
 };

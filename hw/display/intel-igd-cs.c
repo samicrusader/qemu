@@ -1,8 +1,8 @@
 /*
  * Intel GMA integrated graphics (Gen4 / i965 class): command streamer
  *
- * The render ring is executed synchronously when the driver moves its
- * tail.  MI commands and the 2D blitter are emulated, and the 3D commands
+ * The render ring is executed when the driver moves its tail, in time
+ * slices so that a long batch does not hold up the rest of the machine.  MI commands and the 2D blitter are emulated, and the 3D commands
  * that X's RENDER composites use (intel-igd-render.c).  Other 3D (and
  * media) commands are length-decoded and skipped, each opcode being
  * reported once under -d unimp and every one traced, so what a guest needs
@@ -19,8 +19,13 @@
 #include "intel-igd-regs.h"
 #include "trace.h"
 
-/* work (dwords parsed plus pixels/16 blitted) one tail write may cause */
+/* work (dwords parsed plus pixels/16 blitted) one batch may cause */
 #define IGD_CS_BUDGET           (64u << 20)
+/* how long the ring runs at a time, and the pause between two runs */
+#define IGD_CS_SLICE_NS         (2 * SCALE_MS)
+#define IGD_CS_GAP_NS           (250 * SCALE_US)
+/* a single command taking this long is traced */
+#define IGD_CS_SLOW_NS          (5 * SCALE_MS)
 #define IGD_CMD_MAX             (0xff + 2)
 #define IGD_BATCH_CHAIN_MAX     1024
 #define IGD_BLT_MAX_DIM         8192
@@ -377,22 +382,56 @@ static void igd_cmd_3d(IntelIGDState *s, const uint32_t *cmd, uint32_t len)
  * Buffers
  */
 
-static void igd_batch_run(IntelIGDState *s, uint32_t addr)
+/*
+ * Run one command, traced when it alone takes long enough to be felt by
+ * the guest: the command streamer works under the BQL, so everything else
+ * waits for it.
+ */
+static void igd_cmd_run(IntelIGDState *s, const uint32_t *cmd, uint32_t len)
+{
+    int64_t t0 = get_clock();
+    int64_t ns;
+
+    switch (CMD_CLIENT(cmd[0])) {
+    case CLIENT_MI:
+        igd_cmd_mi(s, cmd, len);
+        break;
+    case CLIENT_2D:
+        igd_cmd_2d(s, cmd, len);
+        break;
+    case CLIENT_3D:
+        igd_cmd_3d(s, cmd, len);
+        break;
+    }
+    ns = get_clock() - t0;
+    if (ns >= IGD_CS_SLOW_NS) {
+        trace_intel_igd_cmd_slow(cmd[0], ns / SCALE_US);
+    }
+}
+
+/*
+ * Run the current batch buffer until it ends or the time slice is used
+ * up.  Returns false in the second case, the batch is then picked up where
+ * it stopped.
+ */
+static bool igd_batch_step(IntelIGDState *s, int64_t deadline)
 {
     uint32_t cmd[IGD_CMD_MAX];
-    int chain = 0;
 
-    trace_intel_igd_batch(addr);
     while (s->cs_budget) {
+        uint32_t addr = s->batch_addr;
         uint32_t len, i;
 
+        if (get_clock() >= deadline) {
+            return false;
+        }
         cmd[0] = igd_cs_read32(s, addr);
         len = igd_cmd_len(cmd[0]);
         if (!len) {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "intel-igd: bad command 0x%08x in batch at 0x%x\n",
                           cmd[0], addr);
-            return;
+            return true;
         }
         for (i = 1; i < len; i++) {
             cmd[i] = igd_cs_read32(s, addr + i * 4);
@@ -400,48 +439,50 @@ static void igd_batch_run(IntelIGDState *s, uint32_t addr)
         igd_reg_set(s, ACTHD_I965, addr);
         s->cs_budget -= MIN(s->cs_budget, len);
 
-        switch (CMD_CLIENT(cmd[0])) {
-        case CLIENT_MI:
+        if (CMD_CLIENT(cmd[0]) == CLIENT_MI) {
             if (MI_OPCODE(cmd[0]) == MI_BATCH_BUFFER_END) {
-                return;
+                return true;
             }
             if (MI_OPCODE(cmd[0]) == MI_BATCH_BUFFER_START) {
                 /* on this generation a batch can only chain to another */
-                if (++chain > IGD_BATCH_CHAIN_MAX) {
+                if (++s->batch_chain > IGD_BATCH_CHAIN_MAX) {
                     qemu_log_mask(LOG_GUEST_ERROR,
                                   "intel-igd: batch chain too long\n");
-                    return;
+                    return true;
                 }
-                addr = cmd[1] & ~3;
+                s->batch_addr = cmd[1] & ~3;
                 continue;
             }
-            igd_cmd_mi(s, cmd, len);
-            break;
-        case CLIENT_2D:
-            igd_cmd_2d(s, cmd, len);
-            break;
-        case CLIENT_3D:
-            igd_cmd_3d(s, cmd, len);
-            break;
         }
-        addr += len * 4;
+        igd_cmd_run(s, cmd, len);
+        s->batch_addr = addr + len * 4;
     }
     qemu_log_mask(LOG_GUEST_ERROR, "intel-igd: batch at 0x%x runs away\n",
-                  addr);
+                  s->batch_addr);
+    return true;
 }
 
+/*
+ * Execute the ring from HEAD to TAIL, a time slice at a time.  The rest
+ * is left to igd_ring_timer(), so that the vCPUs and the other devices
+ * (above all the audio, which the EAS software watches closely) get the
+ * BQL in between.  HEAD and ACTHD move as the work is done, as they do on
+ * the hardware.
+ */
 void igd_ring_run(IntelIGDState *s)
 {
     uint32_t ctl = igd_reg(s, PRB0_CTL);
     uint32_t start = igd_reg(s, PRB0_START);
     uint32_t size = (((ctl & RING_NR_PAGES) >> 12) + 1) * 4096;
     uint32_t cmd[IGD_CMD_MAX];
+    int64_t t0 = get_clock();
+    int64_t deadline = t0 + IGD_CS_SLICE_NS;
+    bool more = false;
 
     if (s->ring_busy || !(ctl & RING_VALID)) {
         return;
     }
     s->ring_busy = true;
-    s->cs_budget = IGD_CS_BUDGET;
 
     for (;;) {
         uint32_t head = igd_reg(s, PRB0_HEAD);
@@ -449,7 +490,21 @@ void igd_ring_run(IntelIGDState *s)
         uint32_t pos = (head & HEAD_ADDR) % size;
         uint32_t avail, len, i;
 
-        if (pos == tail % size || !s->cs_budget) {
+        if (s->batch_ring_len) {
+            /* HEAD still points at the MI_BATCH_BUFFER_START */
+            if (!igd_batch_step(s, deadline)) {
+                more = true;
+                break;
+            }
+            len = s->batch_ring_len;
+            s->batch_ring_len = 0;
+            goto advance;
+        }
+        if (pos == tail % size) {
+            break;
+        }
+        if (get_clock() >= deadline) {
+            more = true;
             break;
         }
         avail = ((tail % size) - pos + size) % size;
@@ -467,25 +522,25 @@ void igd_ring_run(IntelIGDState *s)
             cmd[i] = igd_cs_read32(s, start + (pos + i * 4) % size);
         }
         igd_reg_set(s, ACTHD_I965, start + pos);
-        s->cs_budget -= MIN(s->cs_budget, len);
 
-        switch (CMD_CLIENT(cmd[0])) {
-        case CLIENT_MI:
-            if (MI_OPCODE(cmd[0]) == MI_BATCH_BUFFER_START && len >= 2) {
-                igd_batch_run(s, cmd[1] & ~3);
-            } else if (MI_OPCODE(cmd[0]) != MI_BATCH_BUFFER_END) {
-                igd_cmd_mi(s, cmd, len);
-            }
-            break;
-        case CLIENT_2D:
-            igd_cmd_2d(s, cmd, len);
-            break;
-        case CLIENT_3D:
-            igd_cmd_3d(s, cmd, len);
-            break;
+        if (CMD_CLIENT(cmd[0]) == CLIENT_MI &&
+            MI_OPCODE(cmd[0]) == MI_BATCH_BUFFER_START && len >= 2) {
+            trace_intel_igd_batch(cmd[1] & ~3);
+            s->batch_addr = cmd[1] & ~3;
+            s->batch_chain = 0;
+            s->batch_ring_len = len;
+            s->cs_budget = IGD_CS_BUDGET;
+            continue;
+        }
+        if (CMD_CLIENT(cmd[0]) != CLIENT_MI ||
+            MI_OPCODE(cmd[0]) != MI_BATCH_BUFFER_END) {
+            s->cs_budget = IGD_CS_BUDGET;
+            igd_cmd_run(s, cmd, len);
         }
 
-        pos += len * 4;
+advance:
+        head = igd_reg(s, PRB0_HEAD);
+        pos = (head & HEAD_ADDR) % size + len * 4;
         if (pos >= size) {
             pos -= size;
             head += HEAD_WRAP_ONE;
@@ -494,11 +549,35 @@ void igd_ring_run(IntelIGDState *s)
     }
     igd_reg_set(s, ACTHD, igd_reg(s, ACTHD_I965));
     s->ring_busy = false;
+    trace_intel_igd_ring_slice((get_clock() - t0) / SCALE_US, more);
+    if (more) {
+        timer_mod(s->ring_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME) +
+                  IGD_CS_GAP_NS);
+    }
+}
+
+static void igd_ring_timer(void *opaque)
+{
+    igd_ring_run(opaque);
+}
+
+void igd_ring_init(IntelIGDState *s)
+{
+    s->ring_timer = timer_new_ns(QEMU_CLOCK_REALTIME, igd_ring_timer, s);
+}
+
+void igd_ring_fini(IntelIGDState *s)
+{
+    timer_free(s->ring_timer);
 }
 
 void igd_ring_reset(IntelIGDState *s)
 {
     s->ring_busy = false;
+    s->batch_ring_len = 0;
+    if (s->ring_timer) {
+        timer_del(s->ring_timer);
+    }
     igd_reg_set(s, PRB0_HEAD, 0);
     igd_reg_set(s, PRB0_TAIL, 0);
     igd_reg_set(s, PRB0_CTL, 0);

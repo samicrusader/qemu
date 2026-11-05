@@ -116,6 +116,7 @@ struct IntelIGDState {
     uint32_t aperture_mb;
     uint32_t tv;
     bool tiling;
+    uint32_t map_pages;
     char *vbios;
 
     uint32_t regs[IGD_NREGS];
@@ -124,7 +125,10 @@ struct IntelIGDState {
 
     /* direct mappings of aperture pages, see igd_map_page() */
     uint32_t aperture_pages;
-    MemoryRegion **ap_map;
+    MemoryRegion **ap_map;      /* by aperture page, NULL: traps */
+    MemoryRegion **ap_pool;     /* the regions behind ap_map, in use order */
+    uint32_t *ap_pool_page;     /* the page each one maps */
+    uint32_t ap_pool_next;      /* the one to take next */
     unsigned long *ap_unmap;
     bool ap_unmap_pending;
     QEMUBH *ap_flush_bh;
@@ -155,6 +159,10 @@ struct IntelIGDState {
     IntelIGD3D r3d;
     bool ring_busy;
     uint64_t cs_budget;
+    QEMUTimer *ring_timer;      /* runs the next time slice */
+    uint32_t batch_ring_len;    /* in a batch: length of its ring command */
+    uint32_t batch_addr;        /* next command of the batch */
+    int batch_chain;
     unsigned long *unknown_seen;            /* registers logged once */
     unsigned long warned_3d[BITS_TO_LONGS(0x10000)]; /* 3D opcodes logged */
 };
@@ -188,6 +196,8 @@ uint32_t igd_mmio_reg_read(IntelIGDState *s, uint32_t off);
 /* intel-igd-cs.c */
 void igd_ring_run(IntelIGDState *s);
 void igd_ring_reset(IntelIGDState *s);
+void igd_ring_init(IntelIGDState *s);
+void igd_ring_fini(IntelIGDState *s);
 
 /* intel-igd-render.c */
 bool igd_render_cmd(IntelIGDState *s, const uint32_t *cmd, uint32_t len);
