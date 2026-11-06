@@ -823,6 +823,22 @@ static void test_lle_play(void)
     for (int o = 0; o < 0x38; o += 4) {
         wr(&c2, SHM_MAILBOX + 12 + o, o == 0x24 ? 0xffffffffu : 0);
     }
+    if (g_getenv("STB_TULSA_PLAY_OPTS")) {
+        /*
+         * "off:val,...": PLAY_OPTIONS words as the caller passes them.
+         * Hollywood's (guest mailbox after its play, §172): 0:2,0x10:2.
+         */
+        g_auto(GStrv) v = g_strsplit(g_getenv("STB_TULSA_PLAY_OPTS"), ",", 0);
+
+        for (int k = 0; v[k]; k++) {
+            g_auto(GStrv) kv = g_strsplit(v[k], ":", 2);
+
+            if (kv[0] && kv[1]) {
+                wr(&c2, SHM_MAILBOX + 12 + (g_ascii_strtoull(kv[0], NULL, 0) & 0x3c),
+                   g_ascii_strtoull(kv[1], NULL, 0));
+            }
+        }
+    }
     wr(&c2, MU_IMR0, 1);
     {
         int64_t t0 = c2.vnow;
@@ -911,6 +927,57 @@ static void test_lle_play(void)
             }
             if (odr) {
                 wr(&c2, MU_ODR, odr);
+            }
+        }
+    }
+    if (g_getenv("STB_TULSA_AFTER")) {
+        /*
+         * STB_TULSA_AFTER="cmd:chan:arg,...": commands the host sends after
+         * the play (SendCommand, sub_1000188C; payload left as it was), each
+         * followed by 300 ms of board time.  For the post-play halt (§172).
+         */
+        g_auto(GStrv) v = g_strsplit(g_getenv("STB_TULSA_AFTER"), ",", 0);
+
+        for (int k = 0; v[k]; k++) {
+            unsigned cmd = 0, cch = 0, arg = 0;
+            int64_t t1;
+
+            if (sscanf(v[k], "%u:%u:%u", &cmd, &cch, &arg) < 1) {
+                continue;
+            }
+            wr(&c2, SHM_MAILBOX + 0, cmd);
+            wr(&c2, SHM_MAILBOX + 4, cch);
+            wr(&c2, SHM_MAILBOX + 8, arg);
+            wr(&c2, MU_IMR0, 1);
+            t1 = c2.vnow;
+            while (c2.vnow - t1 < (g_getenv("STB_TULSA_AFTER_MS") ?
+                   atoi(g_getenv("STB_TULSA_AFTER_MS")) : 300) * MS) {
+                uint32_t odr;
+
+                step(&c2, 1 * MS);
+                odr = rd(&c2, MU_ODR);
+                for (unsigned q = 0; q < 2; q++) {
+                    if (odr & (1u << q)) {
+                        g_test_message("after: cmd %u +%.0f ms chan %u code %u "
+                                       "handle %u", cmd, (c2.vnow - t1) / 1e6,
+                                       q, rd(&c2, CHBLK(q) + 0x10),
+                                       rd(&c2, CHBLK(q) + 0x14));
+                    }
+                }
+                if (odr) {
+                    wr(&c2, MU_ODR, odr);
+                }
+                if (qtest_qom_get_bool(c2.qts, ATU_PATH, "i960-halted")) {
+                    break;
+                }
+            }
+            g_test_message("after: cmd %u:%u:%u accepted=%d IMR0 0x%x IISR 0x%x "
+                           "IIMR 0x%x xint7 %" PRIu64, cmd, cch, arg,
+                           !rd(&c2, MU_IMR0), rd(&c2, MU_IMR0), rd(&c2, 0x24),
+                           rd(&c2, 0x28), qom_u64(&c2, "i960-irq-xint7"));
+            report_core(&c2, "after");
+            if (qtest_qom_get_bool(c2.qts, ATU_PATH, "i960-halted")) {
+                break;
             }
         }
     }

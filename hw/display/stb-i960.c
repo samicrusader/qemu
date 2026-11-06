@@ -837,8 +837,21 @@ I960IrqResult i960_interrupt(I960Core *c, unsigned vector)
      */
     uint32_t stack = (c->isp && !(c->pc & I960_PC_STATE)) ? c->isp
                                                           : c->reg[I960_SP];
-    uint32_t newfp = (stack + (I960_FRAME_ALIGN - 1)) &
-                     ~(uint32_t)(I960_FRAME_ALIGN - 1);
+    /*
+     * The record occupies the first 16 bytes at the (aligned) stack
+     * pointer and the new frame starts right after it, so FP-16 is the
+     * record and nothing below the interrupted SP is touched.  Putting the
+     * frame AT the aligned SP (record at SP-16) wrote PC/AC/vector over
+     * the 16 bytes just below SP - which is exactly where Nucleus's nested
+     * interrupt entry (0xa02e9b68: sp += 16; stq g0, -16(sp)) keeps the
+     * interrupted handler's g0..g3.  A timer tick (vector 0xd2) nesting
+     * over the select-9 handler (priority 22) then came back with g0 =
+     * 0x00162001 (its saved PC), g1 = 0 (AC), g2 = 0xd2 (vector), and the
+     * scheduler loaded 0x1c(g0): "memory access refused" at 0xa02e974c
+     * (TULSA.md section 172).
+     */
+    uint32_t newfp = ((stack + (I960_FRAME_ALIGN - 1)) &
+                      ~(uint32_t)(I960_FRAME_ALIGN - 1)) + 16;
     uint32_t handler = 0, saved_ip = c->ip;
     unsigned prio = vector >> 3;
     I960RegSet *s;
