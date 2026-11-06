@@ -1583,35 +1583,25 @@ static void stb_v2200_blit(STBTulsaV2200 *s, const uint8_t *p, bool replay)
         uint32_t code = pitch & 0xffff;             /* low half: the source */
         uint32_t wbytes = sw * bpp;
 
-        sstride = 0;
         /*
-         * Section 106.  `CSurfaceControl::BuildOverlayCommand` (STBTdde.dll)
-         * builds this word as `f(dest lPitch) << 16 | f(source lPitch)` -
-         * both halves through the *same* encoder - and writes the destination
-         * base pair as `base + lPitch` and `base`, which is where dstride
-         * above comes from.  So equal halves mean equal lPitch, and dstride
-         * already is that pitch exactly, with nothing to decode.
+         * Section 165.  The code is the V2200 Stride register field (spec
+         * section 4.3): STBTdde.dll's encoder is `_v2k_lbtostride` (vtbl slot
+         * 55, statically linked Verite board library), a table lookup that
+         * rounds the byte count up to the next representable stride, and
+         * `CreateSurfaceExt` allocates every surface at exactly that rounded
+         * pitch, so decoding the field gives lPitch exactly.  One encoder for
+         * both processors: 592/0x16, 704/0x46, 1536/0x52, 2048/0x60 and
+         * 3072/0x63 all fit.  The old `ceil(bytes/32)+3` bracket (section 80)
+         * fitted 0x16 and 0x63 by coincidence and turned the stock layout's
+         * 162-px clock (code 0x46, 176-px rows) into diagonal hash.
          *
-         * This matters because the encoder is per processor: section 80's
-         * `ceil(bytes/32) + 3` is the *graphics* one and fits the RGB plane
-         * (3072 -> 99, 592 -> 22), but the video processor's is a different
-         * function (2048 -> 96, 1536 -> 82) and a bracket derived from the
-         * graphics one is simply wrong for it.  The YUV border slots carry
-         * 0x00600060 and were being given 2976 bytes of source stride against
-         * a real 2048 - a 464-pixel shear per row, invisible only because the
-         * surface they read has been blank (section 99.5).
-         *
-         * Restricted to 16 bpp deliberately: the graphics bracket already
-         * gets the RGB plane right, so applying this there would change
-         * working behaviour for nothing.
+         *     stride = S0[code & 7] + S1[(code >> 4) & 7]
          */
-        if (bpp == 2 && code && (pitch >> 16) == code) {
-            sstride = dstride;
-        } else if (code > 3) {
-            uint32_t hi = (code - 3) * 32;
-            uint32_t lo = (code - 4) * 32 + 1;
+        {
+            static const uint16_t s0[8] = { 0, 256, 512, 1024, 4, 768, 576, 1152 };
+            static const uint16_t s1[8] = { 0, 16, 32, 64, 128, 1024, 2048, 4096 };
 
-            sstride = (wbytes >= lo && wbytes <= hi) ? wbytes : hi;
+            sstride = s0[code & 7] + s1[(code >> 4) & 7];
         }
         if (sstride < wbytes) {
             sstride = ROUND_UP(sw, 64) * bpp;       /* nonsense code: fall back */
