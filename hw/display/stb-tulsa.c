@@ -1373,6 +1373,8 @@ static void stb_atu_get_i960_u64(Object *obj, Visitor *v, const char *name,
         val = qatomic_read(&s->board.prof_slice_ns);
     } else if (!strcmp(name, "prof-slices")) {
         val = s->board.slices;
+    } else if (!strcmp(name, "i960-board-ns")) {
+        val = s->board.last_ns;     /* virtual time the core has reached */
     } else if (!strcmp(name, "prof-shm-n")) {
         val = qatomic_read(&s->prof_shm.n);
     } else if (!strcmp(name, "prof-shm-ns")) {
@@ -1439,7 +1441,7 @@ static void stb_atu_class_init(ObjectClass *klass, const void *data)
         "i960-timer1-expiries", "i960-imsk", "i960-cd-video", "i960-cd-audio",
         "i960-irq-tint0", "i960-irq-tint1", "i960-irq-xint2", "i960-irq-xint7",
         "i960-refused", "prof-slice-ns", "prof-slices", "prof-shm-n",
-        "prof-shm-ns", "prof-mu-n", "prof-mu-ns",
+        "prof-shm-ns", "prof-mu-n", "prof-mu-ns", "i960-board-ns",
     };
     for (int i = 0; i < ARRAY_SIZE(u64s); i++) {
         object_class_property_add(klass, u64s[i], "uint64",

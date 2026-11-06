@@ -20,6 +20,7 @@
 #include "qobject/qdict.h"
 #include "libqos/pci.h"
 #include "libqos/pci-pc.h"
+#include "qemu/bswap.h"
 
 #define SLOT            5
 #define ATU_PATH        "/machine/peripheral/tulsa/atu"
@@ -49,6 +50,7 @@ typedef struct {
     uint32_t entry;
     bool ok;                /* boot reached the start store */
     int64_t vnow;           /* virtual ns since the start store */
+    bool threaded;          /* i960-thread=on: step() waits for the board */
 } Card;
 
 static Card card;
@@ -63,10 +65,26 @@ static void wr(Card *c, uint64_t off, uint32_t v)
     qpci_io_writel(c->atu, c->bar, off, v);
 }
 
+static uint64_t qom_u64(Card *c, const char *prop);
+
+/*
+ * With the board thread (section 178) the core runs on its own after the
+ * clock moves; wait (wall time) until it has covered the new virtual time,
+ * so a threaded run sees the same board progress per step as the timer.
+ */
 static void step(Card *c, int64_t ns)
 {
-    qtest_clock_step(c->qts, ns);
+    int64_t now = qtest_clock_step(c->qts, ns);
+
     c->vnow += ns;
+    for (int i = 0; c->threaded && i < 20000; i++) {
+        if (!qtest_qom_get_bool(c->qts, ATU_PATH, "i960-running") ||
+            qtest_qom_get_bool(c->qts, ATU_PATH, "i960-halted") ||
+            (int64_t)qom_u64(c, "i960-board-ns") >= now - 1 * MS) {
+            break;
+        }
+        g_usleep(200);
+    }
 }
 
 static QDict *qom_get(Card *c, const char *prop)
@@ -118,6 +136,7 @@ static Card *card_open(Card *c, const char *extra)
     g_assert(c->atu);
     qpci_device_enable(c->atu);
     c->bar = qpci_iomap(c->atu, 0, &c->bar_size);
+    c->threaded = strstr(extra, "i960-thread=on") != NULL;
     return c;
 }
 
@@ -1162,6 +1181,87 @@ static void test_lle_thread(void)
     card_close(&c2);
 }
 
+/*
+ * Section 178: slot fills in the shapes NT's ReadFile can produce into the
+ * user view of BAR0 (bulk copies, odd starts and lengths, 2- and 4-byte
+ * stores straddling alignment), with the board thread running and the BAR
+ * lockless, all read back several ways.  The area is above the deployed
+ * rings (0xa0381000..0xa0782000) and unused by the firmware.
+ */
+static void test_lle_fill_shapes(void)
+{
+    const uint64_t off = 0x7c0000;
+    const size_t len = 0x20000;
+    Card c2;
+    g_autofree uint8_t *pat = g_malloc(len);
+    g_autofree uint8_t *want = g_malloc0(len);
+    g_autofree uint8_t *got = g_malloc0(len);
+    uint64_t pa, n0, n1;
+    int i;
+
+    memset(&c2, 0, sizeof(c2));
+    if (!card_boot(&c2, ",lle-i960=on -global stb-tulsa-atu.i960-thread=on"
+                        " -global stb-tulsa-atu.i960-lockless=on")) {
+        card_close(&c2);
+        return;
+    }
+    for (i = 0; i < 300 && !rd(&c2, SHM_READY); i++) {
+        step(&c2, 10 * MS);
+    }
+    g_assert_cmpuint(rd(&c2, SHM_READY), !=, 0);
+    g_assert_false(c2.bar.is_io);
+    pa = c2.bar.addr + off;
+    for (size_t k = 0; k < len; k++) {
+        pat[k] = (uint8_t)(k * 131 + 7 + (k >> 8));
+    }
+    n0 = qom_u64(&c2, "prof-shm-n");
+
+    /* bulk, odd start and odd length, while the core runs */
+    qpci_memwrite(c2.atu, c2.bar, off + 1, pat + 1, 0x10003);
+    memcpy(want + 1, pat + 1, 0x10003);
+    step(&c2, 5 * MS);
+    qtest_bufwrite(c2.qts, pa + 0x10005, pat + 0x10005, 0x7ffb);
+    memcpy(want + 0x10005, pat + 0x10005, 0x7ffb);
+    step(&c2, 5 * MS);
+    /* single stores straddling alignment */
+    for (unsigned k = 0; k < 64; k++) {
+        uint64_t o = 0x18100 + k * 8 + (k & 3);
+        uint32_t v = 0x11223344u ^ (k * 0x01010101u);
+
+        if (k & 1) {
+            qtest_writel(c2.qts, pa + o, v);
+            stl_le_p(want + o, v);
+        } else {
+            qtest_writew(c2.qts, pa + o, v);
+            stw_le_p(want + o, v);
+        }
+    }
+    step(&c2, 5 * MS);
+    n1 = qom_u64(&c2, "prof-shm-n");
+
+    qpci_memread(c2.atu, c2.bar, off, got, len);
+    for (size_t k = 0; k < len; k++) {
+        if (got[k] != want[k]) {
+            g_test_message("fill-shapes: memread mismatch at +0x%zx: "
+                           "0x%02x want 0x%02x", k, got[k], want[k]);
+            g_assert_not_reached();
+        }
+    }
+    memset(got, 0, len);
+    qtest_bufread(c2.qts, pa, got, len);
+    g_assert_cmpmem(got, len, want, len);
+    for (unsigned k = 0; k < 64; k++) {
+        uint64_t o = 0x18100 + k * 8 + (k & 3);
+
+        g_assert_cmphex(qtest_readl(c2.qts, pa + o), ==, ldl_le_p(want + o));
+    }
+    g_test_message("fill-shapes: %" PRIu64 " window accesses for the fills; "
+                   "0x%zx bytes intact", n1 - n0, len);
+    report_core(&c2, "fill-shapes");
+    g_assert_false(qom_bool(&c2, ATU_PATH, "i960-halted"));
+    card_close(&c2);
+}
+
 /* The init self-test exactly as Hollywood sends it: audio only. */
 static void test_lle_play_audio(void)
 {
@@ -1188,6 +1288,7 @@ int main(int argc, char **argv)
     qtest_add_func("/stb-tulsa/lle/play", test_lle_play);
     qtest_add_func("/stb-tulsa/lle/play-audio", test_lle_play_audio);
     qtest_add_func("/stb-tulsa/lle/thread", test_lle_thread);
+    qtest_add_func("/stb-tulsa/lle/fill-shapes", test_lle_fill_shapes);
     qtest_add_func("/stb-tulsa/hle/e-ready-handover", test_hle_ready);
     {
         int rc = g_test_run();
