@@ -246,6 +246,16 @@ stb_tulsa_initboard(uint32_t mode, uint32_t asrc, uint32_t genlock, uint32_t del
 stb_tulsa_status(const char *from, const char *to) "board status %s -> %s"
 stb_tulsa_reply(uint32_t omr0, uint32_t omr1) "reply omr0=0x%08x omr1=0x%08x"
 stb_tulsa_core_reset(void) "i960 core reset via bridge EBCR bit 5"
+
+# stb-tulsa-board.c (lle=on: the i960 side of the board)
+stb_board_start(uint32_t entry, uint32_t timer_hz, uint32_t mips) "i960 start at 0x%08x (timer %u Hz, %u MIPS)"
+stb_board_halt(const char *why, uint32_t ip, uint32_t word, uint64_t icount) "i960 HALT: %s at ip 0x%08x word 0x%08x after %" PRIu64 " instructions"
+stb_board_reset(uint64_t icount) "i960 stopped and board cleared after %" PRIu64 " instructions"
+stb_board_mu_write(const char *reg, uint32_t val, uint32_t ip) "i960 MU wr %s = 0x%08x (ip 0x%08x)"
+stb_board_irq(unsigned bit, unsigned vector, uint32_t ipnd, uint32_t ip) "i960 irq: IPND bit %u -> vector 0x%02x (IPND now 0x%08x) interrupted ip 0x%08x"
+stb_board_syscall(unsigned index, uint32_t ip) "i960 calls %u at ip 0x%08x"
+stb_board_i2c_start(uint8_t addr, uint32_t ip) "i960 I2C start 0x%02x (ip 0x%08x)"
+stb_board_unknown(const char *where, const char *dir, uint32_t addr, uint32_t val, uint32_t ip) "i960 first %s %s 0x%08x = 0x%08x (ip 0x%08x)"
 stb_v2200_reg_read(const char *role, uint64_t addr, uint32_t val) "v2200(%s) rd 0x%" PRIx64 " = 0x%08x"
 stb_v2200_reg_write(const char *role, uint64_t addr, uint32_t val) "v2200(%s) wr 0x%" PRIx64 " = 0x%08x"
 stb_v2200_ff_retire(const char *role, uint64_t block) "v2200(%s) flicker filter at 0x%06" PRIx64 " retired (no microcode)"

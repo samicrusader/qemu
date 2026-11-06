@@ -31,6 +31,7 @@
 #include "ui/surface.h"
 #include "stb-v2200.h"
 #include "stb-v2200-pix.h"
+#include "stb-tulsa-board.h"
 
 /* None of these are in pci_ids.h. */
 #define PCI_VENDOR_ID_STB               0x10b4
@@ -92,6 +93,10 @@
 #define STB_OISR_OMR0     (1u << 0)
 #define STB_OISR_OMR1     (1u << 1)
 #define STB_OISR_DOORBELL (1u << 2)
+/* IISR, the i960's view of the host's stores (i960RP MU; lle only). */
+#define STB_IISR_IMR0     (1u << 0)
+#define STB_IISR_IMR1     (1u << 1)
+#define STB_IISR_DOORBELL (1u << 2)
 
 /*
  * Outbound doorbell bits, read straight off STBTCtl.dll's decoder
@@ -628,11 +633,37 @@ struct STBTulsaATU {
     uint32_t        commands_seen;
     uint32_t        last_command;
 
+    /*
+     * lle=on: the real firmware runs on the i960 core in `board`, and the
+     * HLE command emulation, READY handover, self-test publish and field
+     * doorbell are all off.  See stb-tulsa-board.c.
+     */
+    STBTulsaBoard board;
+
     /* Properties. */
     uint32_t dram_size;
     uint32_t notify_delay_ms;     /* board latency before a stream notify */
     bool     vertical_doorbell;   /* ring the per-field ODR bits (68.7)   */
+    bool     lle;                 /* i960 LLE (stb-tulsa's lle / lle-i960) */
+    Error   *migration_blocker;   /* LLE board state is not migrated      */
+    uint32_t timer_hz;            /* i960 timer clock, lle only           */
+    uint32_t i960_mips;           /* instructions per virtual second / 1e6 */
+    char    *cd_out;              /* CD-port dump prefix (.video/.audio)  */
+    bool     sti_readback;        /* select 9 +0x25 read/write (section 168) */
 };
+
+/* Recompute INTA from OISR/OIMR; also called from the board side. */
+void stb_atu_update_irq(STBTulsaATU *s);
+
+/*
+ * IISR as the i960RP presents it under lle: the doorbell bit (2) is not a
+ * stored bit but "IDR has a bit set", so a W1C of IISR cannot lose a
+ * pending doorbell.  The other bits are stored and W1C.
+ */
+static inline uint32_t stb_atu_iisr(const STBTulsaATU *s)
+{
+    return (s->iisr & ~STB_IISR_DOORBELL) | (s->idr ? STB_IISR_DOORBELL : 0);
+}
 
 /*
  * Host wall-clock accounting, in buckets.  Measured on
@@ -809,7 +840,13 @@ struct STBTulsa {
     uint32_t dram_size;
     uint32_t notify_delay_ms;
     bool     vertical_doorbell;
-    bool     lle;                 /* propagated to both V2200 children    */
+    bool     lle;                 /* shorthand: lle-i960 + lle-v2200       */
+    bool     lle_i960;            /* the ATU's i960 board (lle=on there)   */
+    bool     lle_v2200;           /* both V2200 children                   */
+    uint32_t timer_hz;            /* forwarded to the ATU (lle only)       */
+    uint32_t i960_mips;
+    bool     sti_readback;
+    char    *cd_out;
     char    *video_file;        /* forwarded to the SAA7146, section 82 */
     char    *video_listen;      /* likewise, the live socket             */
 };

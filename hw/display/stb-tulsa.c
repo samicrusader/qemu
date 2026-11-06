@@ -12,10 +12,12 @@
 #include "qemu/sockets.h"
 #include "io/net-listener.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/pci/pci.h"
 #include "hw/core/cpu.h"
 #include "migration/vmstate.h"
+#include "migration/blocker.h"
 #include "trace.h"
 #include "stb-tulsa.h"
 
@@ -105,7 +107,7 @@ static const char *stb_v2200_handler_name(uint32_t addr)
  * ATU - i960RP Address Translation Unit, function 1
  * ================================================================== */
 
-static void stb_atu_update_irq(STBTulsaATU *s)
+void stb_atu_update_irq(STBTulsaATU *s)
 {
     int level = (s->oisr & ~s->oimr) != 0;
 
@@ -215,6 +217,9 @@ static void stb_atu_field_start(STBTulsaATU *s, bool run)
 
 static void stb_atu_set_status(STBTulsaATU *s, STBBoardStatus st)
 {
+    if (s->lle) {
+        return;     /* the firmware publishes its own status under LLE */
+    }
     if (s->status == st) {
         return;
     }
@@ -613,7 +618,7 @@ static uint64_t stb_atu_mu_read(void *opaque, hwaddr addr, unsigned size)
         break;
 
     case STB_MU_IDR:  val = s->idr;  break;
-    case STB_MU_IISR: val = s->iisr; break;
+    case STB_MU_IISR: val = s->lle ? stb_atu_iisr(s) : s->iisr; break;
     case STB_MU_IIMR: val = s->iimr; break;
     case STB_MU_ODR:  val = s->odr;  break;
     case STB_MU_OISR: val = s->oisr; break;
@@ -635,6 +640,21 @@ static void stb_atu_mu_write(void *opaque, hwaddr addr, uint64_t val,
 
     switch (addr) {
     case STB_MU_IMR0:
+        if (s->fw_started && s->lle) {
+            /*
+             * LLE: the firmware's own MU HISR (0xa02e4e1c in the 1999
+             * build) reads IMR0 and decides - 1 is the mailbox, anything
+             * else a window base it loads into PIATVR and echoes in OMR1 -
+             * and then zeroes IMR0, which is what the host polls for.  So
+             * the host's store only lands in the register and raises
+             * inbound message 0 (IISR bit 0).
+             */
+            s->imr[0] = val;
+            s->iisr |= STB_IISR_IMR0;
+            trace_stb_tulsa_mu_write("IMR0 (lle)", val);
+            stb_board_mu_changed(&s->board);
+            break;
+        }
         if (s->fw_started) {
             /*
              * Once the firmware is running, IMR0 stops being the window
@@ -680,6 +700,17 @@ static void stb_atu_mu_write(void *opaque, hwaddr addr, uint64_t val,
          */
         trace_stb_tulsa_mu_write("IMR1", val);
         s->imr[1] = val;
+        if (val >= STB_I960_DRAM_BASE && s->lle) {
+            /*
+             * LLE: the guest has just downloaded the real STBT960.hex through
+             * the BAR, so start the core at the address it hands over - no
+             * ELF is loaded.  Starting again (InitBoard runs per service
+             * bounce) restarts the core from scratch.
+             */
+            s->fw_started = true;
+            stb_board_start(&s->board, val);
+            break;
+        }
         if (val >= STB_I960_DRAM_BASE) {
             s->fw_started = true;
             /*
@@ -702,6 +733,12 @@ static void stb_atu_mu_write(void *opaque, hwaddr addr, uint64_t val,
          * does.
          */
         trace_stb_tulsa_mu_write("IDR", val);
+        if (s->lle) {
+            /* Host sets doorbell bits; the firmware acknowledges them. */
+            s->idr |= val;              /* IISR bit 2 follows IDR */
+            stb_board_mu_changed(&s->board);
+            break;
+        }
         s->idr = val;
         if (val) {
             stb_atu_doorbell(s);
@@ -711,10 +748,16 @@ static void stb_atu_mu_write(void *opaque, hwaddr addr, uint64_t val,
     case STB_MU_IISR:
         trace_stb_tulsa_mu_write("IISR", val);
         s->iisr = val;
+        if (s->lle) {
+            stb_board_mu_changed(&s->board);
+        }
         break;
     case STB_MU_IIMR:
         trace_stb_tulsa_mu_write("IIMR", val);
         s->iimr = val;
+        if (s->lle) {
+            stb_board_mu_changed(&s->board);
+        }
         break;
 
     case STB_MU_ODR:
@@ -841,10 +884,56 @@ static void stb_dump_guest_code(STBTulsaATU *s, uint64_t pc)
     trace_stb_tulsa_guest_code(pc - 8, hex);
 }
 
+/*
+ * lle=on: the BAR is a window into the i960's local map at the selected
+ * base, so it is routed through the board rather than folded into DRAM.  A
+ * base of 0xE0000000 (STBTCtl's sub_10001796 selects it) reaches the device
+ * window; with the HLE fold every such access landed on DRAM offset 0 and
+ * clobbered firmware-visible memory.  Unmapped local addresses are refused:
+ * logged, reads return 0, writes dropped.  No window selected yet means the
+ * DRAM base, as the fold assumes.
+ */
+static uint32_t stb_atu_lle_local(STBTulsaATU *s, hwaddr addr)
+{
+    uint32_t base = s->window_valid ? s->window : STB_I960_DRAM_BASE;
+
+    return base + (uint32_t)addr;
+}
+
+static uint64_t stb_atu_lle_read(STBTulsaATU *s, hwaddr addr, unsigned size)
+{
+    uint32_t local = stb_atu_lle_local(s, addr);
+    uint8_t buf[8] = { 0 };
+
+    if (!stb_board_host_access(&s->board, local, buf, size, false)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "stb-tulsa: host read of i960 local "
+                      "0x%08x (window 0x%08x + 0x%" HWADDR_PRIx ") is "
+                      "unmapped; reads 0\n", local, s->window, addr);
+        return 0;
+    }
+    return ldn_le_p(buf, size);
+}
+
+static void stb_atu_lle_write(STBTulsaATU *s, hwaddr addr, uint64_t val,
+                              unsigned size)
+{
+    uint32_t local = stb_atu_lle_local(s, addr);
+    uint8_t buf[8];
+
+    stn_le_p(buf, size, val);
+    if (!stb_board_host_access(&s->board, local, buf, size, true)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "stb-tulsa: host write of i960 local "
+                      "0x%08x (window 0x%08x + 0x%" HWADDR_PRIx ") is "
+                      "unmapped; dropped\n", local, s->window, addr);
+    }
+}
+
 static uint64_t stb_atu_shm_read(void *opaque, hwaddr addr, unsigned size)
 {
     STBTulsaATU *s = opaque;
-    uint32_t val = ldn_le_p(s->shm + stb_atu_window_offset(s, addr), size);
+    uint32_t val = s->lle ? stb_atu_lle_read(s, addr, size)
+                          : ldn_le_p(s->shm + stb_atu_window_offset(s, addr),
+                                     size);
 
     if (addr < STB_TULSA_ATU_TRACE_LIMIT) {
         uint64_t pc = stb_guest_pc();
@@ -859,7 +948,11 @@ static void stb_atu_shm_write(void *opaque, hwaddr addr, uint64_t val,
 {
     STBTulsaATU *s = opaque;
 
-    stn_le_p(s->shm + stb_atu_window_offset(s, addr), size, val);
+    if (s->lle) {
+        stb_atu_lle_write(s, addr, val, size);
+    } else {
+        stn_le_p(s->shm + stb_atu_window_offset(s, addr), size, val);
+    }
     if (addr < STB_TULSA_ATU_TRACE_LIMIT) {
         trace_stb_tulsa_atu_access("wr", addr, size, val, s->window,
                                    stb_guest_pc());
@@ -874,7 +967,7 @@ static void stb_atu_shm_write(void *opaque, hwaddr addr, uint64_t val,
      * programming, and starting card 0".  Nothing here needs the interval, so
      * complete the handover immediately.
      */
-    if (addr == STB_SHM_READY && val == 0) {
+    if (addr == STB_SHM_READY && val == 0 && !s->lle) {
         s->status = STB_BOARD_RESET;          /* force the transition to fire */
         stb_atu_set_status(s, STB_BOARD_RUNNING);
         stb_atu_reply(s, STB_READY_PRESENT | STB_READY_RUNNING, s->window);
@@ -900,6 +993,20 @@ static void stb_atu_reset_shmem(STBTulsaATU *s)
 static void stb_atu_realize(PCIDevice *pdev, Error **errp)
 {
     STBTulsaATU *s = STB_TULSA_ATU(pdev);
+
+    if (s->lle) {
+        if (s->dram_size < STB_BRD_DRAM_MIN) {
+            error_setg(errp, "stb-tulsa: lle needs dram-size >= 0x%x (the "
+                       "i960 bottom frame and interrupt stack live in DRAM)",
+                       STB_BRD_DRAM_MIN);
+            return;
+        }
+        error_setg(&s->migration_blocker,
+                   "stb-tulsa: i960 LLE board state is not migratable");
+        if (migrate_add_blocker(&s->migration_blocker, errp) < 0) {
+            return;
+        }
+    }
 
     pci_config_set_interrupt_pin(pdev->config, 1); /* INTA, level, shared */
 
@@ -941,6 +1048,29 @@ static void stb_atu_realize(PCIDevice *pdev, Error **errp)
     s->shm = s->dram;
     stb_atu_reset_shmem(s);
     s->oimr = 0xff;  /* the driver's own reset value: all masked */
+
+    /* The i960's side of the board; stepped only under lle=on. */
+    stb_board_init(&s->board, s);
+}
+
+static void stb_atu_exit(PCIDevice *pdev)
+{
+    STBTulsaATU *s = STB_TULSA_ATU(pdev);
+
+    stb_board_finalize(&s->board);
+    if (s->field_timer) {
+        timer_free(s->field_timer);
+        s->field_timer = NULL;
+    }
+    for (int i = 0; i < STB_TULSA_CHANNELS; i++) {
+        if (s->chan[i].notify_timer) {
+            timer_free(s->chan[i].notify_timer);
+            s->chan[i].notify_timer = NULL;
+        }
+    }
+    migrate_del_blocker(&s->migration_blocker);
+    g_free(s->dram);
+    s->dram = s->shm = NULL;
 }
 
 static void stb_atu_reset_hold(Object *obj, ResetType type)
@@ -952,6 +1082,10 @@ static void stb_atu_reset_hold(Object *obj, ResetType type)
     s->idr = s->iisr = s->odr = s->oisr = 0;
     s->iimr = s->oimr = 0xff;
     s->status = STB_BOARD_RESET;
+    /* Stops the i960 and clears the board side (also EBCR bit 5). */
+    if (s->board.atu) {
+        stb_board_reset(&s->board);
+    }
     s->fw_started = false;
     s->window_valid = false;
     s->window = 0;
@@ -1008,7 +1142,77 @@ static const Property stb_atu_properties[] = {
     DEFINE_PROP_UINT32("dram-size", STBTulsaATU, dram_size, 8 * MiB),
     DEFINE_PROP_UINT32("notify-delay-ms", STBTulsaATU, notify_delay_ms, 10),
     DEFINE_PROP_BOOL("vertical-doorbell", STBTulsaATU, vertical_doorbell, true),
+    DEFINE_PROP_BOOL("lle", STBTulsaATU, lle, false),
+    DEFINE_PROP_UINT32("timer-hz", STBTulsaATU, timer_hz,
+                       STB_BRD_TIMER_HZ_DEFAULT),
+    DEFINE_PROP_UINT32("i960-mips", STBTulsaATU, i960_mips,
+                       STB_BRD_MIPS_DEFAULT),
+    DEFINE_PROP_STRING("cd-out", STBTulsaATU, cd_out),
+    DEFINE_PROP_BOOL("i960-sti-readback", STBTulsaATU, sti_readback, false),
 };
+
+/*
+ * Read-only views of the i960 for tests and QMP: whether it is running,
+ * whether it halted, where, and how far it got.
+ */
+static void stb_atu_get_i960_bool(Object *obj, Visitor *v, const char *name,
+                                  void *opaque, Error **errp)
+{
+    STBTulsaATU *s = STB_TULSA_ATU(obj);
+    bool val = !strcmp(name, "i960-halted") ? s->board.halted
+                                             : s->board.running;
+
+    visit_type_bool(v, name, &val, errp);
+}
+
+static void stb_atu_get_i960_u64(Object *obj, Visitor *v, const char *name,
+                                 void *opaque, Error **errp)
+{
+    STBTulsaATU *s = STB_TULSA_ATU(obj);
+    uint64_t val;
+
+    if (!strcmp(name, "i960-icount")) {
+        val = s->board.core.icount;
+    } else if (!strcmp(name, "i960-ip")) {
+        val = s->board.halted ? s->board.core.halt_ip : s->board.core.ip;
+    } else if (!strcmp(name, "i960-timer0-expiries")) {
+        val = s->board.expiries[0];
+    } else if (!strcmp(name, "i960-timer1-expiries")) {
+        val = s->board.expiries[1];
+    } else if (!strcmp(name, "i960-imsk")) {
+        val = s->board.imsk;
+    } else if (!strcmp(name, "i960-cd-video")) {
+        val = s->board.cd_bytes[0];
+    } else if (!strcmp(name, "i960-irq-tint0")) {
+        val = s->board.delivered[12];     /* delivered, vector from IMAP2 */
+    } else if (!strcmp(name, "i960-irq-tint1")) {
+        val = s->board.delivered[13];
+    } else if (!strcmp(name, "i960-irq-xint2")) {
+        val = s->board.delivered[2];
+    } else if (!strcmp(name, "i960-irq-xint7")) {
+        val = s->board.delivered[7];
+    } else {
+        val = s->board.cd_bytes[1];
+    }
+    visit_type_uint64(v, name, &val, errp);
+}
+
+static void stb_atu_get_i960_str(Object *obj, Visitor *v, const char *name,
+                                 void *opaque, Error **errp)
+{
+    STBTulsaATU *s = STB_TULSA_ATU(obj);
+    char *val;
+
+    if (!strcmp(name, "i960-backtrace")) {
+        val = stb_board_backtrace(&s->board);
+    } else {
+        val = g_strdup(s->board.halted && s->board.core.halt_reason ?
+                       s->board.core.halt_reason : "");
+    }
+
+    visit_type_str(v, name, &val, errp);
+    g_free(val);
+}
 
 static void stb_atu_class_init(ObjectClass *klass, const void *data)
 {
@@ -1017,6 +1221,7 @@ static void stb_atu_class_init(ObjectClass *klass, const void *data)
     ResettableClass *rc = RESETTABLE_CLASS(klass);
 
     k->realize   = stb_atu_realize;
+    k->exit      = stb_atu_exit;
     k->vendor_id = PCI_VENDOR_ID_STB;
     k->device_id = PCI_DEVICE_ID_STB_TULSA_ATU;
     k->class_id  = PCI_CLASS_DISPLAY_OTHER;
@@ -1027,6 +1232,24 @@ static void stb_atu_class_init(ObjectClass *klass, const void *data)
     dc->desc = "STB Tulsa i960RP ATU";
     device_class_set_props(dc, stb_atu_properties);
     set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
+
+    object_class_property_add(klass, "i960-running", "bool",
+                              stb_atu_get_i960_bool, NULL, NULL, NULL);
+    object_class_property_add(klass, "i960-halted", "bool",
+                              stb_atu_get_i960_bool, NULL, NULL, NULL);
+    object_class_property_add(klass, "i960-halt-reason", "str",
+                              stb_atu_get_i960_str, NULL, NULL, NULL);
+    object_class_property_add(klass, "i960-backtrace", "str",
+                              stb_atu_get_i960_str, NULL, NULL, NULL);
+    static const char *const u64s[] = {
+        "i960-icount", "i960-ip", "i960-timer0-expiries",
+        "i960-timer1-expiries", "i960-imsk", "i960-cd-video", "i960-cd-audio",
+        "i960-irq-tint0", "i960-irq-tint1", "i960-irq-xint2", "i960-irq-xint7",
+    };
+    for (int i = 0; i < ARRAY_SIZE(u64s); i++) {
+        object_class_property_add(klass, u64s[i], "uint64",
+                                  stb_atu_get_i960_u64, NULL, NULL, NULL);
+    }
 }
 
 /* ================================================================== *
@@ -3359,6 +3582,13 @@ static void stb_tulsa_realize(PCIDevice *dev, Error **errp)
                        s->vertical_doorbell);
     qdev_prop_set_uint32(DEVICE(&s->atu), "notify-delay-ms",
                          s->notify_delay_ms);
+    qdev_prop_set_bit(DEVICE(&s->atu), "lle", s->lle || s->lle_i960);
+    qdev_prop_set_uint32(DEVICE(&s->atu), "timer-hz", s->timer_hz);
+    qdev_prop_set_uint32(DEVICE(&s->atu), "i960-mips", s->i960_mips);
+    qdev_prop_set_bit(DEVICE(&s->atu), "i960-sti-readback", s->sti_readback);
+    if (s->cd_out) {
+        qdev_prop_set_string(DEVICE(&s->atu), "cd-out", s->cd_out);
+    }
     if (!qdev_realize(DEVICE(&s->atu), BUS(primary), errp)) {
         return;
     }
@@ -3383,7 +3613,7 @@ static void stb_tulsa_realize(PCIDevice *dev, Error **errp)
      */
     qdev_prop_set_int32(DEVICE(&s->rgb), "addr", STB_TULSA_DEVFN_V2200RGB);
     qdev_prop_set_string(DEVICE(&s->rgb), "role", "rgb");
-    qdev_prop_set_bit(DEVICE(&s->rgb), "lle", s->lle);
+    qdev_prop_set_bit(DEVICE(&s->rgb), "lle", s->lle || s->lle_v2200);
     DEVICE(&s->rgb)->id = g_strdup("tulsa-rgb");
     if (!qdev_realize(DEVICE(&s->rgb), BUS(sec), errp)) {
         return;
@@ -3391,7 +3621,7 @@ static void stb_tulsa_realize(PCIDevice *dev, Error **errp)
 
     qdev_prop_set_int32(DEVICE(&s->yuv), "addr", STB_TULSA_DEVFN_V2200YUV);
     qdev_prop_set_string(DEVICE(&s->yuv), "role", "yuv");
-    qdev_prop_set_bit(DEVICE(&s->yuv), "lle", s->lle);
+    qdev_prop_set_bit(DEVICE(&s->yuv), "lle", s->lle || s->lle_v2200);
     DEVICE(&s->yuv)->id = g_strdup("tulsa-yuv");
     if (!qdev_realize(DEVICE(&s->yuv), BUS(sec), errp)) {
         return;
@@ -3455,6 +3685,21 @@ static const Property stb_tulsa_properties[] = {
      * make that path redundant rather than to replace it before it can.
      */
     DEFINE_PROP_BOOL("lle", STBTulsa, lle, false),
+    /*
+     * The two LLE halves separately, so a guest boot can change one at a
+     * time.  `lle=on` is the shorthand for both and means what it always
+     * did.
+     */
+    DEFINE_PROP_BOOL("lle-i960", STBTulsa, lle_i960, false),
+    DEFINE_PROP_BOOL("lle-v2200", STBTulsa, lle_v2200, false),
+    /* lle only: i960 timer clock, core speed, CD-port dump (see the ATU). */
+    DEFINE_PROP_UINT32("timer-hz", STBTulsa, timer_hz,
+                       STB_BRD_TIMER_HZ_DEFAULT),
+    DEFINE_PROP_UINT32("i960-mips", STBTulsa, i960_mips,
+                       STB_BRD_MIPS_DEFAULT),
+    DEFINE_PROP_STRING("cd-out", STBTulsa, cd_out),
+    /* select 9 +0x25 as a read/write register; off: see stb-tulsa-board.c */
+    DEFINE_PROP_BOOL("i960-sti-readback", STBTulsa, sti_readback, false),
     DEFINE_PROP_STRING("video-file", STBTulsa, video_file),
     DEFINE_PROP_STRING("video-listen", STBTulsa, video_listen),
 };
