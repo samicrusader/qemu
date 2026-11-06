@@ -1177,22 +1177,74 @@ static bool stb_board_write_map(void *opaque, uint32_t a, const void *buf,
     return false;
 }
 
+/* True if [a, a+len) lies in no region the board decodes at all. */
+static bool stb_board_unmapped(STBTulsaBoard *b, uint32_t a, unsigned len)
+{
+    STBTulsaATU *s = ATU(b);
+
+    return !in(a, len, IDLE_ADDR, sizeof(b->idle)) &&
+           !in(a, len, STB_I960_DRAM_BASE, s->dram_size) &&
+           !in(a, len, 0, STB_BRD_LOWMEM_SIZE) &&
+           !in(a, len, DESC_BASE, STB_BRD_DESC_SIZE) &&
+           !in(a, len, DESC2_BASE, STB_BRD_DESC2_SIZE) &&
+           !in(a, len, STB_BRD_PMMR_BASE, STB_BRD_PMMR_SIZE) &&
+           !in(a, len, STB_BRD_TMR_BASE, STB_BRD_TMR_SIZE) &&
+           !in(a, len, STB_BRD_MMR_BASE, STB_BRD_MMR_SIZE) &&
+           !in(a, len, STB_BRD_DEV_BASE, STB_BRD_DEV_SIZE) &&
+           !in(a, len, STB_BRD_CD_BASE, STB_BRD_CD_SIZE);
+}
+
+/* LOG_GUEST_ERROR once per distinct address (bounded). */
+static void stb_board_unmapped_log(STBTulsaBoard *b, const char *what,
+                                   uint32_t a, unsigned len)
+{
+    for (unsigned i = 0; i < b->unmapped_n; i++) {
+        if (b->unmapped_seen[i] == a) {
+            return;
+        }
+    }
+    if (b->unmapped_n < ARRAY_SIZE(b->unmapped_seen)) {
+        b->unmapped_seen[b->unmapped_n++] = a;
+    } else {
+        return;
+    }
+    qemu_log_mask(LOG_GUEST_ERROR, "stb-tulsa: i960 %s unmapped local "
+                  "address 0x%08x x%u (ip 0x%08x)\n", what, a, len,
+                  b->core.ip);
+}
+
 /*
- * Every access the board refuses (the core then halts with "memory access
- * refused" or "instruction fetch failed") is counted and traced with its
- * address, size and the instruction pointer: an instrument for finding
- * who touches unmapped space such as 0x0a000000 (i960-refused, and the
- * stb_board_refused trace event).
+ * Accesses the board does not satisfy, all counted in i960-refused and
+ * traced by stb_board_refused (address, size, ip, outcome):
+ *
+ * - A data read of an address in no decoded region is ANSWERED WITH 0.
+ *   Model choice (TULSA.md section 175): a real local bus returns
+ *   something undefined there; the firmware's only such read, the
+ *   self-test's free of its own code address (0xa02eabac reads
+ *   0x0a000014), then fails Nucleus's pool-id check and returns -15
+ *   instead of halting the core.
+ * - A write to such an address is dropped.
+ * - Everything else stays a refusal and halts the core: instruction
+ *   fetches (a read at the current ip or ip+4), and accesses a modelled
+ *   region rejects (wrong size, a read of the write-only CD ports), so
+ *   model gaps stay loud.
  */
 static bool stb_board_read(void *opaque, uint32_t a, void *buf, unsigned len)
 {
     STBTulsaBoard *b = opaque;
+    bool fetch = a == b->core.ip || a == b->core.ip + 4;
 
     if (stb_board_read_map(opaque, a, buf, len)) {
         return true;
     }
     b->refused++;
-    trace_stb_board_refused("rd", a, len, b->core.ip);
+    if (!fetch && stb_board_unmapped(b, a, len)) {
+        memset(buf, 0, len);
+        trace_stb_board_refused("rd", a, len, b->core.ip, "answered 0");
+        stb_board_unmapped_log(b, "read (answered 0) of", a, len);
+        return true;
+    }
+    trace_stb_board_refused("rd", a, len, b->core.ip, "refused");
     return false;
 }
 
@@ -1205,7 +1257,12 @@ static bool stb_board_write(void *opaque, uint32_t a, const void *buf,
         return true;
     }
     b->refused++;
-    trace_stb_board_refused("wr", a, len, b->core.ip);
+    if (stb_board_unmapped(b, a, len)) {
+        trace_stb_board_refused("wr", a, len, b->core.ip, "dropped");
+        stb_board_unmapped_log(b, "write (dropped) to", a, len);
+        return true;
+    }
+    trace_stb_board_refused("wr", a, len, b->core.ip, "refused");
     return false;
 }
 
@@ -1305,6 +1362,7 @@ static void stb_board_clear(STBTulsaBoard *b)
     b->s11_pos = b->s11_idx = 0;
     memset(b->cd_bytes, 0, sizeof(b->cd_bytes));
     b->refused = 0;
+    b->unmapped_n = 0;
     /* cd_fp stays open across restarts; closed in stb_board_finalize. */
     b->tick_frac = 0;
     b->field_frac = 0;

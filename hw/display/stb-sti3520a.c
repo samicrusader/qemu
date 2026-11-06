@@ -271,7 +271,22 @@ bool sti_write(STBSti *s, unsigned half, unsigned reg, uint8_t val)
         switch (reg) {
         case 0x1c: s->a_mask = (s->a_mask & 0xff00) | val;              break;
         case 0x1d: s->a_mask = (s->a_mask & 0x00ff) | (val << 8);       break;
-        case 0x2e: s->a_run = val & 1;                                  break;
+        case 0x2e:
+            /*
+             * Stopping the decoder (init and stop write 0, start/resume 1)
+             * flushes its bit buffer and forgets the stream's pace, so a
+             * play is timed from its own first audio header and not from
+             * the self-test's 4 KiB CD-port pattern (section 175).
+             * Believed: no register map says which write flushes.
+             */
+            if (!(val & 1)) {
+                s->bb_level[1] = 0;
+                s->a_frame_bytes = s->a_frame_ns = 0;
+                s->a_clock_ns = 0;
+                s->a_sync_n = 0;
+            }
+            s->a_run = val & 1;
+            break;
         }
         return true;                /* status: read-only, write ignored */
     }

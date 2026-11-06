@@ -115,7 +115,9 @@ typedef struct STBTulsaBoard {
     uint32_t    timer_hz;
     uint32_t    mips;
     uint32_t    watch;          /* i960-watch: trace writes to this address */
-    uint64_t    refused;        /* i960 accesses the board refused          */
+    uint64_t    refused;        /* i960 accesses not satisfied (incl. 0-reads) */
+    uint32_t    unmapped_seen[32];  /* addresses already logged            */
+    unsigned    unmapped_n;
     char       *cd_out;
 } STBTulsaBoard;
 

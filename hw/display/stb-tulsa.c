@@ -1164,7 +1164,7 @@ static const Property stb_atu_properties[] = {
     DEFINE_PROP_UINT32("i960-mips", STBTulsaATU, i960_mips,
                        STB_BRD_MIPS_DEFAULT),
     DEFINE_PROP_STRING("cd-out", STBTulsaATU, cd_out),
-    DEFINE_PROP_BOOL("i960-sti-readback", STBTulsaATU, sti_readback, false),
+    DEFINE_PROP_BOOL("i960-sti-readback", STBTulsaATU, sti_readback, true),
     /* instrument: trace every i960 write to this DRAM address (0 = off) */
     DEFINE_PROP_UINT32("i960-watch", STBTulsaATU, i960_watch, 0),
 };
@@ -3720,7 +3720,7 @@ static const Property stb_tulsa_properties[] = {
                        STB_BRD_MIPS_DEFAULT),
     DEFINE_PROP_STRING("cd-out", STBTulsa, cd_out),
     /* select 9 +0x25 as a read/write register; off: see stb-tulsa-board.c */
-    DEFINE_PROP_BOOL("i960-sti-readback", STBTulsa, sti_readback, false),
+    DEFINE_PROP_BOOL("i960-sti-readback", STBTulsa, sti_readback, true),
     DEFINE_PROP_STRING("video-file", STBTulsa, video_file),
     DEFINE_PROP_STRING("video-listen", STBTulsa, video_listen),
 };

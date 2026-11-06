@@ -568,10 +568,12 @@ static void test_lle_devwindow(void)
 }
 
 /*
- * i960-sti-readback=on (select 9 +0x25 read/write, section 168): a
- * measurement, not a pass/fail on the firmware.  It records how far the
- * decoder self-test gets and whether the core is still running; only the
- * read-back itself (+0x88 = 1) is asserted.
+ * i960-sti-readback (select 9 +0x25 read/write, section 168; default on
+ * since section 175).  The decoder self-test reads back +0x25 (+0x88 = 1),
+ * pushes 4 KiB through each CD port, and frees its own code address; the
+ * free's pool read at 0x0a000014 is unmapped, answered with 0, and Nucleus
+ * returns -15, so the core keeps running.  Asserted: no halt, +0x88 = 1,
+ * the three I2C probe words, and the two answered-0 reads.
  */
 static void test_lle_sti_readback(void)
 {
@@ -579,7 +581,7 @@ static void test_lle_sti_readback(void)
     QDict *r;
 
     memset(&c2, 0, sizeof(c2));
-    if (!card_boot(&c2, ",lle-i960=on,i960-sti-readback=on")) {
+    if (!card_boot(&c2, ",lle-i960=on")  /* readback on by default */) {
         card_close(&c2);
         return;
     }
@@ -594,7 +596,12 @@ static void test_lle_sti_readback(void)
                    qdict_get_str(r, "return"), qom_u64(&c2, "i960-ip"),
                    qom_u64(&c2, "i960-irq-xint2"));
     qobject_unref(r);
+    g_assert_false(qom_bool(&c2, ATU_PATH, "i960-halted"));
     g_assert_cmphex(rd(&c2, 0x88), ==, 1);
+    g_assert_cmphex(rd(&c2, 0x9c), ==, 1);
+    g_assert_cmphex(rd(&c2, 0xa0), ==, 1);
+    g_assert_cmphex(rd(&c2, 0xa4), ==, 1);
+    g_assert_cmpuint(qom_u64(&c2, "i960-refused"), ==, 2);
     card_close(&c2);
 }
 
@@ -1045,8 +1052,13 @@ static void test_lle_play(void)
         g_assert_true(t_stop < 0 || t_stop >= 2500 * MS);
     }
     if (!g_getenv("STB_TULSA_EXTRA")) {
-        /* default board: nothing the firmware touches is refused */
-        g_assert_cmpuint(qom_u64(&c2, "i960-refused"), ==, 0);
+        /*
+         * Default board: the only unsatisfied accesses are the decoder
+         * self-test's two frees of its own code address (it runs twice per
+         * cold boot), each reading unmapped 0x0a000014, answered with 0
+         * (section 175).  Nothing is refused, so the core runs on.
+         */
+        g_assert_cmpuint(qom_u64(&c2, "i960-refused"), ==, 2);
     }
     g_free(f.last_slots);
     card_close(&c2);
