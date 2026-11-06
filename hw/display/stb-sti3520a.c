@@ -16,6 +16,14 @@
 #define ST_VSYNC_B  0x40    /* the other parity: 0xa02de340                 */
 #define ST_BBF      0x08    /* bit-buffer level >= +0x1a/+0x1b: 0xa02de850  */
 #define CTL01_DEC   0x20    /* +0x01 bit 5: decode enable (0xa02df56c)      */
+/*
+ * Audio status bit 14: the LISR 0xa02d93d8 counts it as a decoded frame
+ * (advances the stream time by obj+0x40) and, when audio is the A/V
+ * master (decoder obj +0x7b8, set for PLAY_AUDIO by the player 0xa02e7d24),
+ * posts PLAYING on the first one (0xa02d9674).
+ */
+#define AST_FRAME   0x4000
+#define STI_FIELD_NS 16683333ull         /* NTSC field, 1001/60000 s     */
 
 void sti_init(STBSti *s)
 {
@@ -52,6 +60,12 @@ void sti_reset(STBSti *s)
      */
     s->searching = true;
     s->hdr_pending = false;
+    s->a_status = s->a_mask = 0;
+    s->a_run = false;
+    s->a_frames = 0;
+    s->a_frame_bytes = s->a_frame_ns = 0;
+    s->a_clock_ns = 0;
+    s->a_sync_n = 0;
     s->hits = 0;
     s->last_code = 0;
 }
@@ -162,7 +176,8 @@ static uint8_t bb_byte(const STBSti *s, unsigned which, bool lo)
 bool sti_modelled(STBSti *s, unsigned half, unsigned reg)
 {
     if (half != 0) {
-        return false;
+        return reg == 0x1a || reg == 0x1b || reg == 0x1c || reg == 0x1d ||
+               reg == 0x2e;
     }
     switch (reg) {
     case 0x3c: case 0x3d: case 0x60: case 0x61: case 0x62: case 0x63:
@@ -192,6 +207,22 @@ bool sti_read(STBSti *s, unsigned half, unsigned reg, uint8_t *val)
     int k;
 
     if (!sti_modelled(s, half, reg)) {
+        return false;
+    }
+    if (half != 0) {
+        switch (reg) {
+        case 0x1a:
+            *val = s->a_status & 0xff;
+            s->a_status &= 0xff00;          /* read-to-clear, believed */
+            return true;
+        case 0x1b:
+            *val = s->a_status >> 8;
+            s->a_status &= 0x00ff;
+            return true;
+        case 0x1c: *val = s->a_mask & 0xff; return true;
+        case 0x1d: *val = s->a_mask >> 8;   return true;
+        case 0x2e: *val = s->a_run;         return true;
+        }
         return false;
     }
     if ((k = status_index(reg)) >= 0) {
@@ -235,6 +266,14 @@ bool sti_write(STBSti *s, unsigned half, unsigned reg, uint8_t val)
 
     if (!sti_modelled(s, half, reg)) {
         return false;
+    }
+    if (half != 0) {
+        switch (reg) {
+        case 0x1c: s->a_mask = (s->a_mask & 0xff00) | val;              break;
+        case 0x1d: s->a_mask = (s->a_mask & 0x00ff) | (val << 8);       break;
+        case 0x2e: s->a_run = val & 1;                                  break;
+        }
+        return true;                /* status: read-only, write ignored */
     }
     if ((k = mask_index(reg)) >= 0) {
         s->mask[k] = val;
@@ -293,8 +332,57 @@ bool sti_write(STBSti *s, unsigned half, unsigned reg, uint8_t val)
     return true;    /* status, levels: read-only, write ignored */
 }
 
+/*
+ * The first MPEG-1 audio frame header in what reaches the audio port (whole
+ * PES packets, i960.md 13) sets the stub decoder's pace: Layer II/III
+ * 144*bitrate/fs bytes per 1152/fs s, Layer I 4*(12*bitrate/fs) per 384/fs.
+ * Not a decoder: playback stays stubbed; this only times the bit buffer and
+ * the frame interrupt.  MPEG-2 LSF headers are not recognised (believed
+ * unneeded: the firmware's sample-rate switch at 0xa02d94b0 knows 44.1, 48
+ * and 32 kHz only).
+ */
+static bool sti_audio_header(STBSti *s, uint8_t b0, uint8_t b1, uint8_t b2)
+{
+    static const uint16_t br[3][15] = {
+        { 0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416,
+          448 },                                            /* Layer I   */
+        { 0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+          384 },                                            /* Layer II  */
+        { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256,
+          320 },                                            /* Layer III */
+    };
+    static const uint32_t fs[3] = { 44100, 48000, 32000 };
+    unsigned layer = (b1 >> 1) & 3, bri = b2 >> 4, fsi = (b2 >> 2) & 3;
+    uint32_t rate, hz;
+
+    if (b0 != 0xff || (b1 & 0xf8) != 0xf8 || layer == 0 || bri == 0 ||
+        bri == 15 || fsi == 3) {
+        return false;                   /* MPEG-1 only, see above */
+    }
+    rate = br[3 - layer][bri] * 1000;
+    hz = fs[fsi];
+    if (layer == 3) {                   /* Layer I */
+        s->a_frame_bytes = 4 * (12 * rate / hz);
+        s->a_frame_ns = (uint32_t)(384ull * 1000000000ull / hz);
+    } else {
+        s->a_frame_bytes = 144 * rate / hz;
+        s->a_frame_ns = (uint32_t)(1152ull * 1000000000ull / hz);
+    }
+    return true;
+}
+
 void sti_cd_write(STBSti *s, unsigned which, const uint8_t *buf, size_t len)
 {
+    if (which == 1 && !s->a_frame_bytes) {
+        for (size_t i = 0; i < len && !s->a_frame_bytes; i++) {
+            s->a_sync[0] = s->a_sync[1];
+            s->a_sync[1] = s->a_sync[2];
+            s->a_sync[2] = buf[i];
+            if (++s->a_sync_n >= 3) {
+                sti_audio_header(s, s->a_sync[0], s->a_sync[1], s->a_sync[2]);
+            }
+        }
+    }
     s->bb_level[which] += len;
     if (s->bb_level[which] > s->bb_peak[which]) {
         s->bb_peak[which] = s->bb_level[which];
@@ -323,11 +411,34 @@ void sti_fields(STBSti *s, uint64_t n)
 {
     static const uint64_t drain[2] = { 8342, 401 };
 
+    /*
+     * Decoded-frame events (status bit 14) while the audio decoder runs:
+     * the firmware counts them and starts PLAYING on the first.  The pace
+     * comes from the stream's own audio header (sti_audio_header); the
+     * mapping "one event per audio frame" is believed.
+     */
+    if (s->a_run && s->a_frame_bytes) {
+        /* paced: one frame of bytes and one bit-14 event per frame time */
+        s->a_clock_ns += n * STI_FIELD_NS;
+        while (s->a_clock_ns >= s->a_frame_ns &&
+               s->bb_level[1] >= s->a_frame_bytes) {
+            s->a_clock_ns -= s->a_frame_ns;
+            s->bb_level[1] -= s->a_frame_bytes;
+            s->a_status |= AST_FRAME;
+            s->a_frames++;
+        }
+        if (s->bb_level[1] < s->a_frame_bytes) {
+            s->a_clock_ns = 0;          /* starved: no credit builds up */
+        }
+    }
     for (unsigned i = 0; i < 2; i++) {
         uint64_t d = drain[i] * n;
 
         if (i == 0 && !(s->ctl01 & CTL01_DEC)) {
             continue;       /* the video buffer drains only while decoding */
+        }
+        if (i == 1 && s->a_run && s->a_frame_bytes) {
+            continue;       /* paced above */
         }
         s->bb_level[i] = s->bb_level[i] > d ? s->bb_level[i] - d : 0;
     }
@@ -350,5 +461,5 @@ bool sti_irq_video(const STBSti *s)
 
 bool sti_irq_audio(const STBSti *s)
 {
-    return false;
+    return (s->a_status & s->a_mask) != 0;
 }

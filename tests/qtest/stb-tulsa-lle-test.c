@@ -765,6 +765,14 @@ static void fwlog_dump(Card *c, int n, const char *why)
  * STATE_PLAYING (ref/host-api.md 3, 17); 8494 "STB Card Reports An Error"
  * is the board reporting state 4.
  */
+/*
+ * Hollywood's self-test options (UVSTBCard.dll: the init test calls Load
+ * with arg 2, which Load turns into PlayMode PLAY_AUDIO, StartOffset
+ * {OFFSET_FRAME, 0}, EndOffset {OFFSET_POS, -1}; the guest's mailbox
+ * after the test holds exactly these words, section 173).
+ */
+static bool play_hollywood;
+
 static void test_lle_play(void)
 {
     const char *clip = g_getenv("STB_TULSA_CLIP");
@@ -772,7 +780,7 @@ static void test_lle_play(void)
     gsize len = 0;
     Card c2;
     Feeder f = { 0 };
-    int64_t t_play = -1, t_err = -1;
+    int64_t t_play = -1, t_err = -1, t_stop = -1;
     uint32_t handle = 1, last_code = 0, codes = 0;
     uint32_t dec_err = 0;
     bool wake = false;
@@ -822,6 +830,10 @@ static void test_lle_play(void)
     wr(&c2, SHM_MAILBOX + 8, handle);
     for (int o = 0; o < 0x38; o += 4) {
         wr(&c2, SHM_MAILBOX + 12 + o, o == 0x24 ? 0xffffffffu : 0);
+    }
+    if (play_hollywood) {
+        wr(&c2, SHM_MAILBOX + 12 + 0x00, 2);        /* PLAY_AUDIO       */
+        wr(&c2, SHM_MAILBOX + 12 + 0x10, 2);        /* OFFSET_FRAME     */
     }
     if (g_getenv("STB_TULSA_PLAY_OPTS")) {
         /*
@@ -915,6 +927,9 @@ static void test_lle_play(void)
                                (c2.vnow - t0) / 1e6, ch, code, h);
                 if (code == DS_PLAYING && t_play < 0) {
                     t_play = c2.vnow - t0;
+                }
+                if (code == 1 && t_stop < 0) {
+                    t_stop = c2.vnow - t0;
                 }
                 if (code == DS_ERROR && t_err < 0) {
                     t_err = c2.vnow - t0;
@@ -1021,6 +1036,14 @@ static void test_lle_play(void)
     g_assert_cmpint(t_err, <, 0);
     g_assert_cmpint(t_play, >=, 0);
     g_assert_cmpint(t_play, <=, 500 * MS);
+    if (play_hollywood) {
+        /*
+         * Hollywood takes the play as good if GetDecodeStatus still says
+         * PLAYING when its wait ends; a 3 s clip must not stop in 1 s.
+         */
+        g_test_message("play: STOPPED at %.0f ms", t_stop / 1e6);
+        g_assert_true(t_stop < 0 || t_stop >= 2500 * MS);
+    }
     if (!g_getenv("STB_TULSA_EXTRA")) {
         /* default board: nothing the firmware touches is refused */
         g_assert_cmpuint(qom_u64(&c2, "i960-refused"), ==, 0);
@@ -1067,6 +1090,14 @@ static void test_hle_ready(void)
     card_close(&c2);
 }
 
+/* The init self-test exactly as Hollywood sends it: audio only. */
+static void test_lle_play_audio(void)
+{
+    play_hollywood = true;
+    test_lle_play();
+    play_hollywood = false;
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1083,6 +1114,7 @@ int main(int argc, char **argv)
     qtest_add_func("/stb-tulsa/lle/i960-only", test_lle_i960_only);
     qtest_add_func("/stb-tulsa/lle/sti-readback", test_lle_sti_readback);
     qtest_add_func("/stb-tulsa/lle/play", test_lle_play);
+    qtest_add_func("/stb-tulsa/lle/play-audio", test_lle_play_audio);
     qtest_add_func("/stb-tulsa/hle/e-ready-handover", test_hle_ready);
     {
         int rc = g_test_run();

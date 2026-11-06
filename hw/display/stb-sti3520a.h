@@ -47,6 +47,20 @@ typedef struct STBSti {
 
     /* Bit-buffer levels, bytes held (video, audio). */
     uint64_t bb_level[2], bb_peak[2];
+    /*
+     * Audio half (select 10), derived from the audio LISR 0xa02d93d8 and
+     * the play start 0xa02d8c90: status +0x1a (bits 7-0) / +0x1b (15-8),
+     * little-endian, read-to-clear; mask +0x1c / +0x1d; +0x2e bit 0 runs
+     * the decoder (1 at start/resume, 0 at init/stop).
+     */
+    uint16_t a_status, a_mask;
+    bool     a_run;
+    uint64_t a_frames;                      /* bit-14 events raised         */
+    /* Audio pacing from the first MPEG audio header seen (stub timing). */
+    uint32_t a_frame_bytes, a_frame_ns;     /* 0 until a header is found    */
+    uint64_t a_clock_ns;                    /* field time not yet consumed  */
+    uint8_t  a_sync[3];                     /* last bytes, for split headers */
+    unsigned a_sync_n;
 
     /*
      * Start-code detector and header FIFO (video).  `es` keeps the last
