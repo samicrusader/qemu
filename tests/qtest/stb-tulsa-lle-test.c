@@ -136,7 +136,9 @@ static Card *card_open(Card *c, const char *extra)
     g_assert(c->atu);
     qpci_device_enable(c->atu);
     c->bar = qpci_iomap(c->atu, 0, &c->bar_size);
-    c->threaded = strstr(extra, "i960-thread=on") != NULL;
+    /* STB_TULSA_NOWAIT: let the host side race the board, as under WHPX */
+    c->threaded = strstr(extra, "i960-thread=on") != NULL &&
+                  !g_getenv("STB_TULSA_NOWAIT");
     return c;
 }
 
@@ -642,7 +644,7 @@ typedef struct {
     const uint8_t *data;
     size_t size;
     size_t fpos;            /* the host file pointer */
-    unsigned fills, fulls;
+    unsigned fills, fulls, wakes;
     uint64_t map;           /* bytes of the BAR the host process can reach */
     bool dead;              /* the feeder thread has exited (fill gave -1) */
     char *last_slots;                  /* debug: STB_TULSA_SLOTS */
@@ -690,6 +692,9 @@ static int feeder_fill(Card *c, Feeder *f, unsigned ch)
         uint32_t start = rd(c, d + 0x24), end = rd(c, d + 0x28);
         size_t want = MIN((uint32_t)(end - start), size);
 
+        g_test_message("feeder: first fill: open %u base 0x%08x size 0x%x "
+                       "n %u start 0x%x end 0x%x tail %d", rd(c, d),
+                       base, size, n, start, end, tail1 + 1);
         f->fpos = start;
         wr(c, d + 0x2c, start);
         if (!feeder_read(c, f, base, want, &got)) {
@@ -741,6 +746,8 @@ static bool feeder_pass(Card *c, Feeder *f, unsigned ch)
     uint32_t d = DESC(ch);
 
     if (!rd(c, d + 0x00)) {
+        g_test_message("feeder: pass at t=%.3f ms: channel not open, waits "
+                       "for ODR 0x%x", c->vnow / 1e6, 0x40u << ch);
         return false;                       /* channel not open: wait */
     }
     if (f->dead) {
@@ -882,8 +889,19 @@ static void test_lle_play(void)
         int64_t t0 = c2.vnow;
         int i;
 
-        for (i = 0; i < 10 && rd(&c2, MU_IMR0); i++) {
-            step(&c2, 10 * MS);
+        /*
+         * STB_TULSA_FASTPOLL: SendCommand's poll as a fast host sees it -
+         * IMR0 checked every 100 us and the feeder started the moment it
+         * clears, as STBTCtl's Play does (section 178).
+         */
+        int64_t pstep = g_getenv("STB_TULSA_FASTPOLL") ? MS / 10 : 10 * MS;
+
+        for (i = 0; i < 1000 && rd(&c2, MU_IMR0); i++) {
+            step(&c2, pstep);
+            if (pstep == 10 * MS && i >= 9) {
+                i++;
+                break;
+            }
         }
         g_test_message("play: cmd 2 accepted after %d polls (IMR0 0x%08x)",
                        i + 1, rd(&c2, MU_IMR0));
@@ -964,6 +982,10 @@ static void test_lle_play(void)
                 last_code = code;
             }
             if (odr & (0x40u << ch)) {
+                if (!f.wakes++) {
+                    g_test_message("play: t=%.3f ms first ODR 0x%x (feeder "
+                                   "wake)", (c2.vnow - t0) / 1e6, 0x40u << ch);
+                }
                 wake = true;                /* sub_100037D6: SetEvent */
             }
             if (odr) {
@@ -1047,6 +1069,9 @@ static void test_lle_play(void)
                        qom_u64(&c2, "prof-mu-n"),
                        qom_u64(&c2, "prof-mu-ns") / 1e6);
     }
+    g_test_message("prof: icount %" PRIu64 ", board at %.3f s",
+                   qom_u64(&c2, "i960-icount"),
+                   qom_u64(&c2, "i960-board-ns") / 1e9);
     g_test_message("play: notifications %u, first PLAYING at %.0f ms, first "
                    "ERROR at %.0f ms, last code %u", codes,
                    t_play / 1e6, t_err / 1e6, last_code);
