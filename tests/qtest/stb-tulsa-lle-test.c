@@ -90,7 +90,8 @@ static void report_core(Card *c, const char *when)
 
     g_test_message("[%s] t=%.3f s: running=%d halted=%d reason='%s' "
                    "ip=0x%08" PRIx64 " icount=%" PRIu64 " imsk=0x%08" PRIx64
-                   " t0=%" PRIu64 " t1=%" PRIu64 " cd v/a=%" PRIu64 "/%" PRIu64,
+                   " t0=%" PRIu64 " t1=%" PRIu64 " cd v/a=%" PRIu64 "/%" PRIu64
+                   " refused=%" PRIu64,
                    when, c->vnow / 1e9,
                    qtest_qom_get_bool(c->qts, ATU_PATH, "i960-running"),
                    halted, qdict_get_str(r, "return"),
@@ -98,7 +99,8 @@ static void report_core(Card *c, const char *when)
                    qom_u64(c, "i960-imsk"),
                    qom_u64(c, "i960-timer0-expiries"),
                    qom_u64(c, "i960-timer1-expiries"),
-                   qom_u64(c, "i960-cd-video"), qom_u64(c, "i960-cd-audio"));
+                   qom_u64(c, "i960-cd-video"), qom_u64(c, "i960-cd-audio"),
+                   qom_u64(c, "i960-refused"));
     qobject_unref(r);
     r = qom_get(c, "i960-backtrace");
     g_test_message("[%s] backtrace: %s", when, qdict_get_str(r, "return"));
@@ -780,7 +782,12 @@ static void test_lle_play(void)
         g_test_message("play: cmd 2 accepted after %d polls (IMR0 0x%08x)",
                        i + 1, rd(&c2, MU_IMR0));
         wake = true;                        /* the feeder thread starts */
-        while (c2.vnow - t0 < 3500 * MS) {
+        /* STB_TULSA_PLAY_MS lengthens the window for a soak */
+        int64_t window = (g_getenv("STB_TULSA_PLAY_MS") ?
+                          g_ascii_strtoll(g_getenv("STB_TULSA_PLAY_MS"),
+                                          NULL, 10) : 3500) * MS;
+
+        while (c2.vnow - t0 < window) {
             uint32_t odr;
 
             while (wake) {
@@ -892,6 +899,10 @@ static void test_lle_play(void)
     g_assert_cmpint(t_err, <, 0);
     g_assert_cmpint(t_play, >=, 0);
     g_assert_cmpint(t_play, <=, 500 * MS);
+    if (!g_getenv("STB_TULSA_EXTRA")) {
+        /* default board: nothing the firmware touches is refused */
+        g_assert_cmpuint(qom_u64(&c2, "i960-refused"), ==, 0);
+    }
     g_free(f.last_slots);
     card_close(&c2);
 }

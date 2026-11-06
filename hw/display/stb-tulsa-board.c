@@ -1055,7 +1055,8 @@ static bool in(uint32_t a, unsigned len, uint32_t base, uint32_t size)
     return a - base < size && (uint64_t)(a - base) + len <= size;
 }
 
-static bool stb_board_read(void *opaque, uint32_t a, void *buf, unsigned len)
+static bool stb_board_read_map(void *opaque, uint32_t a, void *buf,
+                               unsigned len)
 {
     STBTulsaBoard *b = opaque;
     STBTulsaATU *s = ATU(b);
@@ -1110,8 +1111,8 @@ static bool stb_board_read(void *opaque, uint32_t a, void *buf, unsigned len)
     return false;
 }
 
-static bool stb_board_write(void *opaque, uint32_t a, const void *buf,
-                            unsigned len)
+static bool stb_board_write_map(void *opaque, uint32_t a, const void *buf,
+                                unsigned len)
 {
     STBTulsaBoard *b = opaque;
     STBTulsaATU *s = ATU(b);
@@ -1173,6 +1174,38 @@ static bool stb_board_write(void *opaque, uint32_t a, const void *buf,
         cd_write(b, a, buf, len);
         return true;
     }
+    return false;
+}
+
+/*
+ * Every access the board refuses (the core then halts with "memory access
+ * refused" or "instruction fetch failed") is counted and traced with its
+ * address, size and the instruction pointer: an instrument for finding
+ * who touches unmapped space such as 0x0a000000 (i960-refused, and the
+ * stb_board_refused trace event).
+ */
+static bool stb_board_read(void *opaque, uint32_t a, void *buf, unsigned len)
+{
+    STBTulsaBoard *b = opaque;
+
+    if (stb_board_read_map(opaque, a, buf, len)) {
+        return true;
+    }
+    b->refused++;
+    trace_stb_board_refused("rd", a, len, b->core.ip);
+    return false;
+}
+
+static bool stb_board_write(void *opaque, uint32_t a, const void *buf,
+                            unsigned len)
+{
+    STBTulsaBoard *b = opaque;
+
+    if (stb_board_write_map(opaque, a, buf, len)) {
+        return true;
+    }
+    b->refused++;
+    trace_stb_board_refused("wr", a, len, b->core.ip);
     return false;
 }
 
@@ -1271,6 +1304,7 @@ static void stb_board_clear(STBTulsaBoard *b)
     b->s11_ctl = 0;
     b->s11_pos = b->s11_idx = 0;
     memset(b->cd_bytes, 0, sizeof(b->cd_bytes));
+    b->refused = 0;
     /* cd_fp stays open across restarts; closed in stb_board_finalize. */
     b->tick_frac = 0;
     b->field_frac = 0;

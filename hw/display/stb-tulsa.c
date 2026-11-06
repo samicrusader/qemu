@@ -1193,6 +1193,8 @@ static void stb_atu_get_i960_u64(Object *obj, Visitor *v, const char *name,
         val = s->board.delivered[2];
     } else if (!strcmp(name, "i960-irq-xint7")) {
         val = s->board.delivered[7];
+    } else if (!strcmp(name, "i960-refused")) {
+        val = s->board.refused;
     } else {
         val = s->board.cd_bytes[1];
     }
@@ -1247,6 +1249,7 @@ static void stb_atu_class_init(ObjectClass *klass, const void *data)
         "i960-icount", "i960-ip", "i960-timer0-expiries",
         "i960-timer1-expiries", "i960-imsk", "i960-cd-video", "i960-cd-audio",
         "i960-irq-tint0", "i960-irq-tint1", "i960-irq-xint2", "i960-irq-xint7",
+        "i960-refused",
     };
     for (int i = 0; i < ARRAY_SIZE(u64s); i++) {
         object_class_property_add(klass, u64s[i], "uint64",
