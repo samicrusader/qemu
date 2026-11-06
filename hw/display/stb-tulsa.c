@@ -813,7 +813,8 @@ static const MemoryRegionOps stb_atu_mu_ops = {
  * only way to find out which offsets the production driver actually polls.
  */
 /*
- * The BAR is a 4 MiB window onto board DRAM.  IMR0 selects which part of the
+ * The BAR is a 4 MiB window onto board DRAM (all of DRAM under lle; see
+ * stb_atu_realize).  IMR0 selects which part of the
  * i960's local address space it looks at (§34), so an access at BAR offset
  * `addr` reaches DRAM at `window - 0xa0000000 + addr`.
  *
@@ -1020,8 +1021,8 @@ static void stb_atu_realize(PCIDevice *pdev, Error **errp)
     s->field_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, stb_atu_field_tick, s);
 
     /*
-     * One 4 MiB BAR, built as a container with the messaging unit overlaid
-     * at offset 0 at higher priority.
+     * One BAR (4 MiB; all of DRAM under lle, below), built as a container
+     * with the messaging unit overlaid at offset 0 at higher priority.
      *
      * Section 22.11 originally wanted the aperture backed by plain RAM so
      * the mailbox, per-channel state and descriptors would cost no VM
@@ -1032,10 +1033,25 @@ static void stb_atu_realize(PCIDevice *pdev, Error **errp)
      * What is instrumentation is the trace call itself, and that is already
      * bounded to the low aperture by STB_TULSA_ATU_TRACE_LIMIT.
      */
-    memory_region_init(&s->bar0, OBJECT(s), "stb-tulsa-atu",
-                       STB_TULSA_ATU_BAR_SIZE);
+    /*
+     * Under the i960 LLE the BAR covers all of board DRAM (a power of two,
+     * at least 4 MiB: 8 MiB by default).  The host sizes its rings from
+     * the DRAM size the board reports at SHM+0xc000 - InitBoard refuses
+     * 2*BufferCount*BufferSize > size - 0x380000 (error 2065) - and then
+     * fills every slot through its user view of this BAR (STBTCtl
+     * sub_100017C5: VA = view + i960 address - 0xa0000000).  With the
+     * deployed 4 x 0x80000 config the two channels' rings run from
+     * 0xa0381000 to 0xa0782000, so a 4 MiB BAR leaves slot 1 onward
+     * outside the view: the feeder's second ReadFile fails, the thread
+     * exits without the 0-byte read that sets EOS (+0x30), and the
+     * firmware waits in StreamOpen for Prebuffered forever (TULSA.md
+     * section 171).  The HLE board keeps the historical 4 MiB.
+     */
+    s->bar_size = s->lle ? pow2ceil(MAX(s->dram_size, STB_TULSA_ATU_BAR_SIZE))
+                         : STB_TULSA_ATU_BAR_SIZE;
+    memory_region_init(&s->bar0, OBJECT(s), "stb-tulsa-atu", s->bar_size);
     memory_region_init_io(&s->shmtrace, OBJECT(s), &stb_atu_shm_ops, s,
-                          "stb-tulsa-shmtrace", STB_TULSA_ATU_BAR_SIZE);
+                          "stb-tulsa-shmtrace", s->bar_size);
     memory_region_add_subregion_overlap(&s->bar0, 0, &s->shmtrace, 1);
 
     memory_region_init_io(&s->mu, OBJECT(s), &stb_atu_mu_ops, s,

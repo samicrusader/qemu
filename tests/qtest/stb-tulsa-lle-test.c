@@ -45,6 +45,7 @@ typedef struct {
     QPCIBus *bus;
     QPCIDevice *atu;
     QPCIBar bar;
+    uint64_t bar_size;      /* BAR0 length: what user mode maps (host-api 7) */
     uint32_t entry;
     bool ok;                /* boot reached the start store */
     int64_t vnow;           /* virtual ns since the start store */
@@ -116,7 +117,7 @@ static Card *card_open(Card *c, const char *extra)
     c->atu = qpci_device_find(c->bus, QPCI_DEVFN(SLOT, 1));
     g_assert(c->atu);
     qpci_device_enable(c->atu);
-    c->bar = qpci_iomap(c->atu, 0, NULL);
+    c->bar = qpci_iomap(c->atu, 0, &c->bar_size);
     return c;
 }
 
@@ -279,6 +280,8 @@ static void test_lle_boot(void)
         g_assert_true(qom_bool(c, ATU_PATH, "lle"));
         g_assert_true(qom_bool(c, "/machine/peripheral/tulsa/v2200-rgb", "lle"));
         g_assert_true(qom_bool(c, "/machine/peripheral/tulsa/v2200-yuv", "lle"));
+        /* the BAR covers all of the default 8 MiB DRAM (section 171) */
+        g_assert_cmphex(c->bar_size, ==, 0x800000);
     }
 }
 
@@ -614,19 +617,35 @@ typedef struct {
     size_t size;
     size_t fpos;            /* the host file pointer */
     unsigned fills, fulls;
+    uint64_t map;           /* bytes of the BAR the host process can reach */
+    bool dead;              /* the feeder thread has exited (fill gave -1) */
     char *last_slots;                  /* debug: STB_TULSA_SLOTS */
 } Feeder;
 
-static void feeder_read(Card *c, Feeder *f, uint32_t slot_i960, size_t want,
+/*
+ * ReadFile(hFile, slotVA, want): the slot's VA is the user view of BAR0 +
+ * (i960 address - 0xa0000000).  NtReadFile probes the whole requested
+ * buffer before reading (NT 4.0 ProbeForWrite touches every page), so a
+ * request that leaves the view fails with nothing read, even at EOF.
+ */
+static bool feeder_read(Card *c, Feeder *f, uint32_t slot_i960, size_t want,
                         uint32_t *got)
 {
     size_t n = f->fpos < f->size ? MIN(want, f->size - f->fpos) : 0;
 
+    if ((uint64_t)(slot_i960 - DRAM_BASE) + want > f->map) {
+        g_test_message("feeder: ReadFile into i960 0x%08x len 0x%zx leaves the "
+                       "0x%" PRIx64 "-byte host view: fails, thread exits",
+                       slot_i960, want, f->map);
+        *got = 0;
+        return false;
+    }
     if (n) {
         qpci_memwrite(c->atu, c->bar, slot_i960 - DRAM_BASE, f->data + f->fpos, n);
     }
     f->fpos += n;
     *got = n;
+    return true;
 }
 
 /* sub_1000388A: returns 1 when there is nothing to do (ring full / EOF). */
@@ -647,7 +666,10 @@ static int feeder_fill(Card *c, Feeder *f, unsigned ch)
 
         f->fpos = start;
         wr(c, d + 0x2c, start);
-        feeder_read(c, f, base, want, &got);
+        if (!feeder_read(c, f, base, want, &got)) {
+            wr(c, d + 0x38, 0);
+            return -1;
+        }
         wr(c, d + 0x20, 1);
         wr(c, d + 0x38, got);
         wr(c, d + 0x2c, start + want);
@@ -660,14 +682,20 @@ static int feeder_fill(Card *c, Feeder *f, unsigned ch)
         return 1;
     }
     if (!rd(c, d + 0x30)) {
-        int32_t left = (int32_t)(rd(c, d + 0x28) - rd(c, d + 0x2c));
-        size_t want = MIN((int32_t)size, left);
+        /* as sub_1000388A: unsigned clamp, then a signed test */
+        uint32_t left = rd(c, d + 0x28) - rd(c, d + 0x2c);
+        int32_t req = size >= left ? (int32_t)left : (int32_t)size;
+        size_t want;
 
-        if (left <= 0) {
+        if (req <= 0) {
             wr(c, d + 0x30, 1);
             return 0;
         }
-        feeder_read(c, f, base + head * size, want, &got);
+        want = req;
+        if (!feeder_read(c, f, base + head * size, want, &got)) {
+            wr(c, d + 0x38 + head * 4, 0);
+            return -1;
+        }
         wr(c, d + 0x38 + head * 4, got);
         if (got) {
             wr(c, d + 0x2c, rd(c, d + 0x2c) + got);
@@ -689,14 +717,25 @@ static bool feeder_pass(Card *c, Feeder *f, unsigned ch)
     if (!rd(c, d + 0x00)) {
         return false;                       /* channel not open: wait */
     }
+    if (f->dead) {
+        return false;
+    }
     if (rd(c, d + 0x18)) {
-        if (feeder_fill(c, f, ch) == 1) {
+        int r = feeder_fill(c, f, ch);
+
+        if (r == 1) {
             wr(c, d + 0x18, 0);
             return false;
         }
-        return true;
+        f->dead = r == -1;
+        return r == 0;
     }
-    return feeder_fill(c, f, ch) == 0;
+    {
+        int r = feeder_fill(c, f, ch);
+
+        f->dead = r == -1;
+        return r == 0;
+    }
 }
 
 /*
@@ -737,6 +776,9 @@ static void test_lle_play(void)
     uint32_t handle = 1, last_code = 0, codes = 0;
     uint32_t dec_err = 0;
     bool wake = false;
+    /* STB_TULSA_PLAY_CHAN=1 plays on channel 1 (rings at 0xa0582000..) */
+    const unsigned ch = g_getenv("STB_TULSA_PLAY_CHAN") ?
+                        atoi(g_getenv("STB_TULSA_PLAY_CHAN")) & 1 : 0;
 
     if (!clip || !g_file_get_contents(clip, &buf, &len, NULL)) {
         g_test_skip("STB_TULSA_CLIP (mpegtest.mpg) not set or unreadable");
@@ -753,6 +795,16 @@ static void test_lle_play(void)
             return;
         }
     }
+    /*
+     * The host process sees the BAR through one view of its own length
+     * (stbtulsa.sys MapToUser).  STB_TULSA_HOST_MAP_EXTRA adds bytes beyond
+     * it, for a process where another view happens to follow (believed for
+     * the guest: its fill 1 into slot 0 succeeded, fill 2 into slot 1 did not).
+     */
+    f.map = c2.bar_size + (g_getenv("STB_TULSA_HOST_MAP_EXTRA") ?
+            g_ascii_strtoull(g_getenv("STB_TULSA_HOST_MAP_EXTRA"), NULL, 0) : 0);
+    g_test_message("play: channel %u, BAR0 0x%" PRIx64 " bytes, host view 0x%"
+                   PRIx64, ch, c2.bar_size, f.map);
     for (int i = 0; i < 100 && !rd(&c2, SHM_READY); i++) {
         step(&c2, 10 * MS);
     }
@@ -761,12 +813,12 @@ static void test_lle_play(void)
     wr(&c2, MU_ODR, 0xffffffffu);
 
     /* Play (sub_10003163) */
-    wr(&c2, DESC(0) + 0x04, len);
+    wr(&c2, DESC(ch) + 0x04, len);
     for (int w = 7; w <= 10; w++) {
-        wr(&c2, CHBLK(0) + w * 4, 0);
+        wr(&c2, CHBLK(ch) + w * 4, 0);
     }
     wr(&c2, SHM_MAILBOX + 0, 2);
-    wr(&c2, SHM_MAILBOX + 4, 0);
+    wr(&c2, SHM_MAILBOX + 4, ch);
     wr(&c2, SHM_MAILBOX + 8, handle);
     for (int o = 0; o < 0x38; o += 4) {
         wr(&c2, SHM_MAILBOX + 12 + o, o == 0x24 ? 0xffffffffu : 0);
@@ -791,7 +843,7 @@ static void test_lle_play(void)
             uint32_t odr;
 
             while (wake) {
-                wake = feeder_pass(&c2, &f, 0);
+                wake = feeder_pass(&c2, &f, ch);
             }
             step(&c2, 1 * MS);
             {
@@ -838,13 +890,13 @@ static void test_lle_play(void)
                 }
             }
             odr = rd(&c2, MU_ODR);
-            if (odr & 1) {
-                uint32_t code = rd(&c2, CHBLK(0) + 0x10);
-                uint32_t h = rd(&c2, CHBLK(0) + 0x14);
+            if (odr & (1u << ch)) {
+                uint32_t code = rd(&c2, CHBLK(ch) + 0x10);
+                uint32_t h = rd(&c2, CHBLK(ch) + 0x14);
 
                 codes++;
-                g_test_message("play: t=%.0f ms  chan 0 code %u handle %u",
-                               (c2.vnow - t0) / 1e6, code, h);
+                g_test_message("play: t=%.0f ms  chan %u code %u handle %u",
+                               (c2.vnow - t0) / 1e6, ch, code, h);
                 if (code == DS_PLAYING && t_play < 0) {
                     t_play = c2.vnow - t0;
                 }
@@ -854,7 +906,7 @@ static void test_lle_play(void)
                 }
                 last_code = code;
             }
-            if (odr & 0x40) {
+            if (odr & (0x40u << ch)) {
                 wake = true;                /* sub_100037D6: SetEvent */
             }
             if (odr) {
@@ -865,11 +917,12 @@ static void test_lle_play(void)
     g_test_message("play: feeder fills %u, ring-full %u, file pos %zu of %zu; "
                    "desc open %u req %u tail %u head %d eos %u start %u end %u "
                    "pos %u; slot0 count %u",
-                   f.fills, f.fulls, f.fpos, f.size, rd(&c2, DESC(0)),
-                   rd(&c2, DESC(0) + 0x18), rd(&c2, DESC(0) + 0x1c),
-                   (int)rd(&c2, DESC(0) + 0x20), rd(&c2, DESC(0) + 0x30),
-                   rd(&c2, DESC(0) + 0x24), rd(&c2, DESC(0) + 0x28),
-                   rd(&c2, DESC(0) + 0x2c), rd(&c2, DESC(0) + 0x38));
+                   f.fills, f.fulls, f.fpos, f.size, rd(&c2, DESC(ch)),
+                   rd(&c2, DESC(ch) + 0x18), rd(&c2, DESC(ch) + 0x1c),
+                   (int)rd(&c2, DESC(ch) + 0x20), rd(&c2, DESC(ch) + 0x30),
+                   rd(&c2, DESC(ch) + 0x24), rd(&c2, DESC(ch) + 0x28),
+                   rd(&c2, DESC(ch) + 0x2c), rd(&c2, DESC(ch) + 0x38));
+    g_test_message("play: feeder thread %s", f.dead ? "EXITED (ReadFile failed)" : "alive");
     g_test_message("play: notifications %u, first PLAYING at %.0f ms, first "
                    "ERROR at %.0f ms, last code %u", codes,
                    t_play / 1e6, t_err / 1e6, last_code);
@@ -893,9 +946,11 @@ static void test_lle_play(void)
         /* firmware block base is SHM+0x160 = host CHBLK + 0x10 */
         g_test_message("play: fw chan block +0x3c(bit4) %u +0x40(bit14) %u "
                        "+0x44(bit8) %u +0x48(bit3) %u",
-                       rd(&c2, CHBLK(0) + 0x4c), rd(&c2, CHBLK(0) + 0x50),
-                       rd(&c2, CHBLK(0) + 0x54), rd(&c2, CHBLK(0) + 0x58));
+                       rd(&c2, CHBLK(ch) + 0x4c), rd(&c2, CHBLK(ch) + 0x50),
+                       rd(&c2, CHBLK(ch) + 0x54), rd(&c2, CHBLK(ch) + 0x58));
     }
+    /* the host's feeder must reach every slot through its BAR view */
+    g_assert_false(f.dead);
     g_assert_cmpint(t_err, <, 0);
     g_assert_cmpint(t_play, >=, 0);
     g_assert_cmpint(t_play, <=, 500 * MS);
@@ -941,6 +996,7 @@ static void test_hle_ready(void)
                    rd(&c2, 0x18));
     g_assert_cmphex(after, ==, 1);
     g_assert_false(qtest_qom_get_bool(c2.qts, ATU_PATH, "i960-running"));
+    g_assert_cmphex(c2.bar_size, ==, 0x400000);    /* lle=off: unchanged */
     card_close(&c2);
 }
 
