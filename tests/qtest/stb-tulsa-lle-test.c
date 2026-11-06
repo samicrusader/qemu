@@ -593,6 +593,309 @@ static void test_lle_sti_readback(void)
     card_close(&c2);
 }
 
+/*
+ * The host side of a stream, exactly as STBTCtl.dll does it (sections 170.1):
+ *
+ *   Play (sub_10003163): desc+0x04 := file size; channel block words 7..10
+ *   := 0; host state := 6; SendCommand(chan, 2, handle, PLAY_OPTIONS, 0x38)
+ *   - the filename is not sent; start the feeder.
+ *   Feeder (sub_100036F5 / sub_1000388A): woken by ODR 0x40 << chan; fills
+ *   until the ring is full or the file is at EOF.
+ */
+#define DESC(ch)        (0x8000 + (ch) * 0xc0)
+#define CHBLK(ch)       (0x150 + (ch) * 0x68)
+#define DS_PLAYING      2
+#define DS_ERROR        4
+
+typedef struct {
+    const uint8_t *data;
+    size_t size;
+    size_t fpos;            /* the host file pointer */
+    unsigned fills, fulls;
+    char *last_slots;                  /* debug: STB_TULSA_SLOTS */
+} Feeder;
+
+static void feeder_read(Card *c, Feeder *f, uint32_t slot_i960, size_t want,
+                        uint32_t *got)
+{
+    size_t n = f->fpos < f->size ? MIN(want, f->size - f->fpos) : 0;
+
+    if (n) {
+        qpci_memwrite(c->atu, c->bar, slot_i960 - DRAM_BASE, f->data + f->fpos, n);
+    }
+    f->fpos += n;
+    *got = n;
+}
+
+/* sub_1000388A: returns 1 when there is nothing to do (ring full / EOF). */
+static int feeder_fill(Card *c, Feeder *f, unsigned ch)
+{
+    uint32_t d = DESC(ch);
+    uint32_t n = rd(c, d + 0x10), size = rd(c, d + 0x0c);
+    int32_t tail1 = (int32_t)rd(c, d + 0x1c) - 1;
+    int32_t head = (int32_t)rd(c, d + 0x20);
+    uint32_t base = rd(c, d + 0x08), got;
+
+    if (tail1 < 0) {
+        tail1 = n - 1;
+    }
+    if (head == -1) {
+        uint32_t start = rd(c, d + 0x24), end = rd(c, d + 0x28);
+        size_t want = MIN((uint32_t)(end - start), size);
+
+        f->fpos = start;
+        wr(c, d + 0x2c, start);
+        feeder_read(c, f, base, want, &got);
+        wr(c, d + 0x20, 1);
+        wr(c, d + 0x38, got);
+        wr(c, d + 0x2c, start + want);
+        f->fills++;
+        return 0;
+    }
+    if (head == tail1) {
+        wr(c, d + 0xbc, rd(c, d + 0xbc) + 1);
+        f->fulls++;
+        return 1;
+    }
+    if (!rd(c, d + 0x30)) {
+        int32_t left = (int32_t)(rd(c, d + 0x28) - rd(c, d + 0x2c));
+        size_t want = MIN((int32_t)size, left);
+
+        if (left <= 0) {
+            wr(c, d + 0x30, 1);
+            return 0;
+        }
+        feeder_read(c, f, base + head * size, want, &got);
+        wr(c, d + 0x38 + head * 4, got);
+        if (got) {
+            wr(c, d + 0x2c, rd(c, d + 0x2c) + got);
+            wr(c, d + 0x20, (head + 1) % n);
+        } else {
+            wr(c, d + 0x30, 1);
+        }
+        f->fills++;
+        return 0;
+    }
+    return 1;
+}
+
+/* One feeder thread pass; true while it would keep running without a wake. */
+static bool feeder_pass(Card *c, Feeder *f, unsigned ch)
+{
+    uint32_t d = DESC(ch);
+
+    if (!rd(c, d + 0x00)) {
+        return false;                       /* channel not open: wait */
+    }
+    if (rd(c, d + 0x18)) {
+        if (feeder_fill(c, f, ch) == 1) {
+            wr(c, d + 0x18, 0);
+            return false;
+        }
+        return true;
+    }
+    return feeder_fill(c, f, ch) == 0;
+}
+
+/*
+ * The firmware's own event log (logger 0xa02efe7c, Apr 2000 build): control
+ * block [0xa02f8158] (+0 = last index), 1000 records of 7 words at
+ * [0xa02f815c]: code, ms tick, vertical count, four arguments.  Debug view.
+ */
+static void fwlog_dump(Card *c, int n, const char *why)
+{
+    uint32_t cb = rd(c, 0x2f8158) - DRAM_BASE;
+    uint32_t lbuf = rd(c, 0x2f815c) - DRAM_BASE;
+    uint32_t last = rd(c, cb);
+
+    for (int k = n - 1; k >= 0; k--) {
+        uint32_t i = (last + 1000 - k) % 1000, r = lbuf + i * 28;
+
+        g_test_message("fwlog(%s)[%3u] code %3u t %6u vert %4u  %08x %08x "
+                       "%08x %08x", why, i, rd(c, r), rd(c, r + 4),
+                       rd(c, r + 8), rd(c, r + 12), rd(c, r + 16),
+                       rd(c, r + 20), rd(c, r + 24));
+    }
+}
+
+/*
+ * Play mpegtest.mpg on channel 0 as Hollywood's init does, and record what
+ * the board reports.  STB_TULSA_CLIP = the clip.  Hollywood waits 500 ms for
+ * STATE_PLAYING (ref/host-api.md 3, 17); 8494 "STB Card Reports An Error"
+ * is the board reporting state 4.
+ */
+static void test_lle_play(void)
+{
+    const char *clip = g_getenv("STB_TULSA_CLIP");
+    g_autofree char *buf = NULL;
+    gsize len = 0;
+    Card c2;
+    Feeder f = { 0 };
+    int64_t t_play = -1, t_err = -1;
+    uint32_t handle = 1, last_code = 0, codes = 0;
+    uint32_t dec_err = 0;
+    bool wake = false;
+
+    if (!clip || !g_file_get_contents(clip, &buf, &len, NULL)) {
+        g_test_skip("STB_TULSA_CLIP (mpegtest.mpg) not set or unreadable");
+        return;
+    }
+    f.data = (const uint8_t *)buf;
+    f.size = len;
+    memset(&c2, 0, sizeof(c2));
+    {
+        g_autofree char *opts = g_strdup_printf(",lle-i960=on%s",
+                                    g_getenv("STB_TULSA_EXTRA") ?: "");
+        if (!card_boot(&c2, opts)) {
+            card_close(&c2);
+            return;
+        }
+    }
+    for (int i = 0; i < 100 && !rd(&c2, SHM_READY); i++) {
+        step(&c2, 10 * MS);
+    }
+    step(&c2, 200 * MS);
+    wr(&c2, MU_OIMR, 0xfb);
+    wr(&c2, MU_ODR, 0xffffffffu);
+
+    /* Play (sub_10003163) */
+    wr(&c2, DESC(0) + 0x04, len);
+    for (int w = 7; w <= 10; w++) {
+        wr(&c2, CHBLK(0) + w * 4, 0);
+    }
+    wr(&c2, SHM_MAILBOX + 0, 2);
+    wr(&c2, SHM_MAILBOX + 4, 0);
+    wr(&c2, SHM_MAILBOX + 8, handle);
+    for (int o = 0; o < 0x38; o += 4) {
+        wr(&c2, SHM_MAILBOX + 12 + o, o == 0x24 ? 0xffffffffu : 0);
+    }
+    wr(&c2, MU_IMR0, 1);
+    {
+        int64_t t0 = c2.vnow;
+        int i;
+
+        for (i = 0; i < 10 && rd(&c2, MU_IMR0); i++) {
+            step(&c2, 10 * MS);
+        }
+        g_test_message("play: cmd 2 accepted after %d polls (IMR0 0x%08x)",
+                       i + 1, rd(&c2, MU_IMR0));
+        wake = true;                        /* the feeder thread starts */
+        while (c2.vnow - t0 < 3500 * MS) {
+            uint32_t odr;
+
+            while (wake) {
+                wake = feeder_pass(&c2, &f, 0);
+            }
+            step(&c2, 1 * MS);
+            {
+                /* decoder error word, obj 0xa030a670 + 0x144 (debug view) */
+                uint32_t e = rd(&c2, 0x30a7b4) & 0xffff;
+
+                if (e != dec_err) {
+                    g_test_message("play: t=%.0f ms  decoder error word "
+                                   "0x%x -> 0x%x", (c2.vnow - t0) / 1e6,
+                                   dec_err, e);
+                    dec_err = e;
+                }
+            }
+            if (g_getenv("STB_TULSA_SLOTS")) {
+                /*
+                 * Debug view: the frame slots at r3+0x140 (4 x 0x34; u16 +2
+                 * stamp, u8 +4), the display counter u16 r3+0xfa and the
+                 * slot pointers r3+0x210/0x214/0x218 (decode/?/display).
+                 */
+                const uint32_t r3 = 0x30a670 + 0x28;
+                g_autofree char *sl = NULL;
+                GString *g = g_string_new(NULL);
+
+                g_string_append_printf(g, "fa=%03x",
+                                       rd(&c2, r3 + 0xf8) >> 16);
+                for (int k = 0; k < 4; k++) {
+                    uint32_t b = r3 + 0x140 + k * 0x34;
+                    g_string_append_printf(g, " s%d=%03x/%02x", k,
+                                           rd(&c2, b) >> 16,
+                                           rd(&c2, b + 4) & 0xff);
+                }
+                for (int k = 0; k < 3; k++) {
+                    uint32_t q = rd(&c2, r3 + 0x210 + k * 4);
+                    g_string_append_printf(g, " p%x=%d", 0x210 + k * 4,
+                        q >= 0xa030a7d8 && q < 0xa030a7d8 + 4 * 0x34
+                        ? (int)((q - 0xa030a7d8) / 0x34) : -1);
+                }
+                sl = g_string_free(g, false);
+                if (!f.last_slots || strcmp(sl, f.last_slots)) {
+                    g_test_message("play: t=%.0f ms slots %s",
+                                   (c2.vnow - t0) / 1e6, sl);
+                    g_free(f.last_slots);
+                    f.last_slots = g_strdup(sl);
+                }
+            }
+            odr = rd(&c2, MU_ODR);
+            if (odr & 1) {
+                uint32_t code = rd(&c2, CHBLK(0) + 0x10);
+                uint32_t h = rd(&c2, CHBLK(0) + 0x14);
+
+                codes++;
+                g_test_message("play: t=%.0f ms  chan 0 code %u handle %u",
+                               (c2.vnow - t0) / 1e6, code, h);
+                if (code == DS_PLAYING && t_play < 0) {
+                    t_play = c2.vnow - t0;
+                }
+                if (code == DS_ERROR && t_err < 0) {
+                    t_err = c2.vnow - t0;
+                    fwlog_dump(&c2, 160, "error");
+                }
+                last_code = code;
+            }
+            if (odr & 0x40) {
+                wake = true;                /* sub_100037D6: SetEvent */
+            }
+            if (odr) {
+                wr(&c2, MU_ODR, odr);
+            }
+        }
+    }
+    g_test_message("play: feeder fills %u, ring-full %u, file pos %zu of %zu; "
+                   "desc open %u req %u tail %u head %d eos %u start %u end %u "
+                   "pos %u; slot0 count %u",
+                   f.fills, f.fulls, f.fpos, f.size, rd(&c2, DESC(0)),
+                   rd(&c2, DESC(0) + 0x18), rd(&c2, DESC(0) + 0x1c),
+                   (int)rd(&c2, DESC(0) + 0x20), rd(&c2, DESC(0) + 0x30),
+                   rd(&c2, DESC(0) + 0x24), rd(&c2, DESC(0) + 0x28),
+                   rd(&c2, DESC(0) + 0x2c), rd(&c2, DESC(0) + 0x38));
+    g_test_message("play: notifications %u, first PLAYING at %.0f ms, first "
+                   "ERROR at %.0f ms, last code %u", codes,
+                   t_play / 1e6, t_err / 1e6, last_code);
+    report_core(&c2, "play");
+    {
+        /*
+         * The video decoder object (0xa030a670 in the Apr 2000 build; the
+         * driver's r3 = object + 0x28) is in DRAM, so the host can read it.
+         * Debug view only: offsets from the field-build disassembly.
+         */
+        const uint32_t r3 = 0x30a670 + 0x28;
+        g_test_message("play: dec state u16[+0x4c]=%u f4=%u 11c=0x%x 654=%08x "
+                       "650=%u 668=%u 6c0=%d 694=%u 10=%u d4=%u e6=%u cd=%u",
+                       rd(&c2, r3 + 0x4c) & 0xffff, rd(&c2, r3 + 0xf4) & 0xffff,
+                       rd(&c2, r3 + 0x11c) & 0xffff, rd(&c2, r3 + 0x654),
+                       rd(&c2, r3 + 0x650), rd(&c2, r3 + 0x668),
+                       (int)rd(&c2, r3 + 0x6c0), rd(&c2, r3 + 0x694),
+                       rd(&c2, r3 + 0x10), rd(&c2, r3 + 0xd4),
+                       rd(&c2, r3 + 0xe4) >> 16 & 0xff, rd(&c2, r3 + 0xcc) >> 8 & 0xff);
+        fwlog_dump(&c2, 48, "end");
+        /* firmware block base is SHM+0x160 = host CHBLK + 0x10 */
+        g_test_message("play: fw chan block +0x3c(bit4) %u +0x40(bit14) %u "
+                       "+0x44(bit8) %u +0x48(bit3) %u",
+                       rd(&c2, CHBLK(0) + 0x4c), rd(&c2, CHBLK(0) + 0x50),
+                       rd(&c2, CHBLK(0) + 0x54), rd(&c2, CHBLK(0) + 0x58));
+    }
+    g_assert_cmpint(t_err, <, 0);
+    g_assert_cmpint(t_play, >=, 0);
+    g_assert_cmpint(t_play, <=, 500 * MS);
+    g_free(f.last_slots);
+    card_close(&c2);
+}
+
 /* Design point 6: EBCR bit 5 stops the core. */
 static void test_lle_reset(void)
 {
@@ -645,6 +948,7 @@ int main(int argc, char **argv)
     qtest_add_func("/stb-tulsa/lle/reset", test_lle_reset);
     qtest_add_func("/stb-tulsa/lle/i960-only", test_lle_i960_only);
     qtest_add_func("/stb-tulsa/lle/sti-readback", test_lle_sti_readback);
+    qtest_add_func("/stb-tulsa/lle/play", test_lle_play);
     qtest_add_func("/stb-tulsa/hle/e-ready-handover", test_hle_ready);
     {
         int rc = g_test_run();

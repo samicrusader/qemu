@@ -259,22 +259,17 @@ void stb_board_mu_changed(STBTulsaBoard *b)
  * 131.3): 8342 bytes of video and 401 of audio, the harness's per-field
  * defaults.
  */
-static void stb_board_sti_vsync(STBTulsaBoard *b);
+static void stb_board_sti_eval(STBTulsaBoard *b);
 
+/* Per NTSC field: the STi3520A's vertical sync and bit-buffer drain. */
 static void stb_board_fields(STBTulsaBoard *b, uint64_t nf)
 {
-    static const uint64_t drain[2] = { 8342, 401 };
-
-    for (uint64_t i = 0; i < nf && i < 2; i++) {
-        b->fields++;
-        stb_board_sti_vsync(b);
-    }
-    b->fields += nf > 2 ? nf - 2 : 0;
-    for (unsigned i = 0; i < 2; i++) {
-        uint64_t d = drain[i] * nf;
-        b->bb_level[i] = b->bb_level[i] > d ? b->bb_level[i] - d : 0;
-    }
+    b->fields += nf;
+    sti_fields(&b->sti, nf);
+    stb_board_sti_eval(b);
 }
+
+
 
 static void stb_board_timers_advance(STBTulsaBoard *b, int64_t elapsed_ns)
 {
@@ -830,70 +825,28 @@ static bool sel11_write(STBTulsaBoard *b, uint32_t a, uint32_t v)
  * draining on the field tick makes the feed paced by the decoder, as on the
  * board.
  */
-/*
- * A minimal STi3520A interrupt unit on select 9, derived from the firmware
- * alone (the only datasheet on disk, a 15-page summary, has no register map):
- *
- *   status  +0x62 (bits 15-8), +0x63 (bits 7-0), and a third byte +0x3d.
- *           The ISR (Apr 2000 0xa02de100; 1999 0xa02de08c - this driver is
- *           NOT at the uniform +0x40) reads +0x3d and discards it, then
- *           (+0x62 << 8) | +0x63.  Nothing ever writes the status, so a read
- *           must clear what it returns, or the level line would never drop.
- *   mask    +0x60 / +0x61 / +0x3c, same layout: 0xa02de04c writes all three
- *           to 0, 0xa02de074 writes +0x60 = mask >> 8, +0x61 = mask & 0xff.
- *   IRQ     level, (status & mask) != 0, to XINT2 (IPND bit 2 -> 0xb2).  The
- *           firmware's own interrupt test (Apr 0xa02ea138) relies on exactly
- *           that: mask 0xffff must raise IPND bit 2 within 20 us, mask 0 must
- *           not.
- *   VSYNC   status bits 5 and 6: each one's ISR arm increments SHM + 0x158,
- *           rings ODR bit 10 and records field id 0x20 / 0x40.  So one per
- *           field, alternating; which of the two is the top field is not
- *           established - bit 5 is raised first here.
- */
-#define STI_BASE        0xe0240000u
-#define STI_VSYNC_A     0x20            /* status bit 5, low byte (+0x63) */
-#define STI_VSYNC_B     0x40            /* status bit 6                   */
-
-static int sti_status_index(uint32_t a)
-{
-    switch (a) {
-    case STI_BASE + 0x62: return 0;
-    case STI_BASE + 0x63: return 1;
-    case STI_BASE + 0x3d: return 2;
-    default:              return -1;
-    }
-}
-
-static int sti_mask_index(uint32_t a)
-{
-    switch (a) {
-    case STI_BASE + 0x60: return 0;
-    case STI_BASE + 0x61: return 1;
-    case STI_BASE + 0x3c: return 2;
-    default:              return -1;
-    }
-}
-
+/* The STi3520A on selects 9 and 10: see stb-sti3520a.c. */
 static void stb_board_sti_eval(STBTulsaBoard *b)
 {
-    for (unsigned i = 0; i < 3; i++) {
-        if (b->sti_status[i] & b->sti_mask[i]) {
-            b->ipnd |= 1u << 2;     /* XINT2; the LISR clears it */
-            return;
-        }
+    if (sti_irq_video(&b->sti)) {
+        b->ipnd |= 1u << 2;         /* XINT2 -> 0xb2; the LISR clears it */
+    }
+    if (sti_irq_audio(&b->sti)) {
+        b->ipnd |= 1u << 6;         /* XINT6 -> 0x82 */
     }
 }
 
-static void stb_board_sti_vsync(STBTulsaBoard *b)
+static int sti_half(uint32_t a, unsigned *reg)
 {
-    b->sti_status[1] |= (b->vsyncs++ & 1) ? STI_VSYNC_B : STI_VSYNC_A;
-    stb_board_sti_eval(b);
-}
-
-static uint32_t bb_units(STBTulsaBoard *b, unsigned which)
-{
-    uint64_t u = b->bb_level[which] / 256;
-    return u > 0x3fff ? 0x3fffu : (uint32_t)u;
+    if (a - 0xe0240000u < 0x40000u) {
+        *reg = (a - 0xe0240000u) & 0x7f;    /* 7 address lines, A6-A0 */
+        return (a - 0xe0240000u) < 0x80 ? 0 : -1;
+    }
+    if (a - 0xe0280000u < 0x40000u) {
+        *reg = (a - 0xe0280000u) & 0x7f;
+        return (a - 0xe0280000u) < 0x80 ? 1 : -1;
+    }
+    return -1;
 }
 
 /*
@@ -933,54 +886,12 @@ static void dev_note(STBTulsaBoard *b, uint32_t a, bool wr, uint32_t v)
     }
 }
 
-/*
- * One byte of select 9 that this file models, or -1.  The interrupt status
- * and mask (see above), and +0x25, which the decoder self-test (0xa02ea078)
- * writes and reads back 0..255: a read/write register on the chip, so
- * storing the write is modelling it (main-chat decision, section 168).
- *
- * +0x25 is behind the i960-sti-readback property, default OFF, because with
- * it the self-test gets past +0x88 into the bit-buffer test (0xa02e9ea4),
- * which frees its own code address instead of the buffer it allocated
- * (0xa02e9fc4: `mov r9, g0`), and NU_Deallocate_Memory then reads 0x0a000014
- * - unmapped here, so the core halts.  On hardware that read returns bus
- * data and the free fails its pool-id check.  Section 168; the main chat
- * decides what an unmapped read should do.
- */
-#define STI_RW25 (STI_BASE + 0x25)
-
 static bool sti_is_modelled_b(STBTulsaBoard *b, uint32_t a)
 {
-    return sti_status_index(a) >= 0 || sti_mask_index(a) >= 0 ||
-           (a == STI_RW25 && b->sti_readback);
-}
+    unsigned reg = 0;
+    int half = sti_half(a, &reg);
 
-static uint8_t sti_read_byte(STBTulsaBoard *b, uint32_t a)
-{
-    int k;
-    uint8_t v;
-
-    if ((k = sti_status_index(a)) >= 0) {
-        v = b->sti_status[k];
-        b->sti_status[k] = 0;               /* read-to-clear */
-        return v;
-    }
-    if ((k = sti_mask_index(a)) >= 0) {
-        return b->sti_mask[k];
-    }
-    return b->sti_r25;
-}
-
-static void sti_write_byte(STBTulsaBoard *b, uint32_t a, uint8_t v)
-{
-    int k;
-
-    if ((k = sti_mask_index(a)) >= 0) {
-        b->sti_mask[k] = v;
-    } else if (a == STI_RW25) {
-        b->sti_r25 = v;
-    }
-    /* status bytes are read-only: a write is ignored, as the chip would */
+    return half >= 0 && sti_modelled(&b->sti, half, reg);
 }
 
 static bool sti_overlaps(STBTulsaBoard *b, uint32_t a, unsigned len)
@@ -991,6 +902,29 @@ static bool sti_overlaps(STBTulsaBoard *b, uint32_t a, unsigned len)
         }
     }
     return false;
+}
+
+static uint8_t sti_read_byte(STBTulsaBoard *b, uint32_t a)
+{
+    unsigned reg = 0;
+    int half = sti_half(a, &reg);
+    uint8_t v = 0;
+
+    sti_read(&b->sti, half, reg, &v);
+    return v;
+}
+
+static void sti_write_byte(STBTulsaBoard *b, uint32_t a, uint8_t v)
+{
+    unsigned reg = 0;
+    int half = sti_half(a, &reg);
+
+    sti_write(&b->sti, half, reg, v);
+    if (half == 0 && (reg == 0x60 || reg == 0x61 || reg == 0x3c)) {
+        trace_stb_board_sti_mask(reg == 0x60 ? 0 : reg == 0x61 ? 1 : 2, v,
+                                 (b->sti.mask[0] << 8) | b->sti.mask[1],
+                                 b->sti.mask[2], b->core.ip);
+    }
 }
 
 /*
@@ -1007,7 +941,27 @@ static bool sti_overlaps(STBTulsaBoard *b, uint32_t a, unsigned len)
  * halfword read of +0x62 still clears both status bytes and the interrupt
  * line is re-evaluated once afterwards.
  */
+static bool dev_read_inner(STBTulsaBoard *b, uint32_t a, void *buf,
+                           unsigned len);
+
+/* Every select 9/10 access, for following the decoder driver (off by default). */
+static inline bool is_sti(uint32_t a)
+{
+    return a - 0xe0240000u < 0x80000u;
+}
+
 static bool dev_read(STBTulsaBoard *b, uint32_t a, void *buf, unsigned len)
+{
+    bool ok = dev_read_inner(b, a, buf, len);
+
+    if (is_sti(a) && trace_event_get_state_backends(TRACE_STB_BOARD_STI_ACCESS)) {
+        trace_stb_board_sti_access("rd", a, ld_le(buf, len), b->core.ip);
+    }
+    return ok;
+}
+
+static bool dev_read_inner(STBTulsaBoard *b, uint32_t a, void *buf,
+                           unsigned len)
 {
     uint32_t v = 0;
 
@@ -1024,13 +978,6 @@ static bool dev_read(STBTulsaBoard *b, uint32_t a, void *buf, unsigned len)
         st_le(buf, len, v);
         return true;
     }
-    if (a == 0xe0240016u || a == 0xe0240017u ||
-        a == 0xe024001eu || a == 0xe024001fu) {
-        unsigned which = (a & 8) ? 1 : 0;
-        v = (a & 1) ? (bb_units(b, which) & 0xff) : (bb_units(b, which) >> 8);
-        st_le(buf, len, v);
-        return true;
-    }
     dev_note(b, a, false, 0);
     memset(buf, 0, len);
     return true;
@@ -1040,6 +987,10 @@ static bool dev_write(STBTulsaBoard *b, uint32_t a, const void *buf,
                       unsigned len)
 {
     uint32_t v = ld_le(buf, len);
+
+    if (is_sti(a)) {
+        trace_stb_board_sti_access("wr", a, v, b->core.ip);
+    }
 
     if (sti_overlaps(b, a, len)) {
         for (unsigned i = 0; i < len; i++) {
@@ -1072,10 +1023,8 @@ static void cd_write(STBTulsaBoard *b, uint32_t a, const void *buf,
 {
     unsigned which = (a & 0x00080000u) ? 1 : 0;      /* bit 19: audio */
 
-    b->bb_level[which] += len;
-    if (b->bb_level[which] > b->bb_peak[which]) {
-        b->bb_peak[which] = b->bb_level[which];
-    }
+    sti_cd_write(&b->sti, which, buf, len);
+    stb_board_sti_eval(b);
     b->cd_bytes[which] += len;
     if (b->cd_out && *b->cd_out && !b->cd_fp[which] && !b->cd_failed[which]) {
         g_autofree char *path = g_strdup_printf("%s.%s", b->cd_out,
@@ -1173,6 +1122,10 @@ static bool stb_board_write(void *opaque, uint32_t a, const void *buf,
     }
     if (in(a, len, STB_I960_DRAM_BASE, s->dram_size)) {
         memcpy(s->dram + (a - STB_I960_DRAM_BASE), buf, len);
+        if (b->watch && b->watch - a < len) {
+            /* i960-watch: an instrument, one DRAM address */
+            trace_stb_board_watch(a, len, ld_le(buf, len), b->core.ip);
+        }
         return true;
     }
     if (in(a, len, 0, STB_BRD_LOWMEM_SIZE)) {
@@ -1312,17 +1265,12 @@ static void stb_board_clear(STBTulsaBoard *b)
     memset(b->dev_seen, 0, sizeof(b->dev_seen));
     memset(b->dev_seen_addr, 0, sizeof(b->dev_seen_addr));
     b->dev_seen_n = b->dev_traces = 0;
-    b->sti_r25 = 0;
-    memset(b->sti_status, 0, sizeof(b->sti_status));
-    memset(b->sti_mask, 0, sizeof(b->sti_mask));
-    b->vsyncs = 0;
+    sti_reset(&b->sti);
     memset(b->s11_lut, 0, sizeof(b->s11_lut));
     memset(b->s11_reg, 0, sizeof(b->s11_reg));
     b->s11_ctl = 0;
     b->s11_pos = b->s11_idx = 0;
     memset(b->cd_bytes, 0, sizeof(b->cd_bytes));
-    memset(b->bb_level, 0, sizeof(b->bb_level));
-    memset(b->bb_peak, 0, sizeof(b->bb_peak));
     /* cd_fp stays open across restarts; closed in stb_board_finalize. */
     b->tick_frac = 0;
     b->field_frac = 0;
@@ -1482,6 +1430,10 @@ char *stb_board_backtrace(STBTulsaBoard *b)
     for (int i = 0; i < 16; i++) {
         g_string_append_printf(s, " %08x", c->reg[I960_G0 + i]);
     }
+    g_string_append_printf(s, " | sti mask %02x%02x/%02x status %02x%02x/%02x",
+                           b->sti.mask[0], b->sti.mask[1], b->sti.mask[2],
+                           b->sti.status[0], b->sti.status[1],
+                           b->sti.status[2]);
     g_string_append_printf(s, " | ip %08x fp %08x", c->ip, c->reg[I960_FP]);
     for (int i = 0; i < 24 && pfp; i++) {
         uint8_t w[16];
@@ -1504,7 +1456,9 @@ void stb_board_init(STBTulsaBoard *b, STBTulsaATU *atu)
     b->atu = atu;
     b->timer_hz = atu->timer_hz ? atu->timer_hz : STB_BRD_TIMER_HZ_DEFAULT;
     b->mips = atu->i960_mips ? atu->i960_mips : STB_BRD_MIPS_DEFAULT;
-    b->sti_readback = atu->sti_readback;
+    b->watch = atu->i960_watch;
+    sti_init(&b->sti);
+    b->sti.readback25 = atu->sti_readback;
     b->cd_out = g_strdup(atu->cd_out);
     b->slice_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, stb_board_slice, b);
     stb_board_reset(b);
@@ -1525,4 +1479,5 @@ void stb_board_finalize(STBTulsaBoard *b)
     }
     g_free(b->cd_out);
     b->cd_out = NULL;
+    sti_free(&b->sti);
 }

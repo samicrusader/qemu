@@ -18,6 +18,7 @@
 
 #include "qemu/timer.h"
 #include "stb-i960.h"
+#include "stb-sti3520a.h"
 
 struct STBTulsaATU;
 
@@ -98,15 +99,8 @@ typedef struct STBTulsaBoard {
     uint32_t    dev_seen_addr[STB_BRD_DEV_SEEN];
     unsigned    dev_seen_n, dev_traces;
 
-    /*
-     * Select 9, the STi3520A video half: only its interrupt status and
-     * mask.  Byte 0 = +0x62/+0x60 (status bits 15-8), byte 1 = +0x63/+0x61
-     * (bits 7-0), byte 2 = +0x3d/+0x3c (a third byte the firmware clears and
-     * reads but never decodes).
-     */
-    uint8_t     sti_status[3], sti_mask[3];
-    uint8_t     sti_r25;        /* +0x25, read/write (decoder self-test)   */
-    uint64_t    vsyncs;
+    /* Selects 9 and 10: the STi3520A (stb-sti3520a.c). */
+    STBSti      sti;
 
     /* Select 11, the mixer. */
     uint8_t     s11_lut[256], s11_reg[256], s11_ctl;
@@ -114,15 +108,13 @@ typedef struct STBTulsaBoard {
 
     /* Compressed-data ports and the bit-buffer model. */
     uint64_t    cd_bytes[2];    /* video, audio */
-    uint64_t    bb_level[2];
-    uint64_t    bb_peak[2];
     FILE       *cd_fp[2];       /* open for the device's lifetime          */
     bool        cd_failed[2];
 
     /* Properties, copied from the ATU at init. */
     uint32_t    timer_hz;
     uint32_t    mips;
-    bool        sti_readback;   /* select 9 +0x25 read/write (default off) */
+    uint32_t    watch;          /* i960-watch: trace writes to this address */
     char       *cd_out;
 } STBTulsaBoard;
 

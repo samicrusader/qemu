@@ -650,6 +650,7 @@ struct STBTulsaATU {
     uint32_t i960_mips;           /* instructions per virtual second / 1e6 */
     char    *cd_out;              /* CD-port dump prefix (.video/.audio)  */
     bool     sti_readback;        /* select 9 +0x25 read/write (section 168) */
+    uint32_t i960_watch;          /* instrument: trace i960 writes here    */
 };
 
 /* Recompute INTA from OISR/OIMR; also called from the board side. */

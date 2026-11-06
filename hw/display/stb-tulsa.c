@@ -1149,6 +1149,8 @@ static const Property stb_atu_properties[] = {
                        STB_BRD_MIPS_DEFAULT),
     DEFINE_PROP_STRING("cd-out", STBTulsaATU, cd_out),
     DEFINE_PROP_BOOL("i960-sti-readback", STBTulsaATU, sti_readback, false),
+    /* instrument: trace every i960 write to this DRAM address (0 = off) */
+    DEFINE_PROP_UINT32("i960-watch", STBTulsaATU, i960_watch, 0),
 };
 
 /*
