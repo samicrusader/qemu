@@ -154,6 +154,19 @@ static const WHV_REGISTER_NAME whpx_register_names_for_vmexit[] = {
     WHvX64RegisterR13,
     WHvX64RegisterR14,
     WHvX64RegisterR15,
+    /*
+     * The inputs of x86_update_hflags() that the emulator depends on (CPL from
+     * SS, CS32/SS32 operand and stack size, ADDSEG from the DS/ES/SS bases, PE
+     * and OSFXSR, LMA).  CS comes from the exit context.  Without them env kept
+     * whatever the last full sync left, and an MMIO access from another mode or
+     * privilege level was decoded against stale hflags.
+     */
+    WHvX64RegisterEs,
+    WHvX64RegisterSs,
+    WHvX64RegisterDs,
+    WHvX64RegisterCr0,
+    WHvX64RegisterCr4,
+    WHvX64RegisterEfer,
 };
 
 static const WHV_REGISTER_NAME whpx_register_names_legacy_fp[] = {
@@ -738,6 +751,20 @@ static void whpx_get_registers_for_vmexit(CPUState *cpu, WHPXStateLevel level)
         env->regs[idx] = vcxt.values[idx].Reg64;
     }
     idx = idx_next;
+
+    assert(whpx_register_names_for_vmexit[idx] == WHvX64RegisterEs);
+    env->segs[R_ES] = whpx_seg_h2q(&vcxt.values[idx++].Segment);
+    assert(whpx_register_names_for_vmexit[idx] == WHvX64RegisterSs);
+    env->segs[R_SS] = whpx_seg_h2q(&vcxt.values[idx++].Segment);
+    assert(whpx_register_names_for_vmexit[idx] == WHvX64RegisterDs);
+    env->segs[R_DS] = whpx_seg_h2q(&vcxt.values[idx++].Segment);
+    assert(whpx_register_names_for_vmexit[idx] == WHvX64RegisterCr0);
+    env->cr[0] = vcxt.values[idx++].Reg64;
+    assert(whpx_register_names_for_vmexit[idx] == WHvX64RegisterCr4);
+    env->cr[4] = vcxt.values[idx++].Reg64;
+    assert(whpx_register_names_for_vmexit[idx] == WHvX64RegisterEfer);
+    env->efer = vcxt.values[idx++].Reg64;
+    env->segs[R_CS] = whpx_seg_h2q(&vcpu->exit_ctx.VpContext.Cs);
 
     env->eip = vcpu->exit_ctx.VpContext.Rip;
     env->eflags = vcpu->exit_ctx.VpContext.Rflags;
