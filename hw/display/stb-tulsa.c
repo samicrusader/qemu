@@ -1174,7 +1174,7 @@ static void stb_atu_realize(PCIDevice *pdev, Error **errp)
     memory_region_init_io(&s->mu, OBJECT(s), &stb_atu_mu_ops, s,
                           "stb-tulsa-mu", STB_TULSA_MU_SIZE);
     memory_region_add_subregion_overlap(&s->bar0, 0, &s->mu, 2);
-    if (s->lle) {
+    if (s->lle && s->i960_lockless) {
         /*
          * Section 177: under lle both BAR regions do their own locking
          * (the MU and the device window take the board lock, DRAM needs
@@ -1320,6 +1320,8 @@ static const Property stb_atu_properties[] = {
     DEFINE_PROP_UINT32("i960-watch", STBTulsaATU, i960_watch, 0),
     DEFINE_PROP_ON_OFF_AUTO("i960-thread", STBTulsaATU, i960_thread,
                             ON_OFF_AUTO_AUTO),
+    /* section 178: off = BAR0 handlers run under the BQL again (A/B) */
+    DEFINE_PROP_BOOL("i960-lockless", STBTulsaATU, i960_lockless, true),
 };
 
 /*

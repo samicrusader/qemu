@@ -660,6 +660,7 @@ struct STBTulsaATU {
     STBProf  prof_shm, prof_mu;   /* BAR0 window / MU accesses            */
     int      irq_want;            /* latest INTA level (any thread)       */
     OnOffAuto i960_thread;        /* board thread: auto = unless qtest    */
+    bool     i960_lockless;       /* BAR0 lockless_io under lle (s. 178)  */
     int      irq_bh_pending;      /* a BH will apply irq_want              */
     Error   *migration_blocker;   /* LLE board state is not migrated      */
     uint32_t timer_hz;            /* i960 timer clock, lle only           */
