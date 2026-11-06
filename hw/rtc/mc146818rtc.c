@@ -111,14 +111,35 @@ static bool rtc_policy_slew_deliver_irq(MC146818RtcState *s)
     return kvm_get_irq_delivered();
 }
 
+/*
+ * Raise the periodic interrupt under LOST_TICK_POLICY_SLEW and say whether it
+ * reached the guest.  The default asks the interrupt controller, which only
+ * the KVM irqchips and the userspace LAPIC report; with a hypervisor's own
+ * APIC (WHPX kernel-irqchip) nothing reports and every tick would count as
+ * lost.  x-slew-by-ack decides from the RTC itself instead: the ISA line is
+ * edge-triggered and only drops when the guest reads register C, so a raise
+ * is lost exactly when the previous one has not been acknowledged yet.
+ * @line_was_low: register C's IRQF was clear before this tick set it.
+ */
+static bool rtc_slew_raise(MC146818RtcState *s, bool line_was_low)
+{
+    if (s->slew_by_ack) {
+        qemu_irq_raise(s->irq);
+        return line_was_low;
+    }
+    return rtc_policy_slew_deliver_irq(s);
+}
+
 static void rtc_coalesced_timer(void *opaque)
 {
     MC146818RtcState *s = opaque;
 
     if (s->irq_coalesced != 0) {
+        bool line_was_low = !(s->cmos_data[RTC_REG_C] & REG_C_IRQF);
+
         s->cmos_data[RTC_REG_C] |= 0xc0;
         DPRINTF_C("cmos: injecting from timer\n");
-        if (rtc_policy_slew_deliver_irq(s)) {
+        if (rtc_slew_raise(s, line_was_low)) {
             s->irq_coalesced--;
             DPRINTF_C("cmos: coalesced irqs decreased to %d\n",
                       s->irq_coalesced);
@@ -223,6 +244,7 @@ static void periodic_timer_update(MC146818RtcState *s, int64_t current_time,
 static void rtc_periodic_timer(void *opaque)
 {
     MC146818RtcState *s = opaque;
+    bool line_was_low = !(s->cmos_data[RTC_REG_C] & REG_C_IRQF);
 
     periodic_timer_update(s, s->next_periodic_time, s->period, false);
     s->cmos_data[RTC_REG_C] |= REG_C_PF;
@@ -231,7 +253,7 @@ static void rtc_periodic_timer(void *opaque)
         if (s->lost_tick_policy == LOST_TICK_POLICY_SLEW) {
             if (s->irq_reinject_on_ack_count >= RTC_REINJECT_ON_ACK_COUNT)
                 s->irq_reinject_on_ack_count = 0;
-            if (!rtc_policy_slew_deliver_irq(s)) {
+            if (!rtc_slew_raise(s, line_was_low)) {
                 s->irq_coalesced++;
                 rtc_coalesced_timer_update(s);
                 DPRINTF_C("cmos: coalesced irqs increased to %d\n",
@@ -701,13 +723,22 @@ static uint64_t cmos_ioport_read(void *opaque, hwaddr addr,
                 check_update_timer(s);
             }
 
+            /*
+             * x-slew-by-ack: a guest that drains register C in a loop (NT 4.0's
+             * MP HAL reads it until it comes back 0) would swallow a tick
+             * re-armed on the read that acknowledged one, and count one tick for
+             * several.  Re-arm on the read that finds nothing pending - the end
+             * of the guest's handler - so the owed tick arrives as an interrupt
+             * of its own.
+             */
             if(s->irq_coalesced &&
+                    (!s->slew_by_ack || !(ret & REG_C_IRQF)) &&
                     (s->cmos_data[RTC_REG_B] & REG_B_PIE) &&
                     s->irq_reinject_on_ack_count < RTC_REINJECT_ON_ACK_COUNT) {
                 s->irq_reinject_on_ack_count++;
                 s->cmos_data[RTC_REG_C] |= REG_C_IRQF | REG_C_PF;
                 DPRINTF_C("cmos: injecting on ack\n");
-                if (rtc_policy_slew_deliver_irq(s)) {
+                if (rtc_slew_raise(s, true)) {     /* register C was just cleared */
                     s->irq_coalesced--;
                     DPRINTF_C("cmos: coalesced irqs decreased to %d\n",
                               s->irq_coalesced);
@@ -951,6 +982,8 @@ static const Property mc146818rtc_properties[] = {
     DEFINE_PROP_INT32("base_year", MC146818RtcState, base_year, 1980),
     DEFINE_PROP_UINT16("iobase", MC146818RtcState, io_base, RTC_ISA_BASE),
     DEFINE_PROP_UINT8("irq", MC146818RtcState, isairq, RTC_ISA_IRQ),
+    /* slew without an irqchip that reports delivery (e.g. WHPX): see rtc_slew_raise */
+    DEFINE_PROP_BOOL("x-slew-by-ack", MC146818RtcState, slew_by_ack, false),
     DEFINE_PROP_LOSTTICKPOLICY("lost_tick_policy", MC146818RtcState,
                                lost_tick_policy, LOST_TICK_POLICY_DISCARD),
 };

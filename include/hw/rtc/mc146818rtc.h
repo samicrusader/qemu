@@ -40,6 +40,7 @@ struct MC146818RtcState {
     QEMUTimer *update_timer;
     uint64_t next_alarm_time;
     uint16_t irq_reinject_on_ack_count;
+    bool slew_by_ack;           /* x-slew-by-ack: see rtc_slew_raise() */
     uint32_t irq_coalesced;
     uint32_t period;
     QEMUTimer *coalesced_timer;
