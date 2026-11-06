@@ -107,12 +107,34 @@ static const char *stb_v2200_handler_name(uint32_t addr)
  * ATU - i960RP Address Translation Unit, function 1
  * ================================================================== */
 
+/*
+ * INTA may change on the board thread or in a lockless MMIO handler,
+ * neither of which holds the BQL that pci_set_irq needs.  The level is
+ * computed by the caller (under the board lock when lle) and published in
+ * irq_want; with the BQL held it is applied at once, otherwise a oneshot
+ * BH applies the latest value.  The pending flag is cleared before the
+ * value is read, so a change racing with the BH schedules another.
+ */
+static void stb_atu_irq_bh(void *opaque)
+{
+    STBTulsaATU *s = opaque;
+
+    qatomic_set(&s->irq_bh_pending, 0);
+    smp_mb();
+    pci_set_irq(PCI_DEVICE(s), qatomic_read(&s->irq_want));
+}
+
 void stb_atu_update_irq(STBTulsaATU *s)
 {
     int level = (s->oisr & ~s->oimr) != 0;
 
     trace_stb_tulsa_irq(s->oisr, s->oimr, level);
-    pci_set_irq(PCI_DEVICE(s), level);
+    qatomic_set(&s->irq_want, level);
+    if (bql_locked()) {
+        pci_set_irq(PCI_DEVICE(s), level);
+    } else if (!qatomic_xchg(&s->irq_bh_pending, 1)) {
+        aio_bh_schedule_oneshot(qemu_get_aio_context(), stb_atu_irq_bh, s);
+    }
 }
 
 /*
@@ -798,9 +820,61 @@ static void stb_atu_mu_write(void *opaque, hwaddr addr, uint64_t val,
     }
 }
 
+
+/* Timing shims for the ATU MMIO handlers (section 177). */
+#define STB_PROF_OPS(fn, T, field)                                          \
+static uint64_t fn##_read_p(void *opaque, hwaddr addr, unsigned size)     \
+{                                                                         \
+    T *s_ = opaque;                                                       \
+    int64_t t0_ = get_clock();                                            \
+    uint64_t v_ = fn##_read(opaque, addr, size);                          \
+    qatomic_add(&s_->field.n, 1);                                         \
+    qatomic_add(&s_->field.ns, get_clock() - t0_);                        \
+    return v_;                                                            \
+}                                                                         \
+static void fn##_write_p(void *opaque, hwaddr addr, uint64_t val,         \
+                         unsigned size)                                   \
+{                                                                         \
+    T *s_ = opaque;                                                       \
+    int64_t t0_ = get_clock();                                            \
+    fn##_write(opaque, addr, val, size);                                  \
+    qatomic_add(&s_->field.n, 1);                                         \
+    qatomic_add(&s_->field.ns, get_clock() - t0_);                        \
+}
+/* MU under lle: the board lock (the vCPU may not hold the BQL). */
+static uint64_t stb_atu_mu_l_read(void *opaque, hwaddr addr, unsigned size)
+{
+    STBTulsaATU *s = opaque;
+    uint64_t v;
+
+    if (!s->lle) {
+        return stb_atu_mu_read(opaque, addr, size);
+    }
+    qemu_mutex_lock(&s->board.lock);
+    v = stb_atu_mu_read(opaque, addr, size);
+    qemu_mutex_unlock(&s->board.lock);
+    return v;
+}
+
+static void stb_atu_mu_l_write(void *opaque, hwaddr addr, uint64_t val,
+                               unsigned size)
+{
+    STBTulsaATU *s = opaque;
+
+    if (!s->lle) {
+        stb_atu_mu_write(opaque, addr, val, size);
+        return;
+    }
+    qemu_mutex_lock(&s->board.lock);
+    stb_atu_mu_write(opaque, addr, val, size);
+    qemu_mutex_unlock(&s->board.lock);
+}
+
+STB_PROF_OPS(stb_atu_mu_l, STBTulsaATU, prof_mu)
+
 static const MemoryRegionOps stb_atu_mu_ops = {
-    .read = stb_atu_mu_read,
-    .write = stb_atu_mu_write,
+    .read = stb_atu_mu_l_read_p,
+    .write = stb_atu_mu_l_write_p,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 4, .max_access_size = 4 },
     .impl  = { .min_access_size = 4, .max_access_size = 4 },
@@ -871,8 +945,10 @@ static void stb_dump_guest_code(STBTulsaATU *s, uint64_t pc)
     char hex[sizeof(code) * 3 + 1];
     int i;
 
-    if (!cs || !pc || pc == s->last_code_pc) {
-        return;
+    if (!cs || !pc || pc == s->last_code_pc ||
+        !trace_event_get_state_backends(TRACE_STB_TULSA_GUEST_CODE) ||
+        !bql_locked()) {
+        return;     /* instrument only: costs a guest page walk per PC */
     }
     s->last_code_pc = pc;
 
@@ -896,17 +972,47 @@ static void stb_dump_guest_code(STBTulsaATU *s, uint64_t pc)
  */
 static uint32_t stb_atu_lle_local(STBTulsaATU *s, hwaddr addr)
 {
-    uint32_t base = s->window_valid ? s->window : STB_I960_DRAM_BASE;
+    /* the firmware moves the window under the board lock; see above */
+    uint32_t base = qatomic_read(&s->window_valid) ? qatomic_read(&s->window)
+                                                   : STB_I960_DRAM_BASE;
 
     return base + (uint32_t)addr;
+}
+
+/*
+ * Host DRAM accesses through the window take no lock (section 177): DRAM
+ * is plain memory with no side effects, the real ATU gives the host the
+ * same unsynchronised view of i960 DRAM, and the two sides synchronise
+ * through the MU, whose handlers take the board lock (and so supply the
+ * barriers).  Aligned 1/2/4-byte loads and stores are single accesses on
+ * the hosts this runs on.  Everything else - the device window, which has
+ * read side effects - goes through the board under its lock.
+ */
+static bool stb_atu_lle_dram(STBTulsaATU *s, uint32_t local, unsigned size,
+                             uint8_t **p)
+{
+    if (local - STB_I960_DRAM_BASE < s->dram_size &&
+        (uint64_t)(local - STB_I960_DRAM_BASE) + size <= s->dram_size) {
+        *p = s->dram + (local - STB_I960_DRAM_BASE);
+        return true;
+    }
+    return false;
 }
 
 static uint64_t stb_atu_lle_read(STBTulsaATU *s, hwaddr addr, unsigned size)
 {
     uint32_t local = stb_atu_lle_local(s, addr);
     uint8_t buf[8] = { 0 };
+    uint8_t *p;
+    bool ok;
 
-    if (!stb_board_host_access(&s->board, local, buf, size, false)) {
+    if (stb_atu_lle_dram(s, local, size, &p)) {
+        return ldn_le_p(p, size);
+    }
+    qemu_mutex_lock(&s->board.lock);
+    ok = stb_board_host_access(&s->board, local, buf, size, false);
+    qemu_mutex_unlock(&s->board.lock);
+    if (!ok) {
         qemu_log_mask(LOG_GUEST_ERROR, "stb-tulsa: host read of i960 local "
                       "0x%08x (window 0x%08x + 0x%" HWADDR_PRIx ") is "
                       "unmapped; reads 0\n", local, s->window, addr);
@@ -920,9 +1026,18 @@ static void stb_atu_lle_write(STBTulsaATU *s, hwaddr addr, uint64_t val,
 {
     uint32_t local = stb_atu_lle_local(s, addr);
     uint8_t buf[8];
+    uint8_t *p;
+    bool ok;
 
+    if (stb_atu_lle_dram(s, local, size, &p)) {
+        stn_le_p(p, size, val);
+        return;
+    }
     stn_le_p(buf, size, val);
-    if (!stb_board_host_access(&s->board, local, buf, size, true)) {
+    qemu_mutex_lock(&s->board.lock);
+    ok = stb_board_host_access(&s->board, local, buf, size, true);
+    qemu_mutex_unlock(&s->board.lock);
+    if (!ok) {
         qemu_log_mask(LOG_GUEST_ERROR, "stb-tulsa: host write of i960 local "
                       "0x%08x (window 0x%08x + 0x%" HWADDR_PRIx ") is "
                       "unmapped; dropped\n", local, s->window, addr);
@@ -975,9 +1090,11 @@ static void stb_atu_shm_write(void *opaque, hwaddr addr, uint64_t val,
     }
 }
 
+STB_PROF_OPS(stb_atu_shm, STBTulsaATU, prof_shm)
+
 static const MemoryRegionOps stb_atu_shm_ops = {
-    .read = stb_atu_shm_read,
-    .write = stb_atu_shm_write,
+    .read = stb_atu_shm_read_p,
+    .write = stb_atu_shm_write_p,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 1, .max_access_size = 4 },
     .impl  = { .min_access_size = 1, .max_access_size = 4 },
@@ -1057,6 +1174,15 @@ static void stb_atu_realize(PCIDevice *pdev, Error **errp)
     memory_region_init_io(&s->mu, OBJECT(s), &stb_atu_mu_ops, s,
                           "stb-tulsa-mu", STB_TULSA_MU_SIZE);
     memory_region_add_subregion_overlap(&s->bar0, 0, &s->mu, 2);
+    if (s->lle) {
+        /*
+         * Section 177: under lle both BAR regions do their own locking
+         * (the MU and the device window take the board lock, DRAM needs
+         * none), so a vCPU's access does not wait for the BQL.
+         */
+        memory_region_enable_lockless_io(&s->shmtrace);
+        memory_region_enable_lockless_io(&s->mu);
+    }
 
     pci_register_bar(pdev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->bar0);
 
@@ -1089,9 +1215,34 @@ static void stb_atu_exit(PCIDevice *pdev)
     s->dram = s->shm = NULL;
 }
 
+/* The board lock, for main-loop paths under lle (BQL -> board lock). */
+static void stb_atu_lock(STBTulsaATU *s)
+{
+    if (s->lle) {
+        qemu_mutex_lock(&s->board.lock);
+    }
+}
+
+static void stb_atu_unlock(STBTulsaATU *s)
+{
+    if (s->lle) {
+        qemu_mutex_unlock(&s->board.lock);
+    }
+}
+
+static void stb_atu_reset_hold_locked(STBTulsaATU *s);
+
 static void stb_atu_reset_hold(Object *obj, ResetType type)
 {
     STBTulsaATU *s = STB_TULSA_ATU(obj);
+
+    stb_atu_lock(s);
+    stb_atu_reset_hold_locked(s);
+    stb_atu_unlock(s);
+}
+
+static void stb_atu_reset_hold_locked(STBTulsaATU *s)
+{
 
     s->imr[0] = s->imr[1] = 0;
     s->omr[0] = s->omr[1] = 0;
@@ -1167,6 +1318,8 @@ static const Property stb_atu_properties[] = {
     DEFINE_PROP_BOOL("i960-sti-readback", STBTulsaATU, sti_readback, true),
     /* instrument: trace every i960 write to this DRAM address (0 = off) */
     DEFINE_PROP_UINT32("i960-watch", STBTulsaATU, i960_watch, 0),
+    DEFINE_PROP_ON_OFF_AUTO("i960-thread", STBTulsaATU, i960_thread,
+                            ON_OFF_AUTO_AUTO),
 };
 
 /*
@@ -1177,9 +1330,11 @@ static void stb_atu_get_i960_bool(Object *obj, Visitor *v, const char *name,
                                   void *opaque, Error **errp)
 {
     STBTulsaATU *s = STB_TULSA_ATU(obj);
+    stb_atu_lock(s);
     bool val = !strcmp(name, "i960-halted") ? s->board.halted
                                              : s->board.running;
 
+    stb_atu_unlock(s);
     visit_type_bool(v, name, &val, errp);
 }
 
@@ -1187,6 +1342,7 @@ static void stb_atu_get_i960_u64(Object *obj, Visitor *v, const char *name,
                                  void *opaque, Error **errp)
 {
     STBTulsaATU *s = STB_TULSA_ATU(obj);
+    stb_atu_lock(s);
     uint64_t val;
 
     if (!strcmp(name, "i960-icount")) {
@@ -1211,9 +1367,22 @@ static void stb_atu_get_i960_u64(Object *obj, Visitor *v, const char *name,
         val = s->board.delivered[7];
     } else if (!strcmp(name, "i960-refused")) {
         val = s->board.refused;
+    } else if (!strcmp(name, "prof-slice-ns")) {
+        val = qatomic_read(&s->board.prof_slice_ns);
+    } else if (!strcmp(name, "prof-slices")) {
+        val = s->board.slices;
+    } else if (!strcmp(name, "prof-shm-n")) {
+        val = qatomic_read(&s->prof_shm.n);
+    } else if (!strcmp(name, "prof-shm-ns")) {
+        val = qatomic_read(&s->prof_shm.ns);
+    } else if (!strcmp(name, "prof-mu-n")) {
+        val = qatomic_read(&s->prof_mu.n);
+    } else if (!strcmp(name, "prof-mu-ns")) {
+        val = qatomic_read(&s->prof_mu.ns);
     } else {
         val = s->board.cd_bytes[1];
     }
+    stb_atu_unlock(s);
     visit_type_uint64(v, name, &val, errp);
 }
 
@@ -1221,6 +1390,7 @@ static void stb_atu_get_i960_str(Object *obj, Visitor *v, const char *name,
                                  void *opaque, Error **errp)
 {
     STBTulsaATU *s = STB_TULSA_ATU(obj);
+    stb_atu_lock(s);
     char *val;
 
     if (!strcmp(name, "i960-backtrace")) {
@@ -1230,6 +1400,7 @@ static void stb_atu_get_i960_str(Object *obj, Visitor *v, const char *name,
                        s->board.core.halt_reason : "");
     }
 
+    stb_atu_unlock(s);
     visit_type_str(v, name, &val, errp);
     g_free(val);
 }
@@ -1265,7 +1436,8 @@ static void stb_atu_class_init(ObjectClass *klass, const void *data)
         "i960-icount", "i960-ip", "i960-timer0-expiries",
         "i960-timer1-expiries", "i960-imsk", "i960-cd-video", "i960-cd-audio",
         "i960-irq-tint0", "i960-irq-tint1", "i960-irq-xint2", "i960-irq-xint7",
-        "i960-refused",
+        "i960-refused", "prof-slice-ns", "prof-slices", "prof-shm-n",
+        "prof-shm-ns", "prof-mu-n", "prof-mu-ns",
     };
     for (int i = 0; i < ARRAY_SIZE(u64s); i++) {
         object_class_property_add(klass, u64s[i], "uint64",

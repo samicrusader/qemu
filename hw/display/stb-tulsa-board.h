@@ -17,6 +17,7 @@
 #define HW_DISPLAY_STB_TULSA_BOARD_H
 
 #include "qemu/timer.h"
+#include "qemu/thread.h"
 #include "stb-i960.h"
 #include "stb-sti3520a.h"
 
@@ -64,6 +65,19 @@ typedef struct STBTulsaBoard {
     uint64_t    field_frac;     /* ns*60000 remainder of the field clock   */
     uint64_t    fields;         /* NTSC fields elapsed since start         */
     uint64_t    slices;
+    /*
+     * Threading (section 177).  `lock` guards the whole board and the
+     * ATU's MU registers whenever the ATU is lle; lock order is BQL ->
+     * lock, and nothing that holds `lock` takes the BQL.  With a real
+     * accelerator the core runs on `thread`, paced on QEMU_CLOCK_VIRTUAL;
+     * under qtest it stays on the slice timer so clock_step is exact.
+     */
+    QemuMutex   lock;
+    QemuCond    cond;
+    QemuThread  thread;
+    bool        threaded;
+    bool        thread_quit;
+    uint64_t    gen;            /* bumped by reset: a slice in flight ends */
 
     /* Small RAMs. */
     uint8_t     lowmem[STB_BRD_LOWMEM_SIZE];
@@ -115,6 +129,7 @@ typedef struct STBTulsaBoard {
     uint32_t    timer_hz;
     uint32_t    mips;
     uint32_t    watch;          /* i960-watch: trace writes to this address */
+    uint64_t    prof_slice_ns;  /* host ns inside stb_board_slice (BQL held) */
     uint64_t    refused;        /* i960 accesses not satisfied (incl. 0-reads) */
     uint32_t    unmapped_seen[32];  /* addresses already logged            */
     unsigned    unmapped_n;

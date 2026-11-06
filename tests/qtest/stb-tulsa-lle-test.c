@@ -1012,6 +1012,22 @@ static void test_lle_play(void)
                    rd(&c2, DESC(ch) + 0x24), rd(&c2, DESC(ch) + 0x28),
                    rd(&c2, DESC(ch) + 0x2c), rd(&c2, DESC(ch) + 0x38));
     g_test_message("play: feeder thread %s", f.dead ? "EXITED (ReadFile failed)" : "alive");
+    {
+        /* host-time instruments (section 177) */
+        uint64_t vs = c2.vnow;
+        g_test_message("prof: virt %.3f s; slices %" PRIu64 " slice-ns %.3f s "
+                       "(%.3f host s per emulated s); shm %" PRIu64 " acc "
+                       "%.3f ms (%.0f ns/acc); mu %" PRIu64 " acc %.3f ms",
+                       vs / 1e9, qom_u64(&c2, "prof-slices"),
+                       qom_u64(&c2, "prof-slice-ns") / 1e9,
+                       (double)qom_u64(&c2, "prof-slice-ns") / (vs ? vs : 1),
+                       qom_u64(&c2, "prof-shm-n"),
+                       qom_u64(&c2, "prof-shm-ns") / 1e6,
+                       (double)qom_u64(&c2, "prof-shm-ns") /
+                       (qom_u64(&c2, "prof-shm-n") ?: 1),
+                       qom_u64(&c2, "prof-mu-n"),
+                       qom_u64(&c2, "prof-mu-ns") / 1e6);
+    }
     g_test_message("play: notifications %u, first PLAYING at %.0f ms, first "
                    "ERROR at %.0f ms, last code %u", codes,
                    t_play / 1e6, t_err / 1e6, last_code);
@@ -1102,6 +1118,50 @@ static void test_hle_ready(void)
     card_close(&c2);
 }
 
+/*
+ * The board thread (section 177), forced on under qtest.  The thread runs
+ * in host time against the virtual clock qtest advances, so each 10 ms
+ * clock step is followed by 10 ms of host sleep for it to catch up.
+ * Asserts: the firmware reaches READY, a mailbox command is accepted, no
+ * halt, and slices ran on the thread.
+ */
+static void test_lle_thread(void)
+{
+    Card c2;
+    int i;
+
+    memset(&c2, 0, sizeof(c2));
+    if (!card_boot(&c2, ",lle-i960=on -global stb-tulsa-atu.i960-thread=on")) {
+        card_close(&c2);
+        return;
+    }
+    for (i = 0; i < 300 && !rd(&c2, SHM_READY); i++) {
+        step(&c2, 10 * MS);
+        g_usleep(10 * 1000);
+    }
+    g_test_message("thread: READY after %d rounds, slices %" PRIu64
+                   ", icount %" PRIu64, i, qom_u64(&c2, "prof-slices"),
+                   qom_u64(&c2, "i960-icount"));
+    g_assert_cmpuint(rd(&c2, SHM_READY), !=, 0);
+    for (i = 0; i < 40; i++) {              /* let Control finish init */
+        step(&c2, 10 * MS);
+        g_usleep(10 * 1000);
+    }
+    wr(&c2, SHM_MAILBOX + 0, 18);
+    wr(&c2, SHM_MAILBOX + 4, 0);
+    wr(&c2, SHM_MAILBOX + 8, 0);
+    wr(&c2, MU_IMR0, 1);
+    for (i = 0; i < 100 && rd(&c2, MU_IMR0); i++) {
+        step(&c2, 10 * MS);
+        g_usleep(10 * 1000);
+    }
+    report_core(&c2, "thread");
+    g_assert_cmphex(rd(&c2, MU_IMR0), ==, 0);
+    g_assert_false(qom_bool(&c2, ATU_PATH, "i960-halted"));
+    g_assert_cmpuint(qom_u64(&c2, "prof-slices"), >, 0);
+    card_close(&c2);
+}
+
 /* The init self-test exactly as Hollywood sends it: audio only. */
 static void test_lle_play_audio(void)
 {
@@ -1127,6 +1187,7 @@ int main(int argc, char **argv)
     qtest_add_func("/stb-tulsa/lle/sti-readback", test_lle_sti_readback);
     qtest_add_func("/stb-tulsa/lle/play", test_lle_play);
     qtest_add_func("/stb-tulsa/lle/play-audio", test_lle_play_audio);
+    qtest_add_func("/stb-tulsa/lle/thread", test_lle_thread);
     qtest_add_func("/stb-tulsa/hle/e-ready-handover", test_hle_ready);
     {
         int rc = g_test_run();

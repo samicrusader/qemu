@@ -27,6 +27,17 @@
 #include "hw/pci/pci_bridge.h"
 #include "qom/object.h"
 #include "qemu/timer.h"
+
+/*
+ * Host-time instruments (section 177): count and host ns of an activity,
+ * updated with atomics so a non-BQL thread can add to them.  Read through
+ * QOM "prof-*" properties.
+ */
+typedef struct STBProf {
+    uint64_t n;
+    uint64_t ns;
+} STBProf;
+
 #include "ui/console.h"
 #include "ui/surface.h"
 #include "stb-v2200.h"
@@ -646,6 +657,10 @@ struct STBTulsaATU {
     bool     vertical_doorbell;   /* ring the per-field ODR bits (68.7)   */
     bool     lle;                 /* i960 LLE (stb-tulsa's lle / lle-i960) */
     uint64_t bar_size;            /* BAR0 length (4 MiB; DRAM under lle)  */
+    STBProf  prof_shm, prof_mu;   /* BAR0 window / MU accesses            */
+    int      irq_want;            /* latest INTA level (any thread)       */
+    OnOffAuto i960_thread;        /* board thread: auto = unless qtest    */
+    int      irq_bh_pending;      /* a BH will apply irq_want              */
     Error   *migration_blocker;   /* LLE board state is not migrated      */
     uint32_t timer_hz;            /* i960 timer clock, lle only           */
     uint32_t i960_mips;           /* instructions per virtual second / 1e6 */

@@ -16,6 +16,8 @@
 #include "qemu/log.h"
 #include "qemu/bswap.h"
 #include "qemu/host-utils.h"
+#include "qemu/main-loop.h"
+#include "system/qtest.h"
 #include "hw/pci/pci_device.h"
 #include "trace.h"
 #include "stb-tulsa.h"
@@ -1293,17 +1295,15 @@ static bool stb_board_syscall(void *opaque, I960Core *c, unsigned index)
  * Stepping
  * ================================================================== */
 
-static void stb_board_slice(void *opaque)
+/*
+ * One slice: the instruction budget for the virtual time elapsed since the
+ * last one.  Split so the board thread can run it in chunks and let the
+ * MU in between: begin (returns the budget), steps (false once the core
+ * stopped), end.  Called with b->lock held.
+ */
+static uint64_t stb_board_slice_begin(STBTulsaBoard *b, int64_t now,
+                                      int64_t elapsed)
 {
-    STBTulsaBoard *b = opaque;
-    I960Core *c = &b->core;
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    int64_t elapsed = now - b->last_ns;
-    uint64_t budget;
-
-    if (!b->running || b->halted) {
-        return;
-    }
     if (elapsed > SLICE_CAP) {
         /* Fell far behind: drop the backlog rather than run a burst. */
         b->last_ns = now - SLICE_CAP;
@@ -1311,26 +1311,113 @@ static void stb_board_slice(void *opaque)
         elapsed = SLICE_CAP;
     }
     b->slices++;
-    b->slice_ic0 = c->icount;
+    b->slice_ic0 = b->core.icount;
     stb_board_timers_settle(b, b->last_ns);
+    return muldiv64(elapsed, (uint64_t)b->mips * 1000000,
+                    NANOSECONDS_PER_SECOND);
+}
 
-    budget = muldiv64(elapsed, (uint64_t)b->mips * 1000000,
-                      NANOSECONDS_PER_SECOND);
-    for (uint64_t i = 0; i < budget; i++) {
+static bool stb_board_slice_steps(STBTulsaBoard *b, uint64_t n)
+{
+    I960Core *c = &b->core;
+
+    for (uint64_t i = 0; i < n; i++) {
         if (c->icount >= b->next_ic) {
             stb_board_timers_settle(b, stb_board_insn_ns(b));
         }
         if ((b->ipnd & b->imsk) && !stb_board_take_irq(b)) {
-            return;
+            return false;
         }
         if (!i960_step(c)) {
             stb_board_halt(b, c->halt_reason ? c->halt_reason : "stopped");
-            return;
+            return false;
         }
     }
+    return true;
+}
+
+static void stb_board_slice_end(STBTulsaBoard *b, int64_t now)
+{
     b->last_ns = now;
     stb_board_timers_settle(b, now);
-    timer_mod(b->slice_timer, now + SLICE_NS);
+}
+
+/* The qtest (synchronous) path: a main-loop timer, BQL held. */
+static void stb_board_slice(void *opaque)
+{
+    STBTulsaBoard *b = opaque;
+    int64_t h0 = get_clock();
+    int64_t now;
+
+    qemu_mutex_lock(&b->lock);
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (b->running && !b->halted &&
+        stb_board_slice_steps(b, stb_board_slice_begin(b, now,
+                                                       now - b->last_ns))) {
+        stb_board_slice_end(b, now);
+        timer_mod(b->slice_timer, now + SLICE_NS);
+    }
+    qemu_mutex_unlock(&b->lock);
+    qatomic_add(&b->prof_slice_ns, get_clock() - h0);
+}
+
+/*
+ * The board thread (real accelerators).  It holds b->lock only while it
+ * steps, in chunks of STB_BRD_CHUNK instructions, and yields between them
+ * so a vCPU's MU access waits microseconds, not a slice.  When it is ahead
+ * of the virtual clock, or the VM is stopped (the clock is frozen), or the
+ * core is not running, it sleeps on b->cond.  It never takes the BQL.
+ */
+#define STB_BRD_CHUNK 4096
+
+static void *stb_board_thread(void *opaque)
+{
+    STBTulsaBoard *b = opaque;
+
+    rcu_register_thread();
+    qemu_mutex_lock(&b->lock);
+    while (!b->thread_quit) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        int64_t elapsed = now - b->last_ns;
+        uint64_t left, gen;
+        int64_t h0;
+
+        if (!b->running || b->halted) {
+            qemu_cond_timedwait(&b->cond, &b->lock, 20);
+            continue;
+        }
+        if (elapsed < SLICE_NS) {
+            qemu_cond_timedwait(&b->cond, &b->lock,
+                                MAX(1, (SLICE_NS - elapsed) / SCALE_MS));
+            continue;
+        }
+        h0 = get_clock();
+        gen = b->gen;
+        left = stb_board_slice_begin(b, now, elapsed);
+        while (left) {
+            uint64_t n = MIN(left, STB_BRD_CHUNK);
+
+            if (!stb_board_slice_steps(b, n)) {
+                break;
+            }
+            left -= n;
+            if (left) {
+                qemu_mutex_unlock(&b->lock);
+                g_thread_yield();
+                qemu_mutex_lock(&b->lock);
+                if (b->gen != gen || !b->running || b->halted) {
+                    break;          /* reset or stopped meanwhile */
+                }
+            }
+        }
+        if (!left && b->gen == gen && b->running && !b->halted) {
+            stb_board_slice_end(b, now);
+        }
+        qatomic_add(&b->prof_slice_ns, get_clock() - h0);
+    }
+    qemu_mutex_unlock(&b->lock);
+    rcu_unregister_thread();
+    return NULL;
 }
 
 static void stb_board_clear(STBTulsaBoard *b)
@@ -1381,6 +1468,7 @@ void stb_board_reset(STBTulsaBoard *b)
     b->running = false;
     b->halted = false;
     b->entry = 0;
+    b->gen++;
     memset(&b->core, 0, sizeof(b->core));
     stb_board_clear(b);
 }
@@ -1444,7 +1532,11 @@ void stb_board_start(STBTulsaBoard *b, uint32_t entry)
     b->timer_ns = b->last_ns;
     b->slice_ic0 = 0;
     trace_stb_board_start(entry, b->timer_hz, b->mips);
-    timer_mod(b->slice_timer, b->last_ns + SLICE_NS);
+    if (b->threaded) {
+        qemu_cond_signal(&b->cond);     /* the board thread picks it up */
+    } else {
+        timer_mod(b->slice_timer, b->last_ns + SLICE_NS);
+    }
 }
 
 /*
@@ -1553,11 +1645,32 @@ void stb_board_init(STBTulsaBoard *b, STBTulsaATU *atu)
     b->sti.readback25 = atu->sti_readback;
     b->cd_out = g_strdup(atu->cd_out);
     b->slice_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, stb_board_slice, b);
+    qemu_mutex_init(&b->lock);
+    qemu_cond_init(&b->cond);
     stb_board_reset(b);
+    /*
+     * The core gets its own thread only under the i960 LLE with a real
+     * accelerator; under qtest the slice timer keeps clock_step exact.
+     */
+    b->threaded = atu->lle &&
+                  (atu->i960_thread == ON_OFF_AUTO_ON ||
+                   (atu->i960_thread == ON_OFF_AUTO_AUTO && !qtest_enabled()));
+    if (b->threaded) {
+        qemu_thread_create(&b->thread, "stb-i960", stb_board_thread, b,
+                           QEMU_THREAD_JOINABLE);
+    }
 }
 
 void stb_board_finalize(STBTulsaBoard *b)
 {
+    if (b->threaded) {
+        qemu_mutex_lock(&b->lock);
+        b->thread_quit = true;
+        qemu_cond_signal(&b->cond);
+        qemu_mutex_unlock(&b->lock);
+        qemu_thread_join(&b->thread);
+        b->threaded = false;
+    }
     stb_board_reset(b);
     if (b->slice_timer) {
         timer_free(b->slice_timer);
@@ -1572,4 +1685,6 @@ void stb_board_finalize(STBTulsaBoard *b)
     g_free(b->cd_out);
     b->cd_out = NULL;
     sti_free(&b->sti);
+    qemu_cond_destroy(&b->cond);
+    qemu_mutex_destroy(&b->lock);
 }
