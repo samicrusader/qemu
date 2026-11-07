@@ -386,6 +386,15 @@ static uint32_t blend(const V2200Pix *p, uint32_t s, uint32_t d)
 {
     unsigned sf = (p->reg[PIX_DSTMODE] >> 4) & 0xF;
     unsigned df = (p->reg[PIX_DSTMODE] >> 8) & 0xF;
+    /*
+     * Only the colour factors (0, 1, 10, 11) differ per channel; the
+     * alpha, constant and saturate factors are worked out once per pixel
+     * (section 193), which is the same arithmetic in fewer steps.
+     */
+    bool sper = sf <= 1 || sf == 10 || sf == 11;
+    bool dper = df <= 1 || df == 10 || df == 11;
+    unsigned fs = sper ? 0 : blend_factor(sf, false, 0, s, d);
+    unsigned fd = dper ? 0 : blend_factor(df, true, 0, s, d);
     uint32_t out = 0;
     unsigned k;
 
@@ -399,8 +408,9 @@ static uint32_t blend(const V2200Pix *p, uint32_t s, uint32_t d)
         } else if (df == 0xF) {                 /* BlendAddSignedDst   */
             v = dc + sc - 128;
         } else {
-            v = (sc * (int)blend_factor(sf, false, k, s, d) +
-                 dc * (int)blend_factor(df, true, k, s, d) + 127) / 255;
+            v = (sc * (int)(sper ? blend_factor(sf, false, k, s, d) : fs) +
+                 dc * (int)(dper ? blend_factor(df, true, k, s, d) : fd) +
+                 127) / 255;
         }
         if (v < 0) {
             v = 0;
@@ -694,7 +704,8 @@ static bool src_in_use(const V2200Pix *p)
  * view - with every per-span invariant hoisted out of the pixel loop.  It
  * computes exactly what texel()/pattern_pixel()/put_pixel() compute for
  * that state (vrun A/B: identical memory images); anything else takes
- * the general path.
+ * the general path.  Section 193 widened it to 565 onto 565 and added
+ * the untextured fill_fast() beside it.
  */
 static inline uint32_t mem_rd32(const V2200Pix *p, uint32_t a)
 {
@@ -719,39 +730,139 @@ static inline void mem_wr32(V2200Pix *p, uint32_t a, uint32_t v)
     }
 }
 
+static inline uint32_t mem_rd16(const V2200Pix *p, uint32_t a)
+{
+    const uint8_t *m = p->mem;
+
+    return (uint32_t)m[a ^ p->mem_lanes] << 8 | m[(a + 1) ^ p->mem_lanes];
+}
+
+static inline void mem_wr16(V2200Pix *p, uint32_t a, uint32_t v)
+{
+    uint8_t *m = p->mem;
+
+    m[a ^ p->mem_lanes] = v >> 8;
+    m[(a + 1) ^ p->mem_lanes] = v;
+}
+
+/*
+ * Section 193: the per-span invariants of put_pixel() for the states the
+ * fast spans take - a 32-bit 8888 or 16-bit 565 destination through the
+ * direct memory view, no pattern, Z, fog or DstRdDis.  Blend, dither,
+ * TranspRej, scissor, the ALU and PMask are all still honoured.
+ */
+typedef struct FastPx {
+    unsigned bpp, fmt, alu, thres;
+    bool transp, blending, dither, need_d, scx, scy;
+    uint32_t pm, sl, sr, st, sb, drow;
+} FastPx;
+
+static bool fast_setup(V2200Pix *p, FastPx *f, uint32_t y)
+{
+    uint32_t dm = p->reg[PIX_DSTMODE], s = p->reg[PIX_STRIDE];
+    uint32_t sx = p->reg[PIX_SCISSORX], sy = p->reg[PIX_SCISSORY];
+    uint32_t full;
+
+    f->fmt = p->reg[PIX_DSTFMT] & 0xF;
+    if (!p->mem || (p->mem_lanes != 0 && p->mem_lanes != 3) ||
+        (f->fmt != 0xC && f->fmt != 4) ||
+        (p->reg[PIX_PATMODE] & PATMODE_ENABLE) ||
+        (dm & (DSTMODE_ZBUFMODE | DSTMODE_DSTRDDIS)) ||
+        ((dm & DSTMODE_FOG) && !(dm & DSTMODE_YUV2RGB)) ||
+        p->mem_size < 4) {
+        return false;
+    }
+    f->bpp = f->fmt == 0xC ? 4 : 2;
+    f->alu = dm & 0xF;
+    f->thres = p->reg[PIX_ALPHATHRES] & 0xFF;
+    f->transp = dm & DSTMODE_TRANSPREJ;
+    f->blending = (dm & DSTMODE_BLEND) && !(dm & DSTMODE_YUV2RGB);
+    f->dither = f->fmt == 4 && (dm & DSTMODE_DITHER);
+    full = f->bpp == 4 ? 0xFFFFFFFFu : 0xFFFFu;
+    f->pm = p->reg[PIX_PMASK] & full;
+    f->need_d = f->blending || f->alu != 0xC || (f->pm && f->pm != full);
+    f->scx = sx && (sx & 0xFFF);
+    f->sl = (sx >> 16) & 0xFFF;
+    f->sr = sx & 0xFFF;
+    f->scy = sy && (sy & 0xFFF);
+    f->st = (sy >> 16) & 0xFFF;
+    f->sb = sy & 0xFFF;
+    f->drow = p->reg[PIX_DSTBASE] +
+              stride_term(y, (s >> 8) & 7, (s >> 12) & 7);
+    return true;
+}
+
+/*
+ * put_pixel() for that state.  argb is the colour put_pixel() would be
+ * handed and raw the same colour in the destination format (what pack()
+ * gives without dither).  Returns false, having changed nothing, when the
+ * pixel is outside the direct view; the caller leaves it to the general
+ * path.
+ */
+static inline bool fast_put(V2200Pix *p, const FastPx *f, uint32_t x,
+                            uint32_t y, uint32_t argb, uint32_t raw)
+{
+    uint32_t da = f->drow + x * f->bpp, d = 0, src, r;
+
+    if (da > p->mem_size - f->bpp || (f->bpp == 4 && (da & 3))) {
+        return false;
+    }
+    if (f->transp && ((argb >> 24) & 0xFF) <= f->thres) {
+        return true;
+    }
+    if (f->scx && (x < f->sl || x >= f->sr)) {
+        return true;
+    }
+    if (f->scy && (y < f->st || y >= f->sb)) {
+        return true;
+    }
+    src = f->bpp == 4 ? argb : f->dither ? pack(p, f->fmt, argb, x, y) : raw;
+    if (f->need_d) {
+        d = f->bpp == 4 ? mem_rd32(p, da) : mem_rd16(p, da);
+    }
+    if (f->blending) {
+        src = f->bpp == 4 ? blend(p, argb, d)
+                          : pack(p, f->fmt, blend(p, argb, unpack(f->fmt, d)),
+                                 x, y);
+    }
+    r = alu_mode(f->alu, src, d);
+    if (f->pm) {
+        r = (r & f->pm) | (d & ~f->pm);
+    }
+    if (f->bpp == 4) {
+        mem_wr32(p, da, r);
+    } else {
+        mem_wr16(p, da, r & 0xFFFF);
+    }
+    p->pixels++;
+    return true;
+}
+
 /*
  * x16/u16 are the 16.16 X and U the parameterised draw iterates, dx/du
- * their per-pixel deltas; V is constant.  Returns the number of pixels
- * it did NOT handle (0 normally); the caller finishes those itself, from
- * the X and U left in *x16 and *u16.  Does nothing and returns n when the
- * state is outside the fast path.
+ * their per-pixel deltas; V is constant.  The texture is point-sampled
+ * in the destination's own format (8888 or 565) with no filter, SwapUV
+ * or chroma key.  Returns the number of pixels it did NOT handle (0
+ * normally); the caller finishes those itself, from the X and U left in
+ * *x16 and *u16.  Does nothing and returns n when the state is outside
+ * the fast path.
  */
 static uint32_t span_fast(V2200Pix *p, uint32_t *x16, uint32_t dx,
                           uint32_t *u16, uint32_t du, uint32_t v,
                           uint32_t y, uint32_t n)
 {
-    uint32_t sm = p->reg[PIX_SRCMODE], dm = p->reg[PIX_DSTMODE];
+    uint32_t sm = p->reg[PIX_SRCMODE];
     unsigned sfmt = sm & 0xF;
     uint32_t mask = p->reg[PIX_SRCMASK];
     uint32_t umask = mask & 0x7FF, vmask = (mask >> 16) & 0x7FF;
     uint32_t s = p->reg[PIX_STRIDE];
-    uint32_t sx = p->reg[PIX_SCISSORX], sy = p->reg[PIX_SCISSORY];
-    uint32_t sl = (sx >> 16) & 0xFFF, sr = sx & 0xFFF;
-    uint32_t st = (sy >> 16) & 0xFFF, sb = sy & 0xFFF;
-    uint32_t vi = v >> 16, srow, drow, pm = p->reg[PIX_PMASK];
-    unsigned alu = dm & 0xF, thres = p->reg[PIX_ALPHATHRES] & 0xFF;
-    bool transp = dm & DSTMODE_TRANSPREJ;
-    bool blending = (dm & DSTMODE_BLEND) && !(dm & DSTMODE_YUV2RGB);
+    uint32_t vi = v >> 16, srow;
     bool uclamp = sm & SRCMODE_UCLAMP;
     uint32_t xv = *x16, uv = *u16, i;
+    FastPx f;
 
-    if (!p->mem || (p->mem_lanes != 0 && p->mem_lanes != 3) ||
-        (p->reg[PIX_DSTFMT] & 0xF) != 0xC ||
-        !(sfmt == 0xC || sfmt == 0) ||
-        (sm & (SRCMODE_FILTER | SRCMODE_SWAPUV | SRCMODE_CHROMAKEY)) ||
-        (p->reg[PIX_PATMODE] & (1u << 16)) ||
-        (dm & (DSTMODE_ZBUFMODE | DSTMODE_DSTRDDIS)) ||
-        ((dm & DSTMODE_FOG) && !(dm & DSTMODE_YUV2RGB))) {
+    if (!fast_setup(p, &f, y) || !(sfmt == f.fmt || sfmt == 0) ||
+        (sm & (SRCMODE_FILTER | SRCMODE_SWAPUV | SRCMODE_CHROMAKEY))) {
         return n;
     }
     if (sm & SRCMODE_VCLAMP) {
@@ -760,42 +871,23 @@ static uint32_t span_fast(V2200Pix *p, uint32_t *x16, uint32_t dx,
         vi &= vmask;
     }
     srow = p->reg[PIX_SRCBASE] + stride_term(vi, s & 7, (s >> 4) & 7);
-    drow = p->reg[PIX_DSTBASE] + stride_term(y, (s >> 8) & 7, (s >> 12) & 7);
     for (i = 0; i < n; i++) {
-        uint32_t ui = uv >> 16, x = xv >> 16, sa, da, argb, d, r;
+        uint32_t ui = uv >> 16, sa, w;
 
         if (uclamp) {
             ui = (int32_t)ui < 0 ? 0 : (ui > umask ? umask : ui);
         } else if (umask) {
             ui &= umask;
         }
-        sa = srow + ui * 4;
-        da = drow + x * 4;
-        if (sa > p->mem_size - 4 || da > p->mem_size - 4 ||
-            (sa & 3) || (da & 3)) {
+        sa = srow + ui * f.bpp;
+        if (sa > p->mem_size - f.bpp || (f.bpp == 4 && (sa & 3))) {
             break;                      /* the general path takes over */
         }
-        argb = mem_rd32(p, sa);
-        if (transp && ((argb >> 24) & 0xFF) <= thres) {
-            goto next;
+        w = f.bpp == 4 ? mem_rd32(p, sa) : mem_rd16(p, sa);
+        if (!fast_put(p, &f, xv >> 16, y,
+                      f.bpp == 4 ? w : unpack(f.fmt, w), w)) {
+            break;
         }
-        if (sx && sr && (x < sl || x >= sr)) {
-            goto next;
-        }
-        if (sy && sb && (y < st || y >= sb)) {
-            goto next;
-        }
-        d = mem_rd32(p, da);
-        if (blending) {
-            argb = blend(p, argb, d);
-        }
-        r = alu_mode(alu, argb, d);
-        if (pm) {
-            r = (r & pm) | (d & ~pm);
-        }
-        mem_wr32(p, da, r);
-        p->pixels++;
-next:
         p->u = uv;                      /* what the general loop leaves */
         xv += dx;
         uv += du;
@@ -803,6 +895,14 @@ next:
     *x16 = xv;
     *u16 = uv;
     return n - i;
+}
+
+static inline uint32_t fg_set(uint32_t fg, unsigned shift, uint32_t v)
+{
+    int32_t t = (int32_t)v >> 16;               /* as fgchan()          */
+
+    t = t < 0 ? 0 : t > 255 ? 255 : t;
+    return (fg & ~(0xFFu << shift)) | ((uint32_t)t << shift);
 }
 
 static void span(V2200Pix *p, bool textured, bool keep_x)
@@ -886,6 +986,61 @@ static void fgchan(V2200Pix *p, unsigned shift, uint32_t v)
     }
     p->reg[PIX_FGCOLOR] = (p->reg[PIX_FGCOLOR] & ~(0xFFu << shift)) |
                           ((uint32_t)t << shift);
+}
+
+/*
+ * Section 193: an untextured parameterised draw - the flat and shaded
+ * fills (X with R, G, B and A iterating) that are half of what the YUV
+ * chip draws.  The same per-pixel order as the general loop in
+ * v2200_pix_engine(), with put_pixel() done by fast_put().  Returns how
+ * many of the n pixels it drew; the general loop carries on from val[]
+ * for the rest.
+ */
+static uint32_t fill_fast(V2200Pix *p, uint32_t *val, const uint32_t *del,
+                          const bool *use, uint32_t y, uint32_t n)
+{
+    uint8_t adv[14];
+    unsigned na = 0, k;
+    uint32_t i, fg = p->reg[PIX_FGCOLOR];
+    FastPx f;
+
+    if (!fast_setup(p, &f, y)) {
+        return 0;
+    }
+    for (k = 0; k < 14; k++) {
+        if (use[k] || k == P_X || k == P_U || k == P_V || k == P_Z) {
+            adv[na++] = k;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        uint32_t x = val[P_X] >> 16;
+
+        p->u = val[P_U];
+        p->v = val[P_V];
+        p->z = val[P_Z];
+        if (use[P_F]) {
+            p->fog = (val[P_F] >> 16) & 0xFF;
+        }
+        if (use[P_R]) { fg = fg_set(fg, 16, val[P_R]); }
+        if (use[P_G]) { fg = fg_set(fg, 8, val[P_G]); }
+        if (use[P_B]) { fg = fg_set(fg, 0, val[P_B]); }
+        if (use[P_A]) { fg = fg_set(fg, 24, val[P_A]); }
+        if (use[P_I]) {
+            fg = fg_set(fg, 16, val[P_I]);
+            fg = fg_set(fg, 8, val[P_I]);
+            fg = fg_set(fg, 0, val[P_I]);
+        }
+        p->reg[PIX_FGCOLOR] = fg;
+        if (!fast_put(p, &f, x, y, fg,
+                      f.bpp == 4 || f.dither ? fg
+                                             : pack(p, f.fmt, fg, x, y))) {
+            break;
+        }
+        for (k = 0; k < na; k++) {
+            val[adv[k]] += del[adv[k]];
+        }
+    }
+    return i;
 }
 
 
@@ -1123,6 +1278,9 @@ void v2200_pix_engine(V2200Pix *p, V2200Core *c, unsigned op, unsigned d,
                                  del[P_U], val[P_V], y, todo);
                 i = todo - left;
             }
+        }
+        if (!textured && n) {
+            i = fill_fast(p, val, del, use, y, n < 8192 ? n : 8192);
         }
         for (; i < n && i < 8192; i++) {
             uint32_t col;
