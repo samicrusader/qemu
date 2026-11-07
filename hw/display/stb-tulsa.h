@@ -491,6 +491,11 @@ typedef struct QEMU_PACKED {
  */
 #define STB_V2200_PENDING     8
 #define STB_V2200_UCODE_ENTRY 0x1800
+/* STBT2200.uc symbols the run loop counts arrivals at (readelf -s). */
+#define STB_V2200_UC_DISPATCH   0x1000  /* DispatchLoop        */
+#define STB_V2200_UC_RFI        0x2c70  /* ReturnFromInterrupt */
+#define STB_V2200_UC_FINISHED   0x2cac  /* LoopFinished        */
+#define STB_V2200_UC_INTERRUPT  0x2e2c  /* InterruptHandler    */
 #define STB_V2200_LLE_BUDGET  (4u * 1000 * 1000)
 #define STB_V2200_CMD_ACTIVE  0x6cfc  /* microcode publishes what it retired */
 #define STB_V2200_SLOTS       16
@@ -772,6 +777,21 @@ struct STBTulsaV2200 {
      */
     bool         lle;
     bool         lle_running;      /* the microcode has been entered      */
+    /*
+     * What the microcode actually did (section 189), readable over QOM as
+     * lle-* on each V2200.  Counted at instruction granularity in the run
+     * loop by PC, so "the list ran" is an observation, not an assumption.
+     */
+    uint64_t     lle_lists;        /* lists handed to the core             */
+    uint64_t     lle_starts;       /* times the core was (re)entered       */
+    uint64_t     lle_halts;
+    uint64_t     lle_steps;        /* v2200_step calls, all lists          */
+    uint64_t     lle_last_steps;   /* ... for the last list                */
+    uint64_t     lle_last_idle;    /* steps until back in DispatchLoop     */
+    uint64_t     lle_irqs;         /* InterruptHandler entries             */
+    uint64_t     lle_slot_runs;    /* ReturnFromInterrupt arrivals         */
+    uint64_t     lle_finished;     /* LoopFinished arrivals                */
+    uint32_t     lle_last_list;
 
     /*
      * Where the host's time goes (section 146).  Nothing here runs in

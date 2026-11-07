@@ -2416,6 +2416,7 @@ static bool stb_v2200_lle_start(STBTulsaV2200 *s)
     v2200_reset(&s->core, STB_V2200_UCODE_ENTRY);
 
     s->lle_running = true;
+    s->lle_starts++;
     return true;
 }
 
@@ -2438,20 +2439,53 @@ static void stb_v2200_lle_list(STBTulsaV2200 *s, uint32_t addr)
     /* Arm the field interrupt DispatchLoop is waiting on. */
     s->core.reg[V2200_R_RISCINTR] |= V2200_INTR_VERT | V2200_INTR_RISCINTR;
 
-    while (budget-- && !s->core.halted) {
-        if (!v2200_step(&s->core)) {
-            break;
+    s->lle_lists++;
+    s->lle_last_list = addr;
+    s->lle_last_idle = 0;
+    {
+        uint64_t steps = 0;
+        bool finished = false;
+
+        while (budget-- && !s->core.halted) {
+            uint32_t pc = s->core.pc;
+
+            switch (pc) {
+            case STB_V2200_UC_INTERRUPT:
+                s->lle_irqs++;
+                break;
+            case STB_V2200_UC_RFI:
+                s->lle_slot_runs++;
+                break;
+            case STB_V2200_UC_FINISHED:
+                s->lle_finished++;
+                finished = true;
+                break;
+            case STB_V2200_UC_DISPATCH:
+                if (finished && !s->lle_last_idle) {
+                    s->lle_last_idle = steps;
+                }
+                break;
+            }
+            steps++;
+            if (!v2200_step(&s->core)) {
+                break;
+            }
         }
+        s->lle_steps += steps;
+        s->lle_last_steps = steps;
     }
+    trace_stb_v2200_lle_list(s->role ?: "?", addr, s->lle_last_steps,
+                             s->lle_last_idle, s->core.pc);
     if (s->core.halted) {
+        s->lle_halts++;
+        trace_stb_v2200_lle_halt(s->role ?: "?", s->core.halt_pc,
+                                 s->core.halt_word,
+                                 s->core.halt_reason ?: "?");
         qemu_log_mask(LOG_UNIMP,
                       "stb-tulsa: v2200(%s) microcode halted at %08x: %s\n",
                       s->role ?: "?", s->core.halt_pc,
                       s->core.halt_reason ?: "?");
         s->lle_running = false;
-    s->pend_head = s->pend_tail = 0;
-    memset(s->prof, 0, sizeof(s->prof));
-    s->prof_window = 0;
     }
 }
 
@@ -2483,6 +2517,75 @@ static void stb_v2200_run_one(STBTulsaV2200 *s, uint32_t addr)
  * a half fields of dead guest; here the store returns at once and the
  * guest keeps executing while the main loop catches up.
  */
+/*
+ * The LLE core's state over QOM, so a live session can tell executing
+ * from halted from idle without a trace (section 189):
+ *   qom-get /machine/peripheral/tulsa/v2200-rgb lle-halted
+ */
+static bool stb_v2200_get_lle_halted(Object *obj, Error **errp)
+{
+    return STB_TULSA_V2200(obj)->core.halted;
+}
+
+static bool stb_v2200_get_lle_running(Object *obj, Error **errp)
+{
+    return STB_TULSA_V2200(obj)->lle_running;
+}
+
+static char *stb_v2200_get_lle_halt_reason(Object *obj, Error **errp)
+{
+    STBTulsaV2200 *s = STB_TULSA_V2200(obj);
+
+    return g_strdup(s->core.halt_reason ?: "");
+}
+
+static void stb_v2200_lle_props(STBTulsaV2200 *s)
+{
+    Object *o = OBJECT(s);
+    static const struct {
+        const char *name;
+        size_t off;
+    } u64[] = {
+        { "lle-lists",      offsetof(STBTulsaV2200, lle_lists) },
+        { "lle-starts",     offsetof(STBTulsaV2200, lle_starts) },
+        { "lle-halts",      offsetof(STBTulsaV2200, lle_halts) },
+        { "lle-steps",      offsetof(STBTulsaV2200, lle_steps) },
+        { "lle-last-steps", offsetof(STBTulsaV2200, lle_last_steps) },
+        { "lle-last-idle",  offsetof(STBTulsaV2200, lle_last_idle) },
+        { "lle-irqs",       offsetof(STBTulsaV2200, lle_irqs) },
+        { "lle-slot-runs",  offsetof(STBTulsaV2200, lle_slot_runs) },
+        { "lle-finished",   offsetof(STBTulsaV2200, lle_finished) },
+        { "lle-icount",     offsetof(STBTulsaV2200, core.icount) },
+        { "lle-stalls",     offsetof(STBTulsaV2200, core.stalls) },
+        { "lle-engine-ops", offsetof(STBTulsaV2200, core.engine_ops) },
+    };
+    unsigned i;
+
+    for (i = 0; i < ARRAY_SIZE(u64); i++) {
+        object_property_add_uint64_ptr(o, u64[i].name,
+                                       (uint64_t *)((char *)s + u64[i].off),
+                                       OBJ_PROP_FLAG_READ);
+    }
+    object_property_add_uint32_ptr(o, "lle-pc", &s->core.pc,
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(o, "lle-halt-pc", &s->core.halt_pc,
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(o, "lle-halt-word", &s->core.halt_word,
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(o, "lle-riscintr",
+                                   &s->core.reg[V2200_R_RISCINTR],
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(o, "lle-flag", &s->core.reg[V2200_R_FLAG],
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(o, "lle-last-list", &s->lle_last_list,
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_bool(o, "lle-halted", stb_v2200_get_lle_halted, NULL);
+    object_property_add_bool(o, "lle-running", stb_v2200_get_lle_running,
+                             NULL);
+    object_property_add_str(o, "lle-halt-reason",
+                            stb_v2200_get_lle_halt_reason, NULL);
+}
+
 static void stb_v2200_list_bh(void *opaque)
 {
     STBTulsaV2200 *s = opaque;
@@ -2762,6 +2865,16 @@ static void stb_v2200_reset_hold(Object *obj, ResetType type)
     s->cmd_active = 0;
     s->lists_submitted = 0;
     s->lle_running = false;
+    /*
+     * Section 189: these three lines were added to the LLE halt path by
+     * mistake (c206b4a374, dfd212ed1f - the scripted edit matched the
+     * first `lle_running = false`), where a halt emptied the pending-list
+     * ring from inside the bottom half that drains it.  They are reset
+     * state, and belong here.
+     */
+    s->pend_head = s->pend_tail = 0;
+    memset(s->prof, 0, sizeof(s->prof));
+    s->prof_window = 0;
     if (s->vram) {
         /*
          * Zero is black in RGB but *saturated green* in UYVY, where black is
@@ -3211,6 +3324,7 @@ static void stb_v2200_realize(PCIDevice *pdev, Error **errp)
                                            OBJ_PROP_FLAG_READ);
         }
     }
+    stb_v2200_lle_props(s);
 
     memory_region_init_io(&s->cmdptr, OBJECT(s), &stb_v2200_cmdptr_ops, s,
                           ptrname, 8);
