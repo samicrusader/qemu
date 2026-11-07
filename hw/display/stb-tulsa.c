@@ -4091,7 +4091,7 @@ static void stb_v2200_realize(PCIDevice *pdev, Error **errp)
     /*
      * The running totals, so a session can read them live over QMP
      * without waiting for a report window:
-     *   qom-get path=/machine/peripheral/tulsa-rgb property=prof-list-ns
+     *   qom-get path=/machine/peripheral/tulsa/v2200-rgb property=prof-list-ns
      */
     {
         /*
