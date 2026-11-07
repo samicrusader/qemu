@@ -1764,19 +1764,26 @@ static void stb_v2200_run_list(STBTulsaV2200 *s, uint32_t addr, bool replay)
             uint32_t p2 = ldl_le_p(p + 8), p3 = ldl_le_p(p + 12);
 
             if (!replay) {
+                /*
+                 * Words +0..+3 are (X << 16) | Y and (W << 16) | H/2
+                 * (ref/display.md section 4).  Until section 201 this passed
+                 * them as (Y, X) and (H, W), so older logs read "src y,x hxw".
+                 */
                 trace_stb_v2200_overlay_rect(s->role ?: "?", i,
-                                             p0 & 0xffff, p0 >> 16,
-                                             (p2 & 0xffff) * 2, p2 >> 16,
-                                             p1 & 0xffff, p1 >> 16,
-                                             (p3 & 0xffff) * 2, p3 >> 16);
+                                             p0 >> 16, p0 & 0xffff,
+                                             p2 >> 16, (p2 & 0xffff) * 2,
+                                             p1 >> 16, p1 & 0xffff,
+                                             p3 >> 16, (p3 & 0xffff) * 2);
                 trace_stb_v2200_overlay_alpha(s->role ?: "?", i,
                                               ldl_le_p(p + 48),   /* +12 flags  */
                                               ldl_le_p(p + 52),   /* +13 const  */
                                               ldl_le_p(p + 56),   /* +14 mode   */
                                               ldl_le_p(p + 60));  /* +15 mask   */
+                /* +4 is the source base, +8 the destination (section 201;
+                 * older logs have the two labels swapped). */
                 trace_stb_v2200_overlay_src(s->role ?: "?", i,
-                                        ldl_le_p(p + 32),   /* +8  source   */
-                                        ldl_le_p(p + 16),   /* +4  dst base */
+                                        ldl_le_p(p + 16),   /* +4  source   */
+                                        ldl_le_p(p + 32),   /* +8  dst base */
                                         ldl_le_p(p + 36),   /* +9  pitches  */
                                         ldl_le_p(p + 40),   /* +10 format   */
                                         ldl_le_p(p + 56),   /* +14 mode     */
