@@ -3537,6 +3537,7 @@ static const MemoryRegionOps stb_v2200_cmdptr_ops = {
 };
 
 static void stb_uyvy_black(uint8_t *p, size_t bytes);
+static void stb_uyvy_black_at(STBTulsaV2200 *v, size_t off, size_t bytes);
 
 static void stb_v2200_reset_hold(Object *obj, ResetType type)
 {
@@ -3584,7 +3585,7 @@ static void stb_v2200_reset_hold(Object *obj, ResetType type)
          * there.
          */
         if (s->role && !strcmp(s->role, "yuv")) {
-            stb_uyvy_black(s->vram, STB_V2200_MEM_SIZE);
+            stb_uyvy_black_at(s, 0, STB_V2200_MEM_SIZE);
         } else {
             memset(s->vram, 0, STB_V2200_MEM_SIZE);
         }
@@ -3693,12 +3694,13 @@ static const MemoryRegionOps stb_v2200_ctrl_ops = {
  * base rather than from the pixel.
  */
 static void stb_v2200_yuyv_pixel(const uint8_t *row, uint32_t x,
-                                 int *r, int *g, int *b)
+                                 int *r, int *g, int *b, unsigned sw)
 {
-    const uint8_t *pair = row + (x & ~1u) * 2;
-    int y = row[x * 2 + 1];
-    int u = pair[0] - 128;
-    int v = pair[2] - 128;
+    /* sw = 3: RISC byte order (lle, row 4-byte aligned), 0: host order. */
+    uint32_t p = (x & ~1u) * 2;
+    int y = row[(x * 2 + 1) ^ sw];
+    int u = row[p ^ sw] - 128;
+    int v = row[(p + 2) ^ sw] - 128;
     int rr, gg, bb;
 
     /* BT.601, 16.16 fixed point. */
@@ -3899,7 +3901,8 @@ static bool stb_v2200_gfx_update_inner(void *opaque)
                 continue;
             }
             if (vr) {
-                stb_v2200_yuyv_pixel(vr, x, &vrd, &vgn, &vbl);
+                stb_v2200_yuyv_pixel(vr, x, &vrd, &vgn, &vbl,
+                                     v->lle ? 3 : 0);
             }
             if (a == 255) {                 /* video only */
                 px = ((uint32_t)vrd << 16) | ((uint32_t)vgn << 8) | vbl;
@@ -4121,6 +4124,35 @@ static void stb_v2200_class_init(ObjectClass *klass, const void *data)
  * margin and being blitted to screen as a green bar.  Anything in this
  * buffer that is not picture has to be painted, not left.
  */
+/*
+ * Section 191: under lle the YUV plane is in the V2200's own byte order.
+ * Hollywood fills its video surfaces black with FILLSURFACECMD
+ * (dwRed, dwAlpha, dwGreen, dwBlue) = (0, 128, 128, 0) (ISTBTddExt.h;
+ * measured at 0x5290), i.e. the 32-bit word 0x80008000 - black only when
+ * the word is read most-significant byte first as U Y V Y.  So a YUV
+ * pixel stream is in RISC byte order: host byte A holds RISC byte A^3.
+ * The SAA7146 deposits UYVY in that order too (how the real part gets
+ * there - MemEndian or the 7146's own swap - is not established), and
+ * the compositor reads it back the same way.  HLE keeps host order.
+ */
+static inline size_t stb_yuv_lane(const STBTulsaV2200 *v, size_t off)
+{
+    return v->lle ? off ^ 3 : off;
+}
+
+static void stb_uyvy_black_at(STBTulsaV2200 *v, size_t off, size_t bytes)
+{
+    size_t i;
+
+    if (!v->lle) {
+        stb_uyvy_black(v->vram + off, bytes);
+        return;
+    }
+    for (i = 0; i < bytes; i++) {
+        v->vram[(off + i) ^ 3] = ((off + i) & 1) ? 0x00 : 0x80;
+    }
+}
+
 static void stb_uyvy_black(uint8_t *p, size_t bytes)
 {
     size_t i;
@@ -4192,8 +4224,8 @@ static void stb_saa7146_deliver(STBTulsaSAA7146 *s)
         odd != s->last_odd || even != s->last_even) {
         size_t span = (size_t)(h / 2) * pitch;
 
-        stb_uyvy_black(v->vram + even, span);
-        stb_uyvy_black(v->vram + odd, span);
+        stb_uyvy_black_at(v, even, span);
+        stb_uyvy_black_at(v, odd, span);
         s->last_w     = w;
         s->last_h     = h;
         s->last_pitch = pitch;
@@ -4211,7 +4243,7 @@ static void stb_saa7146_deliver(STBTulsaSAA7146 *s)
         uint32_t base = (y & 1) ? odd : even;
         const uint8_t *src = s->frame +
             (size_t)(y * STB_V2200_DISP_H / h) * STB_VIDEO_BPL;
-        uint8_t *dst = v->vram + base + (size_t)(y / 2) * pitch;
+        size_t dsto = base + (size_t)(y / 2) * pitch;
         uint32_t x;
 
         /*
@@ -4219,7 +4251,8 @@ static void stb_saa7146_deliver(STBTulsaSAA7146 *s)
          * reads the full row, so a stale or unwritten tail is visible.
          */
         if ((size_t)w * 2 < pitch) {
-            stb_uyvy_black(dst + (size_t)w * 2, pitch - (size_t)w * 2);
+            stb_uyvy_black_at(v, dsto + (size_t)w * 2,
+                              pitch - (size_t)w * 2);
         }
 
         for (x = 0; x < w; x += 2) {
@@ -4230,10 +4263,12 @@ static void stb_saa7146_deliver(STBTulsaSAA7146 *s)
             uint32_t sx0 = (x * STB_V2200_DISP_W / w) & ~1u;
             uint32_t sx1 = ((x + 1) * STB_V2200_DISP_W / w);
 
-            dst[x * 2 + 0] = src[sx0 * 2 + 0];          /* U  */
-            dst[x * 2 + 1] = src[sx0 * 2 + 1];          /* Y0 */
-            dst[x * 2 + 2] = src[sx0 * 2 + 2];          /* V  */
-            dst[x * 2 + 3] = src[(sx1 | 1) * 2 + 1];    /* Y1 */
+            size_t o = dsto + x * 2;
+
+            v->vram[stb_yuv_lane(v, o + 0)] = src[sx0 * 2 + 0];   /* U  */
+            v->vram[stb_yuv_lane(v, o + 1)] = src[sx0 * 2 + 1];   /* Y0 */
+            v->vram[stb_yuv_lane(v, o + 2)] = src[sx0 * 2 + 2];   /* V  */
+            v->vram[stb_yuv_lane(v, o + 3)] = src[(sx1 | 1) * 2 + 1]; /* Y1 */
         }
     }
     s->frames_in++;
