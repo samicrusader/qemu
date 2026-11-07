@@ -426,13 +426,11 @@ void v2200_reset(V2200Core *c, uint32_t entry)
     c->icount = c->stalls = c->pix_writes = c->engine_ops = 0;
 }
 
+static bool exec_word(V2200Core *c, uint32_t w, uint32_t next);
+
 bool v2200_step(V2200Core *c)
 {
-    uint32_t w, next;
-    unsigned op, D, S2, S1;
-    bool taken_pending = c->branch_pending;
-    uint32_t taken_pc = c->branch_pc;
-    bool branched = false;
+    uint32_t w;
 
     if (c->halted) {
         return false;
@@ -440,7 +438,32 @@ bool v2200_step(V2200Core *c)
     if (!ld(c, c->pc, 4, &w)) {
         return false;
     }
-    next = c->pc + 4;
+    return exec_word(c, w, c->pc + 4);
+}
+
+/*
+ * Execute one instruction the host planted, rather than one fetched from
+ * memory: the debug port's force-step (spec 5.x DebugReg StepRISC with the
+ * instruction latch).  The core's address does not advance on its own - a
+ * forced jump moves it, through the same delay-slot machinery as a fetched
+ * one - which is what the driver's "is it executing the bootstrap" check
+ * (mode 0x81 reads the current address) relies on.
+ */
+bool v2200_exec(V2200Core *c, uint32_t w)
+{
+    if (c->halted) {
+        return false;
+    }
+    return exec_word(c, w, c->pc);
+}
+
+static bool exec_word(V2200Core *c, uint32_t w, uint32_t next)
+{
+    unsigned op, D, S2, S1;
+    bool taken_pending = c->branch_pending;
+    uint32_t taken_pc = c->branch_pc;
+    bool branched = false;
+
     op = w >> 24;
     D  = (w >> 16) & 0xFF;
     S2 = (w >> 8) & 0xFF;

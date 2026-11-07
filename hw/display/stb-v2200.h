@@ -134,6 +134,8 @@ typedef struct V2200Core {
 
 void v2200_reset(V2200Core *c, uint32_t entry);
 bool v2200_step(V2200Core *c);
+/* Execute a host-planted instruction (debug force-step); pc does not advance. */
+bool v2200_exec(V2200Core *c, uint32_t w);
 uint32_t v2200_reg_read(V2200Core *c, unsigned index);
 /* Resolve an operand index (including the Seg windows) and read it. */
 uint32_t v2200_src(V2200Core *c, unsigned index);
