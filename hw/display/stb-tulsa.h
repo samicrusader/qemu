@@ -686,6 +686,7 @@ struct STBTulsaATU {
     int      irq_want;            /* latest INTA level (any thread)       */
     OnOffAuto i960_thread;        /* board thread: auto = unless qtest    */
     bool     i960_lockless;       /* BAR0 lockless_io under lle (s. 178)  */
+    bool     i960_idle_skip;      /* fast-forward the firmware idle loop (s. 200) */
     int      irq_bh_pending;      /* a BH will apply irq_want              */
     Error   *migration_blocker;   /* LLE board state is not migrated      */
     uint32_t timer_hz;            /* i960 timer clock, lle only           */

@@ -128,6 +128,8 @@ typedef struct STBTulsaBoard {
     /* Properties, copied from the ATU at init. */
     uint32_t    timer_hz;
     uint32_t    mips;
+    bool        idle_skip;      /* i960-idle-skip: fast-forward the Nucleus idle loop (s. 200) */
+    uint64_t    idle_skipped;   /* instructions accounted without stepping */
     uint32_t    watch;          /* i960-watch: trace writes to this address */
     uint64_t    prof_slice_ns;  /* host ns inside stb_board_slice (BQL held) */
     uint64_t    refused;        /* i960 accesses not satisfied (incl. 0-reads) */

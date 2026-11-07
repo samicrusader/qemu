@@ -1317,6 +1317,49 @@ static uint64_t stb_board_slice_begin(STBTulsaBoard *b, int64_t now,
                     NANOSECONDS_PER_SECOND);
 }
 
+/*
+ * Section 200: the Apr 2000 firmware spends ~97% of its time in Nucleus's
+ * scheduler idle loop (ref/i960.md, section 172):
+ *
+ *   a02e9718  ld       0xa033cc24, g0      HISR list head
+ *   a02e9720  cmpobne  0, g0, 0xa02e9730
+ *   a02e9724  ld       0xa033cc30, g0      ready-task list head
+ *   a02e972c  cmpobe   0, g0, 0xa02e9718
+ *
+ * Only an interrupt can make either head non-zero, and interrupts are
+ * taken only between instructions here, so while both are zero and nothing
+ * is pending the next N iterations are pure time: g0 = 0, cc = equal, ip
+ * back at the head.  Account whole iterations up to the next timer event
+ * (or the end of the chunk, where a host access may land) without stepping
+ * them.  The instruction words are checked, so another firmware build just
+ * runs normally.
+ */
+#define FW_IDLE_HEAD   0xa02e9718u
+#define FW_IDLE_INSNS  4u
+
+static bool stb_board_fw_idle(STBTulsaBoard *b)
+{
+    static const uint32_t code[6] = {
+        0x90803000, 0xa033cc24, 0x35042010, 0x90803000, 0xa033cc30, 0x32043fec,
+    };
+    I960Core *c = &b->core;
+    uint32_t w[6], h0 = 1, h1 = 1;
+
+    if (!c->read(c->opaque, FW_IDLE_HEAD, w, sizeof(w))) {
+        return false;
+    }
+    for (unsigned k = 0; k < 6; k++) {
+        if (le32_to_cpu(w[k]) != code[k]) {
+            return false;
+        }
+    }
+    if (!c->read(c->opaque, 0xa033cc24u, &h0, 4) ||
+        !c->read(c->opaque, 0xa033cc30u, &h1, 4)) {
+        return false;
+    }
+    return h0 == 0 && h1 == 0;
+}
+
 static bool stb_board_slice_steps(STBTulsaBoard *b, uint64_t n)
 {
     I960Core *c = &b->core;
@@ -1327,6 +1370,23 @@ static bool stb_board_slice_steps(STBTulsaBoard *b, uint64_t n)
         }
         if ((b->ipnd & b->imsk) && !stb_board_take_irq(b)) {
             return false;
+        }
+        if (b->idle_skip && c->ip == FW_IDLE_HEAD && !(b->ipnd & b->imsk) &&
+            stb_board_fw_idle(b)) {
+            uint64_t room = n - i;
+            uint64_t to_evt = b->next_ic > c->icount ? b->next_ic - c->icount
+                                                     : 0;
+            uint64_t k = MIN(room, to_evt) / FW_IDLE_INSNS;
+
+            if (k) {
+                k *= FW_IDLE_INSNS;
+                c->icount += k;
+                c->reg[I960_G0] = 0;
+                c->ac = (c->ac & ~(uint32_t)I960_CC_MASK) | I960_CC_EQUAL;
+                b->idle_skipped += k;
+                i += k - 1;
+                continue;
+            }
         }
         if (!i960_step(c)) {
             stb_board_halt(b, c->halt_reason ? c->halt_reason : "stopped");
@@ -1640,6 +1700,7 @@ void stb_board_init(STBTulsaBoard *b, STBTulsaATU *atu)
     b->atu = atu;
     b->timer_hz = atu->timer_hz ? atu->timer_hz : STB_BRD_TIMER_HZ_DEFAULT;
     b->mips = atu->i960_mips ? atu->i960_mips : STB_BRD_MIPS_DEFAULT;
+    b->idle_skip = atu->i960_idle_skip;
     b->watch = atu->i960_watch;
     sti_init(&b->sti);
     b->sti.readback25 = atu->sti_readback;

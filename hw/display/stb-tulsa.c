@@ -1322,6 +1322,7 @@ static const Property stb_atu_properties[] = {
                             ON_OFF_AUTO_AUTO),
     /* section 178: off = BAR0 handlers run under the BQL again (A/B) */
     DEFINE_PROP_BOOL("i960-lockless", STBTulsaATU, i960_lockless, true),
+    DEFINE_PROP_BOOL("i960-idle-skip", STBTulsaATU, i960_idle_skip, true),
 };
 
 /*
@@ -1373,6 +1374,8 @@ static void stb_atu_get_i960_u64(Object *obj, Visitor *v, const char *name,
         val = qatomic_read(&s->board.prof_slice_ns);
     } else if (!strcmp(name, "prof-slices")) {
         val = s->board.slices;
+    } else if (!strcmp(name, "i960-idle-skipped")) {
+        val = s->board.idle_skipped;
     } else if (!strcmp(name, "i960-board-ns")) {
         val = s->board.last_ns;     /* virtual time the core has reached */
     } else if (!strcmp(name, "prof-shm-n")) {
@@ -1441,7 +1444,7 @@ static void stb_atu_class_init(ObjectClass *klass, const void *data)
         "i960-timer1-expiries", "i960-imsk", "i960-cd-video", "i960-cd-audio",
         "i960-irq-tint0", "i960-irq-tint1", "i960-irq-xint2", "i960-irq-xint7",
         "i960-refused", "prof-slice-ns", "prof-slices", "prof-shm-n",
-        "prof-shm-ns", "prof-mu-n", "prof-mu-ns", "i960-board-ns",
+        "prof-shm-ns", "prof-mu-n", "prof-mu-ns", "i960-board-ns", "i960-idle-skipped",
     };
     for (int i = 0; i < ARRAY_SIZE(u64s); i++) {
         object_class_property_add(klass, u64s[i], "uint64",
