@@ -3391,6 +3391,44 @@ static const MemoryRegionOps stb_v2200_reg_ops = {
 };
 
 /*
+ * Section 190: the SAA7146 model sizes its output from the display-list
+ * slot that reads its buffers (section 85), which the HLE learnt inside
+ * its blit.  Under lle nothing in C walks the list, so the capture never
+ * started (cap_w 0) and the video window stayed black.  Read the same
+ * coupling off a submitted YUV list: a slot whose parameter word 4 or 5
+ * (the two field SrcBases) is an SAA base gives w2 = (src W << 16) |
+ * (rows per field), exactly as the HLE took it.
+ */
+static void stb_v2200_lle_capture_size(STBTulsaV2200 *s, uint32_t list)
+{
+    STBTulsaSAA7146 *saa = s->saa;
+    uint32_t odd, even;
+    int i;
+
+    if (!saa || saa->yuv != s ||
+        (uint64_t)list + 8 + STB_V2200_SLOTS * 128 > STB_V2200_MEM_SIZE) {
+        return;
+    }
+    odd  = saa->regs[STB_SAA7146_BASE_ODD / 4] & (STB_V2200_MEM_SIZE - 1);
+    even = saa->regs[STB_SAA7146_BASE_EVEN / 4] & (STB_V2200_MEM_SIZE - 1);
+    for (i = 0; i < STB_V2200_SLOTS; i++) {
+        const uint8_t *slot = s->vram + list + 8 + 128 * i;
+        const uint8_t *p = slot + 16;
+        uint32_t b0 = ldl_le_p(p + 16), b1 = ldl_le_p(p + 20);
+        uint32_t ext = ldl_le_p(p + 8);
+
+        if (!ldl_le_p(slot)) {
+            continue;
+        }
+        if ((b0 && (b0 == odd || b0 == even)) ||
+            (b1 && (b1 == odd || b1 == even))) {
+            saa->cap_w = ext >> 16;
+            saa->cap_h = (ext & 0xffff) * 2;
+        }
+    }
+}
+
+/*
  * The submit and retire pointers live in Verite *memory*, not in the
  * register aperture, so they are caught with a small MMIO window overlaid on
  * the framebuffer rather than by trapping the whole 16 MiB.
@@ -3414,6 +3452,7 @@ static void stb_v2200_cmdptr_write(void *opaque, hwaddr addr, uint64_t val,
     if (s->lle) {
         stl_le_p(s->vram + STB_V2200_CMD_CURRENT + addr, val);
         if (addr == 0) {
+            stb_v2200_lle_capture_size(s, val);
             s->cmd_current = val;
             s->lle_last_list = val;
             s->lle_lists++;
