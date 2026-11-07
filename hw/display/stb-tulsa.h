@@ -27,6 +27,7 @@
 #include "hw/pci/pci_bridge.h"
 #include "qom/object.h"
 #include "qemu/timer.h"
+#include "qemu/thread.h"
 
 /*
  * Host-time instruments (section 177): count and host ns of an activity,
@@ -493,6 +494,25 @@ typedef struct QEMU_PACKED {
 #define STB_V2200_UCODE_ENTRY 0x1800
 /* STBT2200.uc symbols the run loop counts arrivals at (readelf -s). */
 #define STB_V2200_UC_DISPATCH   0x1000  /* DispatchLoop        */
+#define STB_V2200_FLAG_ARMED    0x20    /* Flag b5, OverlayInterruptsOn */
+#define STB_V2200_FIFO_DEPTH    256     /* model depth; FIFOINFREE caps at 31 */
+#define STB_V2200_FIFO_PORTS    0x10    /* +0 no swap, +4/+8/+0xc swapped */
+#define STB_V2200_MEMENDIAN     0x20043
+#define STB_V2200_SOFTRESET     0x01    /* DebugReg, commonregs.h */
+#define STB_V2200_HOLDRISC      0x02
+#define STB_V2200_RISC_IO_BASE  0xffe00000u
+#define STB_V2200_RISC_PIX_OFF  0x800   /* pixel regs read back, index << 3 */
+#define STB_V2200_IO_COMM       0x40    /* dword holding FIFOINFREE..MEMENDIAN */
+#define STB_V2200_IO_CRTCCTL    0x84
+#define STB_V2200_IO_FRAMEBASEB 0x90
+#define STB_V2200_IO_FRAMEBASEA 0x94
+#define STB_V2200_IO_CRTCSTATUS 0x9c
+#define STB_V2200_CRTCCTL_FRAMEDISPLAYED (1u << 14)
+#define STB_V2200_CRTCCTL_EVENFRAME      (1u << 16)
+#define STB_V2200_CRTC_LINES    525
+#define STB_V2200_LLE_FIELD_STEPS (525u * 512)
+#define STB_V2200_LLE_KICK_STEPS  200000
+#define STB_V2200_LLE_CHUNK       4096
 #define STB_V2200_UC_RFI        0x2c70  /* ReturnFromInterrupt */
 #define STB_V2200_UC_FINISHED   0x2cac  /* LoopFinished        */
 #define STB_V2200_UC_INTERRUPT  0x2e2c  /* InterruptHandler    */
@@ -792,6 +812,27 @@ struct STBTulsaV2200 {
     uint64_t     lle_slot_runs;    /* ReturnFromInterrupt arrivals         */
     uint64_t     lle_finished;     /* LoopFinished arrivals                */
     uint32_t     lle_last_list;
+    uint64_t     lle_forced;       /* host force-steps run on the core     */
+    uint64_t     lle_resets;       /* DebugReg SoftReset                   */
+    uint64_t     lle_fifo_words, lle_fifo_lost;
+    uint64_t     lle_fields;
+    uint64_t     lle_fstep;        /* steps into the current field         */
+    uint64_t     lle_field_steps;  /* property: per-field budget, beam clock */
+    uint64_t     lle_io_reads, lle_io_writes, lle_mem_writes;
+    uint64_t     lle_swapped_bytes;
+    bool         lle_drew;         /* engine op or frame base this field   */
+    bool         lle_halt_seen;
+    uint8_t      memendian;        /* BAR2 +0x20043, spec 5.4              */
+    MemoryRegion swapwin;          /* BAR0 lane swap while memendian != 0  */
+    QEMUBH      *lle_bh;
+    bool         lle_thread_on;    /* property lle-thread (default on)     */
+    QemuThread   lle_thread;
+    QemuMutex    lle_lock;
+    QemuCond     lle_cond;
+    uint64_t     lle_want;         /* steps the thread has been asked for  */
+    uint64_t     lle_thread_runs;
+    uint32_t     fifo[STB_V2200_FIFO_DEPTH];
+    unsigned     fifo_head, fifo_tail;
 
     /*
      * Where the host's time goes (section 146).  Nothing here runs in
