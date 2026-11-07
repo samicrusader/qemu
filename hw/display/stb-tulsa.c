@@ -2632,6 +2632,10 @@ static void stb_v2200_lle_init_core(STBTulsaV2200 *s)
     s->pix.read = stb_v2200_core_read;
     s->pix.write = stb_v2200_core_write;
     s->pix.opaque = s;
+    /* Section 192: the engine's direct view, same lane map as the callbacks. */
+    s->pix.mem = s->vram;
+    s->pix.mem_size = STB_V2200_MEM_SIZE;
+    s->pix.mem_lanes = 3;
 
     s->core.read = stb_v2200_core_read;
     s->core.write = stb_v2200_core_write;

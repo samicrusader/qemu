@@ -93,6 +93,24 @@ static uint32_t rd(V2200Pix *p, uint32_t a, unsigned n)
     uint32_t v = 0;
     unsigned i;
 
+    if (p->mem && a < p->mem_size && p->mem_size - a >= n) {
+        const uint8_t *m = p->mem;
+
+        if (n == 4 && !(a & 3)) {
+            if (p->mem_lanes == 3) {
+                return (uint32_t)m[a] | (uint32_t)m[a + 1] << 8 |
+                       (uint32_t)m[a + 2] << 16 | (uint32_t)m[a + 3] << 24;
+            }
+            if (p->mem_lanes == 0) {
+                return (uint32_t)m[a] << 24 | (uint32_t)m[a + 1] << 16 |
+                       (uint32_t)m[a + 2] << 8 | (uint32_t)m[a + 3];
+            }
+        }
+        for (i = 0; i < n; i++) {
+            v = (v << 8) | m[(a + i) ^ p->mem_lanes];
+        }
+        return v;
+    }
     if (!p->read || !p->read(p->opaque, a, b, n)) {
         return 0;
     }
@@ -106,6 +124,19 @@ static void wr(V2200Pix *p, uint32_t a, unsigned n, uint32_t v)
 {
     uint8_t b[4];
     unsigned i;
+
+    if (p->mem && a < p->mem_size && p->mem_size - a >= n) {
+        uint8_t *m = p->mem;
+
+        if (n == 4 && !(a & 3) && p->mem_lanes == 3) {
+            m[a] = v; m[a + 1] = v >> 8; m[a + 2] = v >> 16; m[a + 3] = v >> 24;
+            return;
+        }
+        for (i = 0; i < n; i++) {
+            m[(a + i) ^ p->mem_lanes] = (uint8_t)(v >> ((n - 1 - i) * 8));
+        }
+        return;
+    }
 
     for (i = 0; i < n; i++) {
         b[i] = (uint8_t)(v >> ((n - 1 - i) * 8));
@@ -656,6 +687,124 @@ static bool src_in_use(const V2200Pix *p)
 }
 
 /* A run of Cnt pixels along a scanline, source either solid or a blit. */
+/*
+ * Section 192: the span the Tulsa's overlay handlers spend their time in -
+ * a point-sampled 32-bit 8888 texture onto a 32-bit 8888 destination with
+ * no pattern, Z, fog, chroma key or SwapUV, through the direct memory
+ * view - with every per-span invariant hoisted out of the pixel loop.  It
+ * computes exactly what texel()/pattern_pixel()/put_pixel() compute for
+ * that state (vrun A/B: identical memory images); anything else takes
+ * the general path.
+ */
+static inline uint32_t mem_rd32(const V2200Pix *p, uint32_t a)
+{
+    const uint8_t *m = p->mem;
+
+    if (p->mem_lanes == 3) {
+        return (uint32_t)m[a] | (uint32_t)m[a + 1] << 8 |
+               (uint32_t)m[a + 2] << 16 | (uint32_t)m[a + 3] << 24;
+    }
+    return (uint32_t)m[a] << 24 | (uint32_t)m[a + 1] << 16 |
+           (uint32_t)m[a + 2] << 8 | (uint32_t)m[a + 3];
+}
+
+static inline void mem_wr32(V2200Pix *p, uint32_t a, uint32_t v)
+{
+    uint8_t *m = p->mem;
+
+    if (p->mem_lanes == 3) {
+        m[a] = v; m[a + 1] = v >> 8; m[a + 2] = v >> 16; m[a + 3] = v >> 24;
+    } else {
+        m[a] = v >> 24; m[a + 1] = v >> 16; m[a + 2] = v >> 8; m[a + 3] = v;
+    }
+}
+
+/*
+ * x16/u16 are the 16.16 X and U the parameterised draw iterates, dx/du
+ * their per-pixel deltas; V is constant.  Returns the number of pixels
+ * it did NOT handle (0 normally); the caller finishes those itself, from
+ * the X and U left in *x16 and *u16.  Does nothing and returns n when the
+ * state is outside the fast path.
+ */
+static uint32_t span_fast(V2200Pix *p, uint32_t *x16, uint32_t dx,
+                          uint32_t *u16, uint32_t du, uint32_t v,
+                          uint32_t y, uint32_t n)
+{
+    uint32_t sm = p->reg[PIX_SRCMODE], dm = p->reg[PIX_DSTMODE];
+    unsigned sfmt = sm & 0xF;
+    uint32_t mask = p->reg[PIX_SRCMASK];
+    uint32_t umask = mask & 0x7FF, vmask = (mask >> 16) & 0x7FF;
+    uint32_t s = p->reg[PIX_STRIDE];
+    uint32_t sx = p->reg[PIX_SCISSORX], sy = p->reg[PIX_SCISSORY];
+    uint32_t sl = (sx >> 16) & 0xFFF, sr = sx & 0xFFF;
+    uint32_t st = (sy >> 16) & 0xFFF, sb = sy & 0xFFF;
+    uint32_t vi = v >> 16, srow, drow, pm = p->reg[PIX_PMASK];
+    unsigned alu = dm & 0xF, thres = p->reg[PIX_ALPHATHRES] & 0xFF;
+    bool transp = dm & DSTMODE_TRANSPREJ;
+    bool blending = (dm & DSTMODE_BLEND) && !(dm & DSTMODE_YUV2RGB);
+    bool uclamp = sm & SRCMODE_UCLAMP;
+    uint32_t xv = *x16, uv = *u16, i;
+
+    if (!p->mem || (p->mem_lanes != 0 && p->mem_lanes != 3) ||
+        (p->reg[PIX_DSTFMT] & 0xF) != 0xC ||
+        !(sfmt == 0xC || sfmt == 0) ||
+        (sm & (SRCMODE_FILTER | SRCMODE_SWAPUV | SRCMODE_CHROMAKEY)) ||
+        (p->reg[PIX_PATMODE] & (1u << 16)) ||
+        (dm & (DSTMODE_ZBUFMODE | DSTMODE_DSTRDDIS)) ||
+        ((dm & DSTMODE_FOG) && !(dm & DSTMODE_YUV2RGB))) {
+        return n;
+    }
+    if (sm & SRCMODE_VCLAMP) {
+        vi = (int32_t)vi < 0 ? 0 : (vi > vmask ? vmask : vi);
+    } else if (vmask) {
+        vi &= vmask;
+    }
+    srow = p->reg[PIX_SRCBASE] + stride_term(vi, s & 7, (s >> 4) & 7);
+    drow = p->reg[PIX_DSTBASE] + stride_term(y, (s >> 8) & 7, (s >> 12) & 7);
+    for (i = 0; i < n; i++) {
+        uint32_t ui = uv >> 16, x = xv >> 16, sa, da, argb, d, r;
+
+        if (uclamp) {
+            ui = (int32_t)ui < 0 ? 0 : (ui > umask ? umask : ui);
+        } else if (umask) {
+            ui &= umask;
+        }
+        sa = srow + ui * 4;
+        da = drow + x * 4;
+        if (sa > p->mem_size - 4 || da > p->mem_size - 4 ||
+            (sa & 3) || (da & 3)) {
+            break;                      /* the general path takes over */
+        }
+        argb = mem_rd32(p, sa);
+        if (transp && ((argb >> 24) & 0xFF) <= thres) {
+            goto next;
+        }
+        if (sx && sr && (x < sl || x >= sr)) {
+            goto next;
+        }
+        if (sy && sb && (y < st || y >= sb)) {
+            goto next;
+        }
+        d = mem_rd32(p, da);
+        if (blending) {
+            argb = blend(p, argb, d);
+        }
+        r = alu_mode(alu, argb, d);
+        if (pm) {
+            r = (r & pm) | (d & ~pm);
+        }
+        mem_wr32(p, da, r);
+        p->pixels++;
+next:
+        p->u = uv;                      /* what the general loop leaves */
+        xv += dx;
+        uv += du;
+    }
+    *x16 = xv;
+    *u16 = uv;
+    return n - i;
+}
+
 static void span(V2200Pix *p, bool textured, bool keep_x)
 {
     uint32_t x = p->xshadow >> 16;
@@ -955,7 +1104,27 @@ void v2200_pix_engine(V2200Pix *p, V2200Core *c, unsigned op, unsigned d,
          */
         n = (op & 1) ? p->cnt : 1;
         p->spans++;
-        for (i = 0; i < n && i < 8192; i++) {
+        i = 0;
+        if (textured && use[P_X] && use[P_U] && n) {
+            bool only_xu = true;
+
+            for (k = 0; k < 14; k++) {
+                if (use[k] && k != P_X && k != P_U) {
+                    only_xu = false;
+                }
+            }
+            if (only_xu) {
+                uint32_t todo = n < 8192 ? n : 8192;
+                uint32_t left;
+
+                p->v = val[P_V];
+                p->z = val[P_Z];
+                left = span_fast(p, &val[P_X], del[P_X], &val[P_U],
+                                 del[P_U], val[P_V], y, todo);
+                i = todo - left;
+            }
+        }
+        for (; i < n && i < 8192; i++) {
             uint32_t col;
 
             p->u = val[P_U];

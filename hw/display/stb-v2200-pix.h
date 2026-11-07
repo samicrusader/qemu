@@ -77,6 +77,16 @@ typedef struct V2200Pix {
     V2200ReadFn  read;
     V2200WriteFn write;
     void        *opaque;
+    /*
+     * Optional direct view of local memory (section 192), so a pixel is
+     * not two indirect calls and a byte loop.  mem_lanes says how RISC
+     * byte A is stored: 0 = at A (the harness), 3 = at A^3 (QEMU, whose
+     * vram is the host's no-swap view).  Out-of-range addresses still go
+     * through read/write.  Results are identical to the callbacks'.
+     */
+    uint8_t     *mem;
+    uint32_t     mem_size;
+    unsigned     mem_lanes;
 
     uint64_t pixels;            /* how many have been written */
     uint64_t spans;
