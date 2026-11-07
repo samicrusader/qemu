@@ -2642,6 +2642,7 @@ static void stb_v2200_lle_init_core(STBTulsaV2200 *s)
     s->core.engine = stb_v2200_engine_cb;
     s->core.opaque = s;
     v2200_reset(&s->core, 0);
+    s->lle_in_irq = false;
     s->fifo_head = s->fifo_tail = 0;
     s->lle_running = false;
 }
@@ -2680,13 +2681,24 @@ static void stb_v2200_lle_run(STBTulsaV2200 *s, uint64_t budget)
         switch (pc) {
         case STB_V2200_UC_INTERRUPT:
             s->lle_irqs++;
+            s->lle_irq_slots0 = s->lle_slot_runs;
+            s->lle_in_irq = true;
+            s->lle_irq_fstep0 = s->lle_fstep;
             break;
         case STB_V2200_UC_RFI:
             s->lle_slot_runs++;
             break;
         case STB_V2200_UC_FINISHED:
             s->lle_finished++;
+            s->lle_in_irq = false;
             finished = true;
+            trace_stb_v2200_lle_frame(s->role ?: "?",
+                                      ldl_le_p(s->vram + STB_V2200_CMD_ACTIVE),
+                                      s->lle_slot_runs - s->lle_irq_slots0,
+                                      !!(ldl_le_p(s->regfile + 0x20000 +
+                                                  STB_V2200_IO_CRTCCTL) &
+                                         STB_V2200_CRTCCTL_EVENFRAME),
+                                      s->lle_irq_fstep0, s->lle_fstep);
             stb_v2200_lle_snapshot(s);
             break;
         case STB_V2200_UC_DISPATCH:
@@ -2812,7 +2824,21 @@ static void *stb_v2200_lle_thread(void *opaque)
 
     qemu_mutex_lock(&s->lle_lock);
     for (;;) {
-        if (qatomic_xchg(&s->lle_field_req, 0)) {
+        /*
+         * Section 191: never move the vertical (EVENFRAME, VertIntr) while
+         * a pass over the list is in progress.  When the thread ran late,
+         * the parity flipped between slot 1 (transparent field fill) and
+         * the guide slots, so one field's lines were left transparent at
+         * LoopFinished and the snapshot published a green-striped grid.
+         * A late pass just finishes in the field it started in.
+         */
+        if (s->lle_in_irq && qatomic_read(&s->lle_field_req)) {
+            if (!want && s->lle_running && !s->core.halted &&
+                !stb_v2200_lle_held(s)) {
+                want = s->lle_field_steps;      /* finish the late pass */
+                s->lle_late++;
+            }
+        } else if (qatomic_xchg(&s->lle_field_req, 0)) {
             stb_v2200_lle_vertical(s);
             if (s->lle_running) {
                 want = MAX(want, s->lle_field_steps);
@@ -2953,6 +2979,7 @@ static void stb_v2200_lle_props(STBTulsaV2200 *s)
         { "lle-pix-writes", offsetof(STBTulsaV2200, core.pix_writes) },
         { "lle-thread-runs", offsetof(STBTulsaV2200, lle_thread_runs) },
         { "lle-snapshots",  offsetof(STBTulsaV2200, lle_snapshots) },
+        { "lle-late",       offsetof(STBTulsaV2200, lle_late) },
     };
     unsigned i;
 
@@ -3452,6 +3479,26 @@ static void stb_v2200_cmdptr_write(void *opaque, hwaddr addr, uint64_t val,
     if (s->lle) {
         stl_le_p(s->vram + STB_V2200_CMD_CURRENT + addr, val);
         if (addr == 0) {
+            if (trace_event_get_state_backends(TRACE_STB_V2200_LLE_SUBMIT) &&
+                (uint64_t)val + 8 + STB_V2200_SLOTS * 128 <=
+                STB_V2200_MEM_SIZE) {
+                char sig[STB_V2200_SLOTS * 9 + 1];
+                size_t n = 0;
+                int i;
+
+                for (i = 0; i < STB_V2200_SLOTS; i++) {
+                    const uint8_t *sl = s->vram + val + 8 + 128 * i;
+                    uint32_t h = ldl_le_p(sl);
+
+                    if (h) {
+                        n += snprintf(sig + n, sizeof(sig) - n, "%x:%x ",
+                                      h, ldl_le_p(sl + 16 + 16));
+                    }
+                }
+                sig[n] = 0;
+                trace_stb_v2200_lle_submit(s->role ?: "?", val,
+                                           ldl_le_p(s->vram + val), sig);
+            }
             stb_v2200_lle_capture_size(s, val);
             s->cmd_current = val;
             s->lle_last_list = val;

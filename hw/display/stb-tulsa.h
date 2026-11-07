@@ -835,6 +835,9 @@ struct STBTulsaV2200 {
     uint8_t     *disp;             /* scan-out snapshot (lle), section 190 */
     int          disp_valid;
     uint64_t     lle_snapshots;
+    uint64_t     lle_irq_slots0, lle_irq_fstep0;
+    bool         lle_in_irq;       /* between InterruptHandler and LoopFinished */
+    uint64_t     lle_late;         /* verticals deferred behind a pass     */
     uint64_t     lle_thread_runs;
     uint32_t     fifo[STB_V2200_FIFO_DEPTH];
     unsigned     fifo_head, fifo_tail;

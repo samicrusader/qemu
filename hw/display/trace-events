@@ -284,6 +284,8 @@ stb_tulsa_guest_code(uint64_t pc, const char *bytes) "guest code at 0x%08" PRIx6
 stb_tulsa_atu_access(const char *dir, uint64_t off, unsigned size, uint32_t val, uint32_t window, uint64_t pc) "ATU %s +0x%04" PRIx64 " (%u) = 0x%08x [window 0x%08x pc 0x%08" PRIx64 "]"
 stb_tulsa_window(uint32_t base) "window select -> i960 local 0x%08x (ack in OMR1)"
 stb_v2200_lle_run(const char *role, uint64_t steps, uint32_t pc, const char *why, unsigned fifo) "v2200(%s) lle run %" PRIu64 " steps -> pc 0x%08x (%s, fifo %u)"
+stb_v2200_lle_submit(const char *role, uint32_t addr, uint32_t seq, const char *slots) "v2200(%s) lle submit 0x%06x seq %u: %s"
+stb_v2200_lle_frame(const char *role, uint32_t list, uint64_t slots, int even, uint64_t fstep0, uint64_t fstep1) "v2200(%s) lle frame list 0x%06x slots %" PRIu64 " even %d steps %" PRIu64 "..%" PRIu64
 stb_v2200_fifo(const char *role, uint32_t word, unsigned count) "v2200(%s) fifo <- 0x%08x (%u queued)"
 stb_v2200_memendian(const char *role, unsigned mode) "v2200(%s) MemEndian %u"
 stb_v2200_lle_halt(const char *role, uint32_t pc, uint32_t word, const char *reason) "v2200(%s) lle HALT at 0x%08x word 0x%08x: %s"
