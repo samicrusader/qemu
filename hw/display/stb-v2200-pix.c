@@ -954,12 +954,19 @@ void v2200_pix_reset(V2200Pix *p)
 void v2200_pix_spr(V2200Pix *p, unsigned index, uint32_t value)
 {
     p->reg[index & 0xFF] = value;
-    /* Bit-field spr's fold into their parent register (spec table 4). */
+    /*
+     * Bit-field spr's fold into their parent register (spec table 4).  The
+     * value arrives already at the field's position, not right-aligned:
+     * the microcode's one DstStride write (FlickerFilter, 0x2344) shifts
+     * the stride left by 8 first.  Reading it right-aligned gave DstStride
+     * 0, so the in-place filter wrote every row of the listings surface
+     * onto its first line - the stray grey line in the grid (section 203).
+     */
     switch (index) {
     case 58: p->reg[PIX_STRIDE] = (p->reg[PIX_STRIDE] & ~0xFFu) |
                                   (value & 0xFF); break;
     case 59: p->reg[PIX_STRIDE] = (p->reg[PIX_STRIDE] & ~0xFF00u) |
-                                  ((value & 0xFF) << 8); break;
+                                  (value & 0xFF00); break;
     case 64: p->reg[PIX_DSTMODE] = (p->reg[PIX_DSTMODE] & ~0xFu) |
                                    (value & 0xF); break;
     default: break;
