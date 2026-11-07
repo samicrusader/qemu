@@ -834,6 +834,9 @@ struct STBTulsaV2200 {
     int          lle_field_req;    /* vertical pending for the thread      */
     uint8_t     *disp;             /* scan-out snapshot (lle), section 190 */
     int          disp_valid;
+    uint32_t     lle_dirty_rows;   /* rows the snapshot changed, y0<<16|y1 (atomic), §196 */
+    uint64_t     lle_dirty_lines;  /* property: display lines marked dirty */
+    uint32_t     lle_snap_base, lle_snap_pitch; /* last snapshot geometry, §196 */
     uint64_t     lle_snapshots;
     uint64_t     lle_irq_slots0, lle_irq_fstep0;
     bool         lle_in_irq;       /* between InterruptHandler and LoopFinished */

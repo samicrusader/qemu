@@ -2564,7 +2564,51 @@ static void stb_v2200_lle_snapshot(STBTulsaV2200 *s)
         return;
     }
     len = MIN(len, (uint64_t)STB_V2200_MEM_SIZE - base);
-    memcpy(s->disp + base, s->vram + base, len);
+    /*
+     * Section 196: copy and report only the lines that changed.  Marking the
+     * whole raster dirty every field made every console refresh recompose and
+     * re-upload both 720x480 displays, which is where LLE spent its main-loop
+     * time; the compositor already takes damage rectangles (section 87.7).
+     */
+    {
+        uint64_t off;
+        uint32_t y0 = UINT32_MAX, y1 = 0, row = 0;
+
+        for (off = 0; off < len; off += pitch, row++) {
+            size_t n = MIN((uint64_t)pitch, len - off);
+
+            if (memcmp(s->disp + base + off, s->vram + base + off, n)) {
+                memcpy(s->disp + base + off, s->vram + base + off, n);
+                y0 = MIN(y0, row);
+                y1 = MAX(y1, row + 1);
+            }
+        }
+        /*
+         * Rows are snapshot rows; lle_field() maps them to display lines.
+         * A first snapshot, or one of a different frame (page flip, new
+         * pitch), invalidates everything the compositor last read.
+         */
+        if (!qatomic_read(&s->disp_valid) || base != s->lle_snap_base ||
+            pitch != s->lle_snap_pitch) {
+            y0 = 0;
+            y1 = STB_V2200_CRTC_LINES;
+        }
+        s->lle_snap_base = base;
+        s->lle_snap_pitch = pitch;
+        if (y1 > y0) {
+            uint32_t old = qatomic_read(&s->lle_dirty_rows), want, seen;
+
+            for (;;) {
+                want = old ? (MIN(old >> 16, y0) << 16) | MAX(old & 0xffff, y1)
+                           : (y0 << 16) | y1;
+                seen = qatomic_cmpxchg(&s->lle_dirty_rows, old, want);
+                if (seen == old) {
+                    break;
+                }
+                old = seen;
+            }
+        }
+    }
     qatomic_set(&s->disp_valid, 1);
     s->lle_snapshots++;
 }
@@ -2890,9 +2934,32 @@ static void *stb_v2200_lle_thread(void *opaque)
  */
 static void stb_v2200_lle_field(STBTulsaV2200 *s)
 {
-    /* What the core drew since the last tick goes to the compositor. */
-    if (qatomic_xchg(&s->lle_drew, false)) {
+    /*
+     * What reached the scan-out since the last tick goes to the compositor:
+     * the lines the snapshot changed (section 196), or everything while
+     * there is no snapshot yet and the compositor reads live memory.
+     */
+    if (qatomic_xchg(&s->lle_drew, false) && !qatomic_read(&s->disp_valid)) {
         stb_v2200_mark_dirty(s, 0, 0, STB_V2200_DISP_W, STB_V2200_DISP_H);
+        s->lle_dirty_lines += STB_V2200_DISP_H;
+    }
+    {
+        uint32_t r = qatomic_xchg(&s->lle_dirty_rows, 0);
+
+        /*
+         * Snapshot row -> display line.  The YUV plane's origin includes
+         * the blanking (STB_V2200_BLANK_Y lines, section 99.16), so its
+         * line y is snapshot row y + BLANK_Y; the RGB plane's is not.
+         */
+        int off = (s->role && !strcmp(s->role, "yuv")) ? STB_V2200_BLANK_Y : 0;
+        int r0 = (int)(r >> 16) - off, r1 = (int)(r & 0xffff) - off;
+
+        r0 = MAX(r0, 0);
+        r1 = MIN(r1, STB_V2200_DISP_H);
+        if (r && r1 > r0) {
+            stb_v2200_mark_dirty(s, 0, r0, STB_V2200_DISP_W, r1 - r0);
+            s->lle_dirty_lines += r1 - r0;
+        }
     }
     if (s->lle_thread_on) {
         /* No lock here: flag the vertical and wake the thread. */
@@ -2983,6 +3050,7 @@ static void stb_v2200_lle_props(STBTulsaV2200 *s)
         { "lle-pix-writes", offsetof(STBTulsaV2200, core.pix_writes) },
         { "lle-thread-runs", offsetof(STBTulsaV2200, lle_thread_runs) },
         { "lle-snapshots",  offsetof(STBTulsaV2200, lle_snapshots) },
+        { "lle-dirty-lines", offsetof(STBTulsaV2200, lle_dirty_lines) },
         { "lle-late",       offsetof(STBTulsaV2200, lle_late) },
     };
     unsigned i;
