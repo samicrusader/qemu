@@ -830,6 +830,11 @@ struct STBTulsaV2200 {
     QemuMutex    lle_lock;
     QemuCond     lle_cond;
     uint64_t     lle_want;         /* steps the thread has been asked for  */
+    int          lle_waiters;      /* non-thread lockers waiting (atomic)  */
+    int          lle_field_req;    /* vertical pending for the thread      */
+    uint8_t     *disp;             /* scan-out snapshot (lle), section 190 */
+    int          disp_valid;
+    uint64_t     lle_snapshots;
     uint64_t     lle_thread_runs;
     uint32_t     fifo[STB_V2200_FIFO_DEPTH];
     unsigned     fifo_head, fifo_tail;

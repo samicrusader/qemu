@@ -2553,6 +2553,22 @@ static bool stb_v2200_io_write(STBTulsaV2200 *s, uint32_t addr,
     return true;
 }
 
+/* Copy the displayed frame (both field bases) to the scan-out buffer. */
+static void stb_v2200_lle_snapshot(STBTulsaV2200 *s)
+{
+    uint32_t f0 = s->frame_base[0], f1 = s->frame_base[1];
+    uint32_t base = MIN(f0, f1), pitch = f0 > f1 ? f0 - f1 : f1 - f0;
+    uint64_t len = (uint64_t)pitch * STB_V2200_CRTC_LINES;
+
+    if (!s->disp || !pitch || base >= STB_V2200_MEM_SIZE) {
+        return;
+    }
+    len = MIN(len, (uint64_t)STB_V2200_MEM_SIZE - base);
+    memcpy(s->disp + base, s->vram + base, len);
+    qatomic_set(&s->disp_valid, 1);
+    s->lle_snapshots++;
+}
+
 static void stb_v2200_pix_spr_cb(void *opaque, unsigned index, uint32_t val)
 {
     STBTulsaV2200 *s = opaque;
@@ -2671,6 +2687,7 @@ static void stb_v2200_lle_run(STBTulsaV2200 *s, uint64_t budget)
         case STB_V2200_UC_FINISHED:
             s->lle_finished++;
             finished = true;
+            stb_v2200_lle_snapshot(s);
             break;
         case STB_V2200_UC_DISPATCH:
             if (finished && !s->lle_last_idle) {
@@ -2732,7 +2749,10 @@ out:
 static void stb_v2200_lle_lock(STBTulsaV2200 *s)
 {
     if (s->lle_thread_on) {
+        /* Announce ourselves so the thread steps aside between chunks. */
+        qatomic_inc(&s->lle_waiters);
         qemu_mutex_lock(&s->lle_lock);
+        qatomic_dec(&s->lle_waiters);
     }
 }
 
@@ -2763,33 +2783,69 @@ static void stb_v2200_lle_bh(void *opaque)
     stb_v2200_lle_run(s, STB_V2200_LLE_KICK_STEPS);
 }
 
+/*
+ * The vertical, applied by whoever owns the core: the field timer itself
+ * when there is no thread, otherwise the thread, which the timer only
+ * flags (section 190: taking lle_lock in the timer made the rgb field
+ * path wait out the thread's pixel work, 635 ms per second of main loop).
+ * Caller holds lle_lock (or runs without the thread).
+ */
+static void stb_v2200_lle_vertical(STBTulsaV2200 *s)
+{
+    uint8_t *cc = s->regfile + 0x20000 + STB_V2200_IO_CRTCCTL;
+    uint32_t ctl = ldl_le_p(cc);
+
+    ctl |= STB_V2200_CRTCCTL_FRAMEDISPLAYED;
+    ctl ^= STB_V2200_CRTCCTL_EVENFRAME;
+    stl_le_p(cc, ctl);
+    s->lle_fields++;
+    s->lle_fstep = 0;
+    if (s->lle_running) {
+        s->core.reg[V2200_R_RISCINTR] |= V2200_INTR_VERT;
+    }
+}
+
 static void *stb_v2200_lle_thread(void *opaque)
 {
     STBTulsaV2200 *s = opaque;
+    uint64_t want = 0;
 
     qemu_mutex_lock(&s->lle_lock);
     for (;;) {
-        uint64_t want;
-
-        while (!s->lle_want) {
-            qemu_cond_wait(&s->lle_cond, &s->lle_lock);
+        if (qatomic_xchg(&s->lle_field_req, 0)) {
+            stb_v2200_lle_vertical(s);
+            if (s->lle_running) {
+                want = MAX(want, s->lle_field_steps);
+            }
         }
-        want = s->lle_want;
-        s->lle_want = 0;
-        while (want) {
+        if (s->lle_want) {
+            want = MAX(want, s->lle_want);
+            s->lle_want = 0;
+        }
+        if (!want) {
+            /* Timed, so a wakeup posted without the lock is never lost. */
+            qemu_cond_timedwait(&s->lle_cond, &s->lle_lock, 5);
+            continue;
+        }
+        {
             uint64_t chunk = MIN(want, STB_V2200_LLE_CHUNK);
             uint64_t before = s->lle_steps;
 
             stb_v2200_lle_run(s, chunk);
             want -= chunk;
             if (s->lle_steps - before < chunk) {
-                break;          /* idle, stalled, held or halted */
+                want = 0;       /* idle, stalled, held or halted */
+                s->lle_thread_runs++;
             }
-            /* Let a waiting vCPU register access in between chunks. */
+        }
+        /* Step aside for a vCPU register access between chunks. */
+        if (qatomic_read(&s->lle_waiters)) {
             qemu_mutex_unlock(&s->lle_lock);
+            while (qatomic_read(&s->lle_waiters)) {
+                g_thread_yield();
+            }
             qemu_mutex_lock(&s->lle_lock);
         }
-        s->lle_thread_runs++;
     }
     return NULL;
 }
@@ -2804,29 +2860,20 @@ static void *stb_v2200_lle_thread(void *opaque)
  */
 static void stb_v2200_lle_field(STBTulsaV2200 *s)
 {
-    uint8_t *cc = s->regfile + 0x20000 + STB_V2200_IO_CRTCCTL;
-    uint32_t ctl;
-
     /* What the core drew since the last tick goes to the compositor. */
     if (qatomic_xchg(&s->lle_drew, false)) {
         stb_v2200_mark_dirty(s, 0, 0, STB_V2200_DISP_W, STB_V2200_DISP_H);
     }
-    stb_v2200_lle_lock(s);
-    ctl = ldl_le_p(cc);
-    ctl |= STB_V2200_CRTCCTL_FRAMEDISPLAYED;
-    ctl ^= STB_V2200_CRTCCTL_EVENFRAME;
-    stl_le_p(cc, ctl);
-    s->lle_fields++;
-    s->lle_fstep = 0;
-    if (s->lle_running) {
-        s->core.reg[V2200_R_RISCINTR] |= V2200_INTR_VERT;
-        if (s->lle_thread_on) {
-            stb_v2200_lle_kick(s, s->lle_field_steps);
-        } else {
-            stb_v2200_lle_run(s, s->lle_field_steps);
-        }
+    if (s->lle_thread_on) {
+        /* No lock here: flag the vertical and wake the thread. */
+        qatomic_set(&s->lle_field_req, 1);
+        qemu_cond_signal(&s->lle_cond);
+        return;
     }
-    stb_v2200_lle_unlock(s);
+    stb_v2200_lle_vertical(s);
+    if (s->lle_running) {
+        stb_v2200_lle_run(s, s->lle_field_steps);
+    }
 }
 
 static void stb_v2200_run_one(STBTulsaV2200 *s, uint32_t addr)
@@ -2905,6 +2952,7 @@ static void stb_v2200_lle_props(STBTulsaV2200 *s)
         { "lle-swapped-bytes", offsetof(STBTulsaV2200, lle_swapped_bytes) },
         { "lle-pix-writes", offsetof(STBTulsaV2200, core.pix_writes) },
         { "lle-thread-runs", offsetof(STBTulsaV2200, lle_thread_runs) },
+        { "lle-snapshots",  offsetof(STBTulsaV2200, lle_snapshots) },
     };
     unsigned i;
 
@@ -3265,17 +3313,47 @@ static void stb_v2200_reg_write_inner(void *opaque, hwaddr addr, uint64_t val,
     trace_stb_v2200_reg_write(s->role ?: "?", addr, val);
 }
 
+/*
+ * Which BAR2 accesses touch state the LLE thread owns.  Measured on
+ * 7231e4666a: prof-reg 424 s over 53,106 calls, 8 ms per access, because
+ * every access - including the plain latches Hollywood polls constantly
+ * (MemEndian via GetCurrentEndianness, CRTCVert) - queued on lle_lock
+ * behind the thread's pixel work while the vCPU held the BQL.  Only the
+ * FIFO ports, FIFOINFREE..COMM, DebugReg and the debug port need the lock;
+ * MemEndian writes do too (they flip the swap window) but its reads don't.
+ */
+static bool stb_v2200_reg_needs_lock(hwaddr addr, unsigned size, bool write)
+{
+    hwaddr end = addr + size;
+
+    if (addr < STB_V2200_FIFO_PORTS) {
+        return true;
+    }
+    if (addr < 0x20043 && end > 0x20040) {
+        return true;                    /* FIFOINFREE/OUTVALID/COMM */
+    }
+    if (write && addr <= STB_V2200_MEMENDIAN && end > STB_V2200_MEMENDIAN) {
+        return true;
+    }
+    if (addr <= STB_V2200_RISC_CTRL && end > STB_V2200_RISC_CTRL) {
+        return true;
+    }
+    return addr < STB_V2200_RISC_DATA + 4 && end > STB_V2200_RISC_MODE;
+}
+
 static uint64_t stb_v2200_reg_read(void *opaque, hwaddr addr, unsigned size)
 {
     STBTulsaV2200 *s = opaque;
     int64_t t0 = stb_prof_begin();
     uint64_t r;
 
-    if (s->lle) {
+    bool lk = s->lle && stb_v2200_reg_needs_lock(addr, size, false);
+
+    if (lk) {
         stb_v2200_lle_lock(s);
     }
     r = stb_v2200_reg_read_inner(opaque, addr, size);
-    if (s->lle) {
+    if (lk) {
         stb_v2200_lle_unlock(s);
     }
     stb_prof_end(s, STB_PROF_REG, t0);
@@ -3288,11 +3366,13 @@ static void stb_v2200_reg_write(void *opaque, hwaddr addr, uint64_t val,
     STBTulsaV2200 *s = opaque;
     int64_t t0 = stb_prof_begin();
 
-    if (s->lle) {
+    bool lk = s->lle && stb_v2200_reg_needs_lock(addr, size, true);
+
+    if (lk) {
         stb_v2200_lle_lock(s);
     }
     stb_v2200_reg_write_inner(opaque, addr, val, size);
-    if (s->lle) {
+    if (lk) {
         stb_v2200_lle_unlock(s);
     }
     stb_prof_end(s, STB_PROF_REG, t0);
@@ -3545,6 +3625,22 @@ static void stb_v2200_yuyv_pixel(const uint8_t *row, uint32_t x,
     *b = CLAMP(bb, 0, 255);
 }
 
+/*
+ * What the CRTC scans out.  Under lle the microcode redraws the frame in
+ * place every field, slot by slot (a full-field transparent OverlayScale
+ * first, then the guide's pieces over it), so compositing live Verite
+ * memory catches half-drawn fields: measured, the odd lines of the guide
+ * region flipped between graphics and video (section 190).  The real
+ * scan-out is beam-locked to the microcode; here the thread snapshots the
+ * displayed frame when LoopFinished is reached, and the compositor reads
+ * that.  HLE draws synchronously and keeps reading vram.
+ */
+static const uint8_t *stb_v2200_scanout(STBTulsaV2200 *s)
+{
+    return (s->lle && s->disp && qatomic_read(&s->disp_valid)) ? s->disp
+                                                               : s->vram;
+}
+
 static bool stb_v2200_gfx_update_inner(void *opaque)
 {
     STBTulsaV2200 *s = opaque;
@@ -3694,8 +3790,9 @@ static bool stb_v2200_gfx_update_inner(void *opaque)
     }
 
     for (y = dy0; y < (int)dy1; y++) {
-        const uint8_t *gr = s->vram + base + (size_t)y * stride;
-        const uint8_t *vr = vstride ? v->vram + vbase + (size_t)y * vstride
+        const uint8_t *gr = stb_v2200_scanout(s) + base + (size_t)y * stride;
+        const uint8_t *vr = vstride ? stb_v2200_scanout(v) + vbase +
+                                      (size_t)y * vstride
                                     : NULL;
         uint8_t *out = s->mix + (size_t)y * STB_V2200_DISP_W * 4;
         int x;
@@ -3813,6 +3910,7 @@ static void stb_v2200_realize(PCIDevice *pdev, Error **errp)
         memory_region_add_subregion_overlap(&s->mem, 0, &s->swapwin, 10);
         memory_region_set_enabled(&s->swapwin, false);
         stb_v2200_lle_init_core(s);
+        s->disp = g_malloc0(STB_V2200_MEM_SIZE);
         if (s->lle_thread_on) {
             qemu_mutex_init(&s->lle_lock);
             qemu_cond_init(&s->lle_cond);
