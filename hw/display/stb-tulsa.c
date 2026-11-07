@@ -1402,6 +1402,47 @@ static void stb_v2200_mark_dirty(STBTulsaV2200 *s, uint32_t x, uint32_t y,
     s->dirty_y1 = MAX(s->dirty_y1, y1);
 }
 
+/*
+ * Section 202.  The YUV plane's origin is the first pixel of the line,
+ * blanking included (section 99.16): its visible 720x480 starts at
+ * (STB_V2200_BLANK_X, STB_V2200_BLANK_Y), so the plane the list draws into
+ * is 802x506.  Clamping its fills and blits to 720x480 left the bottom 26
+ * displayed lines and the right 82 columns never cleared or drawn - a stale
+ * raster row showed under the Act 429 grid at display line 454.
+ */
+static bool stb_v2200_is_yuv(const STBTulsaV2200 *s)
+{
+    return s->saa && s == s->saa->yuv;
+}
+
+static uint32_t stb_v2200_plane_w(const STBTulsaV2200 *s)
+{
+    return STB_V2200_DISP_W + (stb_v2200_is_yuv(s) ? STB_V2200_BLANK_X : 0);
+}
+
+static uint32_t stb_v2200_plane_h(const STBTulsaV2200 *s)
+{
+    return STB_V2200_DISP_H + (stb_v2200_is_yuv(s) ? STB_V2200_BLANK_Y : 0);
+}
+
+/* Damage in plane coordinates -> the display's (the compositor's) */
+static void stb_v2200_mark_plane_dirty(STBTulsaV2200 *s, uint32_t x,
+                                       uint32_t y, uint32_t w, uint32_t h)
+{
+    if (stb_v2200_is_yuv(s)) {
+        uint32_t x1 = x + w, y1 = y + h;
+
+        if (x1 <= STB_V2200_BLANK_X || y1 <= STB_V2200_BLANK_Y) {
+            return;
+        }
+        x = MAX(x, (uint32_t)STB_V2200_BLANK_X) - STB_V2200_BLANK_X;
+        y = MAX(y, (uint32_t)STB_V2200_BLANK_Y) - STB_V2200_BLANK_Y;
+        w = x1 - STB_V2200_BLANK_X - x;
+        h = y1 - STB_V2200_BLANK_Y - y;
+    }
+    stb_v2200_mark_dirty(s, x, y, w, h);
+}
+
 static void stb_v2200_fill(STBTulsaV2200 *s, const uint8_t *p)
 {
     uint32_t a0 = ldl_le_p(p), a1 = ldl_le_p(p + 4);
@@ -1445,8 +1486,8 @@ static void stb_v2200_fill(STBTulsaV2200 *s, const uint8_t *p)
 
         pat[0] = c1; pat[1] = c0; pat[2] = c2; pat[3] = c0;
     }
-    w = MIN(w, STB_V2200_DISP_W - MIN(x, STB_V2200_DISP_W));
-    h = MIN(h, STB_V2200_DISP_H - MIN(y, STB_V2200_DISP_H));
+    w = MIN(w, stb_v2200_plane_w(s) - MIN(x, stb_v2200_plane_w(s)));
+    h = MIN(h, stb_v2200_plane_h(s) - MIN(y, stb_v2200_plane_h(s)));
 
     for (row = 0; row < h; row++) {
         uint64_t off = stb_v2200_row_off(dpair0, dpair1, stride, y + row)
@@ -1460,7 +1501,7 @@ static void stb_v2200_fill(STBTulsaV2200 *s, const uint8_t *p)
         }
     }
     if (stb_v2200_is_front(s, dpair0, dpair1)) {
-        stb_v2200_mark_dirty(s, x, y, w, h);
+        stb_v2200_mark_plane_dirty(s, x, y, w, h);
     }
 }
 
@@ -1617,8 +1658,8 @@ static void stb_v2200_blit(STBTulsaV2200 *s, const uint8_t *p, bool replay)
         }
     }
 
-    w = MIN(dw, STB_V2200_DISP_W - MIN(dx, STB_V2200_DISP_W));
-    h = MIN(dh, STB_V2200_DISP_H - MIN(dy, STB_V2200_DISP_H));
+    w = MIN(dw, stb_v2200_plane_w(s) - MIN(dx, stb_v2200_plane_w(s)));
+    h = MIN(dh, stb_v2200_plane_h(s) - MIN(dy, stb_v2200_plane_h(s)));
 
     /*
      * A scrolling slot is not a scale: the source is larger than the window
@@ -1692,7 +1733,7 @@ static void stb_v2200_blit(STBTulsaV2200 *s, const uint8_t *p, bool replay)
         }
     }
     if (stb_v2200_is_front(s, dpair0, dpair1)) {
-        stb_v2200_mark_dirty(s, dx, dy, w, h);
+        stb_v2200_mark_plane_dirty(s, dx, dy, w, h);
     }
     if (!replay) {
         trace_stb_v2200_blit(s->role ?: "?", sbase, sw, sh, dx, dy, w, h);
