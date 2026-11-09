@@ -25,6 +25,11 @@
 #include "trace.h"
 #include "hw/i2c/bitbang_i2c.h"
 #include "hw/nvram/eeprom_at24c.h"
+#include "hw/i2c/i2c.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
+#include "system/block-backend.h"
+#include "qapi/error.h"
 
 #define TYPE_AP500_SIO "ap500-sio"
 OBJECT_DECLARE_SIMPLE_TYPE(AP500SioState, AP500_SIO)
@@ -167,6 +172,7 @@ struct AP500AsicState {
     I2CBus *bus;
     bitbang_i2c_interface bitbang;
     int sda_in;
+    char *eeprom_drive;     /* -drive id backing the EEPROM, or NULL */
 };
 
 static uint64_t ap500_asic_read(void *opaque, hwaddr addr, unsigned size)
@@ -240,14 +246,37 @@ static void ap500_asic_realize(DeviceState *dev, Error **errp)
     isa_register_ioport(ISA_DEVICE(dev), &s->io, AP500_ASIC_BASE);
     s->bus = i2c_init_bus(dev, "i2c");
     bitbang_i2c_init(&s->bitbang, s->bus);
-    at24c_eeprom_init(s->bus, AP500_EEPROM_ADDR, AP500_EEPROM_SIZE);
+    if (s->eeprom_drive) {
+        /* persistent: serial number and config survive between runs */
+        BlockBackend *blk = blk_by_name(s->eeprom_drive);
+        I2CSlave *ee;
+
+        if (!blk) {
+            error_setg(errp, "ap500-asic: no drive '%s' for eeprom-drive",
+                       s->eeprom_drive);
+            return;
+        }
+        ee = i2c_slave_new("at24c-eeprom", AP500_EEPROM_ADDR);
+        qdev_prop_set_uint32(DEVICE(ee), "rom-size", AP500_EEPROM_SIZE);
+        if (!qdev_prop_set_drive_err(DEVICE(ee), "drive", blk, errp)) {
+            return;
+        }
+        i2c_slave_realize_and_unref(ee, s->bus, errp);
+    } else {
+        at24c_eeprom_init(s->bus, AP500_EEPROM_ADDR, AP500_EEPROM_SIZE);
+    }
 }
+
+static const Property ap500_asic_properties[] = {
+    DEFINE_PROP_STRING("eeprom-drive", AP500AsicState, eeprom_drive),
+};
 
 static void ap500_asic_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = ap500_asic_realize;
+    device_class_set_props(dc, ap500_asic_properties);
     dc->desc = "Compaq AP500 system ASIC (0xC50) with I2C EEPROM";
     device_class_set_legacy_reset(dc, ap500_asic_reset);
 }
