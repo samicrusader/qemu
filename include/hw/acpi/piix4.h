@@ -76,6 +76,15 @@ struct PIIX4PMState {
     bool glb_regs;
     MemoryRegion io_glb;
     uint8_t glb[0x40 - 0x0c];
+    /*
+     * x-gpi-pages: a board strap/sensor mux behind GPIREG (Compaq AP500).
+     * GPO28 (PMBASE+37h bit 4) rising resets a page counter, GPO30 (bit 6)
+     * rising advances it; GPIREG returns page[n] in 31h bits 7:6 (page bits
+     * 1:0) and 32h bits 5:0 (page bits 7:2). Byte n of the value is page n.
+     * 0 = off (GPIREG reads what was stored, as before).
+     */
+    uint64_t gpi_pages;
+    uint8_t gpi_page_idx;
 };
 
 #endif

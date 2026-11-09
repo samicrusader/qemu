@@ -276,10 +276,22 @@ static const VMStateDescription vmstate_acpi = {
 #define PIIX4_GLBSTS     0x18
 #define PIIX4_DEVSTS     0x1c
 
+#define PIIX4_GPIREG     0x30
+#define PIIX4_GPOREG     0x34
+
 static uint64_t piix4_glb_read(void *opaque, hwaddr addr, unsigned size)
 {
     PIIX4PMState *s = opaque;
+    hwaddr reg = addr + PIIX4_GLB_BASE;
 
+    if (s->gpi_pages && (reg == PIIX4_GPIREG + 1 || reg == PIIX4_GPIREG + 2)) {
+        uint8_t page = s->gpi_page_idx < 8 ?
+                       s->gpi_pages >> (8 * s->gpi_page_idx) : 0;
+        if (reg == PIIX4_GPIREG + 1) {
+            return (s->glb[addr] & 0x3f) | ((page & 3) << 6);
+        }
+        return (s->glb[addr] & 0xc0) | (page >> 2);
+    }
     return s->glb[addr];
 }
 
@@ -293,6 +305,15 @@ static void piix4_glb_write(void *opaque, hwaddr addr, uint64_t val,
         (reg >= PIIX4_DEVSTS && reg < PIIX4_DEVSTS + 4)) {
         s->glb[addr] &= ~val;
         return;
+    }
+    if (s->gpi_pages && reg == PIIX4_GPOREG + 3) {
+        uint8_t rise = val & ~s->glb[addr];
+        if (rise & 0x10) {              /* GPO28: load/reset the strap mux */
+            s->gpi_page_idx = 0;
+        }
+        if ((rise & 0x40) && s->gpi_page_idx < 0xff) {  /* GPO30: clock */
+            s->gpi_page_idx++;
+        }
     }
     s->glb[addr] = val;
 }
@@ -314,6 +335,7 @@ static void piix4_pm_reset(DeviceState *dev)
     uint8_t *pci_conf = d->config;
 
     memset(s->glb, 0, sizeof(s->glb));
+    s->gpi_page_idx = 0;
 
     pci_conf[0x58] = 0;
     pci_conf[0x59] = 0;
@@ -635,6 +657,7 @@ static const Property piix4_pm_properties[] = {
     DEFINE_PROP_BOOL("smm-compat", PIIX4PMState, smm_compat, false),
     DEFINE_PROP_BOOL("smm-enabled", PIIX4PMState, smm_enabled, false),
     DEFINE_PROP_BOOL("x-glb-regs", PIIX4PMState, glb_regs, false),
+    DEFINE_PROP_UINT64("x-gpi-pages", PIIX4PMState, gpi_pages, 0),
     DEFINE_PROP_BOOL("x-not-migrate-acpi-index", PIIX4PMState,
                       not_migrate_acpi_index, false),
 };
