@@ -50,6 +50,14 @@ struct MC146818RtcState {
      */
     bool dow_counter;
     int dow_offset;
+    /*
+     * x-upper128: the PIIX4's extended bank, 128 bytes behind 72h/73h (RTCCFG
+     * U128E). Kept at x-nvram offset 80h when that file is >= 256 bytes.
+     */
+    bool upper128;
+    uint8_t upper_index;
+    uint8_t upper[128];
+    MemoryRegion upper_io;
     BlockBackend *nvram_blk;    /* x-nvram: persistent CMOS 0Eh-7Fh */
     uint8_t nvram[128];
     uint32_t irq_coalesced;

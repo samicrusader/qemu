@@ -909,6 +909,42 @@ static const MemoryRegionOps cmos_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
+static uint64_t rtc_upper_read(void *opaque, hwaddr addr, unsigned size)
+{
+    MC146818RtcState *s = opaque;
+
+    if (!(addr & 1)) {
+        return 0xff;
+    }
+    return s->upper[s->upper_index];
+}
+
+static void rtc_upper_write(void *opaque, hwaddr addr, uint64_t data,
+                            unsigned size)
+{
+    MC146818RtcState *s = opaque;
+
+    if (!(addr & 1)) {
+        s->upper_index = data & 0x7f;
+        return;
+    }
+    s->upper[s->upper_index] = data;
+    if (s->nvram_blk && blk_getlength(s->nvram_blk) >= 256) {
+        if (blk_pwrite(s->nvram_blk, 0x80 + s->upper_index, 1,
+                       &s->upper[s->upper_index], 0) < 0) {
+            error_report_once("mc146818rtc: x-nvram upper write failed");
+        }
+    }
+}
+
+static const MemoryRegionOps rtc_upper_ops = {
+    .read = rtc_upper_read,
+    .write = rtc_upper_write,
+    .impl = { .min_access_size = 1, .max_access_size = 1 },
+    .valid = { .min_access_size = 1, .max_access_size = 1 },
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
 static void rtc_get_date(Object *obj, struct tm *current_tm, Error **errp)
 {
     MC146818RtcState *s = MC146818_RTC(obj);
@@ -987,6 +1023,17 @@ static void rtc_realizefn(DeviceState *dev, Error **errp)
     memory_region_init_io(&s->io, OBJECT(s), &cmos_ops, s, "rtc", 2);
     isa_register_ioport(isadev, &s->io, s->io_base);
 
+    if (s->upper128) {
+        if (s->nvram_blk && blk_getlength(s->nvram_blk) >= 256 &&
+            blk_pread(s->nvram_blk, 0x80, sizeof(s->upper), s->upper, 0) < 0) {
+            error_setg(errp, "mc146818rtc: x-nvram upper read failed");
+            return;
+        }
+        memory_region_init_io(&s->upper_io, OBJECT(s), &rtc_upper_ops, s,
+                              "rtc-upper", 2);
+        isa_register_ioport(isadev, &s->upper_io, s->io_base + 2);
+    }
+
     /* register rtc 0x70 port for coalesced_pio */
     memory_region_set_flush_coalesced(&s->io);
     memory_region_init_io(&s->coalesced_io, OBJECT(s), &cmos_ops,
@@ -1028,6 +1075,7 @@ static const Property mc146818rtc_properties[] = {
     /* slew without an irqchip that reports delivery (e.g. WHPX): see rtc_slew_raise */
     DEFINE_PROP_BOOL("x-slew-by-ack", MC146818RtcState, slew_by_ack, false),
     DEFINE_PROP_BOOL("x-dow-counter", MC146818RtcState, dow_counter, false),
+    DEFINE_PROP_BOOL("x-upper128", MC146818RtcState, upper128, false),
     /* x-nvram: a raw >= 128-byte drive holding CMOS 0Eh-7Fh across runs */
     DEFINE_PROP_DRIVE("x-nvram", MC146818RtcState, nvram_blk),
     DEFINE_PROP_LOSTTICKPOLICY("lost_tick_policy", MC146818RtcState,
