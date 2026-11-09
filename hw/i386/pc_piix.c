@@ -1018,6 +1018,7 @@ static void pc_ap500_machine_options(MachineClass *m)
         { "i8042", "x-ram-cmds", "on" },
         { "i8257", "x-page-latch", "on" },
         { "mc146818rtc", "x-dow-counter", "on" },
+        { "mc146818rtc", "x-upper128", "on" },
         /*
          * Strap/sensor pages behind GPIREG (ROM E000:7CD3): page 2 = 6Fh
          * (500 MHz, fan OK bit 1, temperature OK bits 0+2), page 3 = 10h
