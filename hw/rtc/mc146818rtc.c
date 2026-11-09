@@ -73,10 +73,61 @@ static void rtc_set_cmos(MC146818RtcState *s, const struct tm *tm);
 static inline int rtc_from_bcd(MC146818RtcState *s, int a);
 static uint64_t get_next_alarm(MC146818RtcState *s);
 
+/*
+ * Seconds since 1970 -> broken-down UTC for any year, including before 1970.
+ * The host gmtime_r cannot be used: on Windows it fails for negative times
+ * and QEMU's wrapper then returns a zeroed tm (1900-01-00 00:00:00), which
+ * freezes the clock - e.g. after Compaq Diagnostics' CMOS RAM test leaves an
+ * out-of-range date in the time registers. A real MC146818 keeps counting.
+ */
+static void rtc_gmtime(int64_t t, struct tm *tm)
+{
+    int64_t days = t / 86400, rem = t % 86400;
+    int64_t z, era, doe, yoe, y, doy, mp, d, m;
+
+    if (rem < 0) {
+        rem += 86400;
+        days--;
+    }
+    memset(tm, 0, sizeof(*tm));
+    tm->tm_hour = rem / 3600;
+    tm->tm_min = (rem / 60) % 60;
+    tm->tm_sec = rem % 60;
+    tm->tm_wday = (int)(((days % 7) + 11) % 7);   /* 1970-01-01 = Thursday */
+
+    /* civil_from_days (H. Hinnant) */
+    z = days + 719468;
+    era = (z >= 0 ? z : z - 146096) / 146097;
+    doe = z - era * 146097;
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    y = yoe + era * 400;
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp = (5 * doy + 2) / 153;
+    d = doy - (153 * mp + 2) / 5 + 1;
+    m = mp < 10 ? mp + 3 : mp - 9;
+    y += (m <= 2);
+    tm->tm_mday = d;
+    tm->tm_mon = m - 1;
+    tm->tm_year = y - 1900;
+}
+
+/* divider/oscillator lets time advance (DV2-DV0; DV0 is a bank select) */
+static inline bool rtc_osc_on(MC146818RtcState *s)
+{
+    if (s->ds_banks) {
+        return (s->cmos_data[RTC_REG_A] & 0x60) <= 0x20;
+    }
+    return (s->cmos_data[RTC_REG_A] & 0x70) <= 0x20;
+}
+
+static inline bool rtc_bank1(MC146818RtcState *s)
+{
+    return s->ds_banks && (s->cmos_data[RTC_REG_A] & 0x10);
+}
+
 static inline bool rtc_running(MC146818RtcState *s)
 {
-    return (!(s->cmos_data[RTC_REG_B] & REG_B_SET) &&
-            (s->cmos_data[RTC_REG_A] & 0x70) <= 0x20);
+    return (!(s->cmos_data[RTC_REG_B] & REG_B_SET) && rtc_osc_on(s));
 }
 
 /*
@@ -459,6 +510,22 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
         s->cmos_index = data & 0x7f;
     } else {
         trace_mc146818_rtc_ioport_write(s->cmos_index, data);
+        if (rtc_bank1(s) && s->cmos_index >= 0x40) {
+            if (s->cmos_index == 0x48) {
+                s->century = data;
+                if (rtc_running(s)) {
+                    rtc_set_time(s);
+                    check_update_timer(s);
+                }
+            } else {
+                s->bank1[s->cmos_index - 0x40] = data;
+            }
+            return;
+        }
+        if (s->ds_banks && (s->cmos_index == RTC_CENTURY ||
+                            s->cmos_index == RTC_IBM_PS2_CENTURY_BYTE)) {
+            goto plain_ram;
+        }
         switch(s->cmos_index) {
         case RTC_SECONDS_ALARM:
         case RTC_MINUTES_ALARM:
@@ -534,7 +601,7 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
             } else {
                 /* if disabling set mode, update the time */
                 if ((s->cmos_data[RTC_REG_B] & REG_B_SET) &&
-                    (s->cmos_data[RTC_REG_A] & 0x70) <= 0x20) {
+                    rtc_osc_on(s)) {
                     s->offset = get_rtc_ns_since_last_update(s) % NANOSECONDS_PER_SECOND;
                     rtc_set_time(s);
                 }
@@ -562,6 +629,7 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
             /* cannot write to them */
             break;
         default:
+        plain_ram:
             s->cmos_data[s->cmos_index] = data;
             if (s->nvram_blk && s->cmos_index >= RTC_NVRAM_FIRST) {
                 /* x-nvram: keep the battery-backed bytes in the file */
@@ -613,7 +681,8 @@ static void rtc_get_time(MC146818RtcState *s, struct tm *tm)
     tm->tm_mon = rtc_from_bcd(s, s->cmos_data[RTC_MONTH]) - 1;
     tm->tm_year =
         rtc_from_bcd(s, s->cmos_data[RTC_YEAR]) + s->base_year +
-        rtc_from_bcd(s, s->cmos_data[RTC_CENTURY]) * 100 - 1900;
+        rtc_from_bcd(s, s->ds_banks ? s->century
+                                    : s->cmos_data[RTC_CENTURY]) * 100 - 1900;
 }
 
 static void rtc_set_time(MC146818RtcState *s)
@@ -627,9 +696,7 @@ static void rtc_set_time(MC146818RtcState *s)
 
     if (s->dow_counter) {
         struct tm real;
-        time_t t = s->base_rtc;
-
-        gmtime_r(&t, &real);
+        rtc_gmtime(s->base_rtc, &real);
         /* tm.tm_wday is the register minus 1 (from rtc_get_time) */
         s->dow_offset = ((tm.tm_wday - real.tm_wday) % 7 + 7) % 7;
     }
@@ -663,16 +730,20 @@ static void rtc_set_cmos(MC146818RtcState *s, const struct tm *tm)
     s->cmos_data[RTC_MONTH] = rtc_to_bcd(s, tm->tm_mon + 1);
     year = tm->tm_year + 1900 - s->base_year;
     s->cmos_data[RTC_YEAR] = rtc_to_bcd(s, year % 100);
-    s->cmos_data[RTC_CENTURY] = rtc_to_bcd(s, year / 100);
+    if (s->ds_banks) {
+        s->century = rtc_to_bcd(s, year / 100);
+    } else {
+        s->cmos_data[RTC_CENTURY] = rtc_to_bcd(s, year / 100);
+    }
 }
 
 static void rtc_update_time(MC146818RtcState *s)
 {
     struct tm ret;
-    time_t guest_sec;
+    int64_t guest_sec;
 
     guest_sec = s->base_rtc + get_rtc_ns_since_last_update(s) / NANOSECONDS_PER_SECOND;
-    gmtime_r(&guest_sec, &ret);
+    rtc_gmtime(guest_sec, &ret);
 
     /* Is SET flag of Register B disabled? */
     if ((s->cmos_data[RTC_REG_B] & REG_B_SET) == 0) {
@@ -713,6 +784,22 @@ static uint64_t cmos_ioport_read(void *opaque, hwaddr addr,
     int ret;
     if ((addr & 1) == 0) {
         return 0xff;
+    } else if (rtc_bank1(s) && s->cmos_index >= 0x40) {
+        if (s->cmos_index == 0x48) {
+            if (rtc_running(s)) {
+                rtc_update_time(s);
+            }
+            ret = s->century;
+        } else {
+            ret = s->bank1[s->cmos_index - 0x40];
+        }
+        trace_mc146818_rtc_ioport_read(s->cmos_index, ret);
+        return ret;
+    } else if (s->ds_banks && (s->cmos_index == RTC_CENTURY ||
+                               s->cmos_index == RTC_IBM_PS2_CENTURY_BYTE)) {
+        ret = s->cmos_data[s->cmos_index];
+        trace_mc146818_rtc_ioport_read(s->cmos_index, ret);
+        return ret;
     } else {
         switch(s->cmos_index) {
         case RTC_IBM_PS2_CENTURY_BYTE:
@@ -1076,6 +1163,7 @@ static const Property mc146818rtc_properties[] = {
     DEFINE_PROP_BOOL("x-slew-by-ack", MC146818RtcState, slew_by_ack, false),
     DEFINE_PROP_BOOL("x-dow-counter", MC146818RtcState, dow_counter, false),
     DEFINE_PROP_BOOL("x-upper128", MC146818RtcState, upper128, false),
+    DEFINE_PROP_BOOL("x-ds-banks", MC146818RtcState, ds_banks, false),
     /* x-nvram: a raw >= 128-byte drive holding CMOS 0Eh-7Fh across runs */
     DEFINE_PROP_DRIVE("x-nvram", MC146818RtcState, nvram_blk),
     DEFINE_PROP_LOSTTICKPOLICY("lost_tick_policy", MC146818RtcState,
@@ -1107,7 +1195,9 @@ static void rtc_reset_enter(Object *obj, ResetType type)
         memcpy(&s->cmos_data[RTC_NVRAM_FIRST], &s->nvram[RTC_NVRAM_FIRST],
                sizeof(s->nvram) - RTC_NVRAM_FIRST);
         /* the century belongs to the clock (-rtc base), not to the file */
-        s->cmos_data[RTC_CENTURY] = century;
+        if (!s->ds_banks) {
+            s->cmos_data[RTC_CENTURY] = century;
+        }
     }
 
 

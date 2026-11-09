@@ -54,6 +54,16 @@ struct MC146818RtcState {
      * x-upper128: the PIIX4's extended bank, 128 bytes behind 72h/73h (RTCCFG
      * U128E). Kept at x-nvram offset 80h when that file is >= 256 bytes.
      */
+    /*
+     * x-ds-banks: DS1287A/DS17x87-style banks. Register A bit 4 (DV0)
+     * selects bank 1, where 40h-7Fh are extended registers and 48h is the
+     * century counter; DV = 011 (bank 1, oscillator on) keeps time. 32h and
+     * 37h are then plain battery-backed RAM. The AP500 BIOS writes the
+     * century to both 32h and bank-1 48h; its Diagnostics pattern-test 32h.
+     */
+    bool ds_banks;
+    uint8_t century;            /* bank-1 48h, BCD/binary per register B */
+    uint8_t bank1[64];          /* bank-1 40h-7Fh other than 48h */
     bool upper128;
     uint8_t upper_index;
     uint8_t upper[128];
