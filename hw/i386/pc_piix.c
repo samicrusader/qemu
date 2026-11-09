@@ -491,6 +491,7 @@ static const struct {
     uint16_t vendor, device;
     uint8_t revision;
     uint16_t class_id;          /* 0 = keep */
+    uint16_t sub_vendor, sub_id;    /* sub_vendor 0 = keep */
 } ap500_pci_ids[] = {
     { 0x8086, 0x7190, 0x03, 0 },        /* 440BX host bridge */
     { 0x8086, 0x7110, 0x02, 0 },        /* PIIX4 ISA */
@@ -498,7 +499,13 @@ static const struct {
     { 0x8086, 0x7112, 0x01, 0 },        /* PIIX4 USB */
     { 0x8086, 0x7113, 0x02, 0 },        /* PIIX4 ACPI */
     { 0x1000, 0x000f, 0x04, 0 },        /* Symbios 53C875 */
-    { 0x8086, 0x1229, 0x05, 0 },        /* 82558 */
+    /*
+     * 82558 = Compaq NC3161 embedded. Compaq's N100NT.SYS accepts only
+     * subsystem vendor 0E11h, 8086h or 0 (else NDIS C0001391h, "does not
+     * support the configuration"). The real subsystem ID lives in the
+     * NIC's EEPROM and is not known yet: 0000h is a placeholder.
+     */
+    { 0x8086, 0x1229, 0x05, 0, 0x0e11, 0x0000 },
     { 0x10b4, 0x0100, 0x05, 0 },        /* STB Tulsa bridge */
     { 0x10b4, 0x0101, 0x05, 0x0400 },   /* STB Tulsa ATU: multimedia video */
     { 0x1131, 0x7146, 0x01, 0x0480 },   /* SAA7146: multimedia, other */
@@ -514,6 +521,12 @@ static void ap500_fix_ids_dev(PCIBus *bus, PCIDevice *d, void *opaque)
     for (i = 0; i < ARRAY_SIZE(ap500_pci_ids); i++) {
         if (ap500_pci_ids[i].vendor == ven && ap500_pci_ids[i].device == dev) {
             d->config[PCI_REVISION_ID] = ap500_pci_ids[i].revision;
+            if (ap500_pci_ids[i].sub_vendor) {
+                pci_set_word(d->config + PCI_SUBSYSTEM_VENDOR_ID,
+                             ap500_pci_ids[i].sub_vendor);
+                pci_set_word(d->config + PCI_SUBSYSTEM_ID,
+                             ap500_pci_ids[i].sub_id);
+            }
             if (ap500_pci_ids[i].class_id) {
                 pci_config_set_class(d->config, ap500_pci_ids[i].class_id);
                 d->config[PCI_CLASS_PROG] = 0;
