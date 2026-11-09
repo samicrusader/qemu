@@ -460,6 +460,31 @@ static void ap500_spd_fill(uint8_t *spd, unsigned module_mb)
     spd[127] = 0x85;        /* Intel spec: CL2/CL3, clock 0-3, ... */
 }
 
+/*
+ * PCI master abort: on the real board a memory read nobody claims (above the
+ * top of DRAM, say) returns all ones. QEMU's PCI memory space reads 0 there.
+ * The AP500 ROM's memory test reads just past the top of DRAM and reported
+ * "10000000 01 201-Memory Error" with -m 256 (TULSA.md 212).
+ */
+static uint64_t ap500_master_abort_read(void *opaque, hwaddr addr,
+                                        unsigned size)
+{
+    return ~0ULL;
+}
+
+static void ap500_master_abort_write(void *opaque, hwaddr addr, uint64_t val,
+                                     unsigned size)
+{
+}
+
+static const MemoryRegionOps ap500_master_abort_ops = {
+    .read = ap500_master_abort_read,
+    .write = ap500_master_abort_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 8,
+};
+
 static void pc_ap500_init(MachineState *machine)
 {
     uint8_t spd[4 * AP500_SPD_SIZE];
@@ -494,6 +519,18 @@ static void pc_ap500_init(MachineState *machine)
     isa_create_simple(ISA_BUS(object_resolve_path_type("", TYPE_ISA_BUS,
                                                        NULL)),
                       "ap500-asic");
+    {
+        Object *phb = object_resolve_path("/machine/i440fx", NULL);
+        MemoryRegion *pci_mem = MEMORY_REGION(
+            object_property_get_link(phb, PCI_HOST_PROP_PCI_MEM,
+                                     &error_abort));
+        MemoryRegion *abort_mr = g_new(MemoryRegion, 1);
+
+        memory_region_init_io(abort_mr, OBJECT(machine),
+                              &ap500_master_abort_ops, NULL,
+                              "ap500-pci-master-abort", 4 * GiB);
+        memory_region_add_subregion_overlap(pci_mem, 0, abort_mr, -1000);
+    }
 }
 
 #define DEFINE_I440FX_MACHINE(major, minor) \
