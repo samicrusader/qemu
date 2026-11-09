@@ -39,5 +39,6 @@ struct PCII440FXState {
  * ID and the registers its firmware depends on. Not a full 440BX.
  */
 #define TYPE_I440BX_PCI_DEVICE "i440BX"
+#define TYPE_I440BX_AGP_BRIDGE "i440bx-agp"
 
 #endif

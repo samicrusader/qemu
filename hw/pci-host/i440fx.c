@@ -28,6 +28,7 @@
 #include "hw/i386/pc.h"
 #include "hw/pci/pci.h"
 #include "hw/pci/pci_host.h"
+#include "hw/pci/pci_bridge.h"
 #include "hw/pci-host/i440fx.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/sysbus.h"
@@ -453,8 +454,56 @@ static const TypeInfo i440bx_info = {
     .class_init    = i440bx_class_init,
 };
 
+/*
+ * 82443BX AGP bridge (00:01.0, 8086:7191 rev 03) for -M ap500: a plain
+ * PCI-to-PCI bridge whose secondary bus (1) carries the AGP card. AGP
+ * itself (GART, sideband) is not modelled.
+ */
+static void i440bx_agp_realize(PCIDevice *d, Error **errp)
+{
+    pci_bridge_initfn(d, TYPE_PCI_BUS);
+}
+
+static const VMStateDescription i440bx_agp_vmstate = {
+    .name = "i440bx-agp",
+    .priority = MIG_PRI_PCI_BUS,
+    .fields = (const VMStateField[]) {
+        VMSTATE_PCI_DEVICE(parent_obj, PCIBridge),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void i440bx_agp_class_init(ObjectClass *klass, const void *data)
+{
+    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    k->vendor_id = PCI_VENDOR_ID_INTEL;
+    k->device_id = 0x7191;
+    k->revision = 0x03;
+    k->realize = i440bx_agp_realize;
+    k->exit = pci_bridge_exitfn;
+    k->config_write = pci_bridge_write_config;
+    dc->vmsd = &i440bx_agp_vmstate;
+    dc->desc = "Intel 82443BX AGP bridge";
+    device_class_set_legacy_reset(dc, pci_bridge_reset);
+    set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
+}
+
+static const TypeInfo i440bx_agp_info = {
+    .name          = TYPE_I440BX_AGP_BRIDGE,
+    .parent        = TYPE_PCI_BRIDGE,
+    .instance_size = sizeof(PCIBridge),
+    .class_init    = i440bx_agp_class_init,
+    .interfaces = (const InterfaceInfo[]) {
+        { INTERFACE_CONVENTIONAL_PCI_DEVICE },
+        { },
+    },
+};
+
 static void i440fx_register_types(void)
 {
+    type_register_static(&i440bx_agp_info);
     type_register_static(&i440fx_info);
     type_register_static(&i440bx_info);
     type_register_static(&i440fx_pcihost_info);

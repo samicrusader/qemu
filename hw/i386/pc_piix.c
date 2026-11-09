@@ -42,6 +42,8 @@
 #include "hw/ide/pci.h"
 #include "hw/core/irq.h"
 #include "system/kvm.h"
+#include "system/system.h"
+#include "monitor/qdev.h"
 #include "hw/i386/kvm/clock.h"
 #include "hw/core/sysbus.h"
 #include "hw/i2c/smbus_eeprom.h"
@@ -478,6 +480,62 @@ static void ap500_set_pci_irq(void *opaque, int line, int level)
     st->piix_set_irq(st->piix_opaque, pirq, pirq_level);
 }
 
+/*
+ * Revision and class codes of the original box (lspci of a real AP500 with
+ * its Tulsa card, ref/ap500.md), applied once every device exists so that
+ * the models stay as they are for other machines. Class matters to the
+ * ROM: it gives no resources to extra VGA-class devices, which is what
+ * QEMU's V2200s claimed to be.
+ */
+static const struct {
+    uint16_t vendor, device;
+    uint8_t revision;
+    uint16_t class_id;          /* 0 = keep */
+} ap500_pci_ids[] = {
+    { 0x8086, 0x7190, 0x03, 0 },        /* 440BX host bridge */
+    { 0x8086, 0x7110, 0x02, 0 },        /* PIIX4 ISA */
+    { 0x8086, 0x7111, 0x01, 0 },        /* PIIX4 IDE */
+    { 0x8086, 0x7112, 0x01, 0 },        /* PIIX4 USB */
+    { 0x8086, 0x7113, 0x02, 0 },        /* PIIX4 ACPI */
+    { 0x1000, 0x000f, 0x04, 0 },        /* Symbios 53C875 */
+    { 0x8086, 0x1229, 0x05, 0 },        /* 82558 */
+    { 0x10b4, 0x0100, 0x05, 0 },        /* STB Tulsa bridge */
+    { 0x10b4, 0x0101, 0x05, 0x0400 },   /* STB Tulsa ATU: multimedia video */
+    { 0x1131, 0x7146, 0x01, 0x0480 },   /* SAA7146: multimedia, other */
+    { 0x1163, 0x2000, 0x06, 0x0480 },   /* V2200: multimedia, other */
+};
+
+static void ap500_fix_ids_dev(PCIBus *bus, PCIDevice *d, void *opaque)
+{
+    uint16_t ven = pci_get_word(d->config + PCI_VENDOR_ID);
+    uint16_t dev = pci_get_word(d->config + PCI_DEVICE_ID);
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(ap500_pci_ids); i++) {
+        if (ap500_pci_ids[i].vendor == ven && ap500_pci_ids[i].device == dev) {
+            d->config[PCI_REVISION_ID] = ap500_pci_ids[i].revision;
+            if (ap500_pci_ids[i].class_id) {
+                pci_config_set_class(d->config, ap500_pci_ids[i].class_id);
+                d->config[PCI_CLASS_PROG] = 0;
+            }
+        }
+    }
+}
+
+static void ap500_fix_ids_bus(PCIBus *bus, void *opaque)
+{
+    pci_for_each_device_under_bus(bus, ap500_fix_ids_dev, NULL);
+}
+
+static void ap500_machine_done(Notifier *n, void *opaque)
+{
+    pci_for_each_bus(ap500_irq.bus, ap500_fix_ids_bus, NULL);
+}
+
+static Notifier ap500_machine_done_notifier = {
+    .notify = ap500_machine_done,
+};
+
 static int ap500_pci_slot_get_pirq(PCIDevice *pci_dev, int pci_intx)
 {
     int slot = PCI_SLOT(pci_dev->devfn);
@@ -620,6 +678,13 @@ static void pc_ap500_init(MachineState *machine)
         ap500_irq.gsi = X86_MACHINE(machine)->gsi;
         pci_bus_irqs(bus, ap500_set_pci_irq, &ap500_irq, AP500_NUM_LINES);
         pci_bus_map_irqs(bus, ap500_pci_slot_get_pirq);
+
+        /* 82443BX AGP bridge at 00:01; its bus is "agp" for -device ...,bus=agp */
+        PCIDevice *agp = pci_new(PCI_DEVFN(1, 0), TYPE_I440BX_AGP_BRIDGE);
+        qdev_set_id(DEVICE(agp), g_strdup("agp"), &error_fatal);
+        pci_realize_and_unref(agp, bus, &error_fatal);
+
+        qemu_add_machine_init_done_notifier(&ap500_machine_done_notifier);
     }
 
     isa_create_simple(ISA_BUS(object_resolve_path_type("", TYPE_ISA_BUS,
