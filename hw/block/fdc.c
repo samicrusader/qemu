@@ -2221,6 +2221,19 @@ static const FDCtrlCommand handlers[] = {
 /* Associate command to an index in the 'handlers' array */
 static uint8_t command_to_handler[256];
 
+static void fdctrl_handle_cmd01(FDCtrl *fdctrl, int direction)
+{
+    memcpy(fdctrl->cmd01_params, &fdctrl->fifo[1],
+           sizeof(fdctrl->cmd01_params));
+    /* No result back */
+    fdctrl_to_command_phase(fdctrl);
+}
+
+static const FDCtrlCommand cmd01_handler = {
+    0x01, 0xff, "COMMAND 01h (x-cmd01)", 4, fdctrl_handle_cmd01
+};
+
+
 static const FDCtrlCommand *get_command(uint8_t cmd)
 {
     int idx;
@@ -2228,6 +2241,14 @@ static const FDCtrlCommand *get_command(uint8_t cmd)
     idx = command_to_handler[cmd];
     FLOPPY_DPRINTF("%s command\n", handlers[idx].name);
     return &handlers[idx];
+}
+
+static const FDCtrlCommand *fdctrl_get_command(FDCtrl *fdctrl, uint8_t cmd)
+{
+    if (fdctrl->cmd01 && cmd == cmd01_handler.value) {
+        return &cmd01_handler;
+    }
+    return get_command(cmd);
 }
 
 static void fdctrl_write_data(FDCtrl *fdctrl, uint32_t value)
@@ -2296,7 +2317,7 @@ static void fdctrl_write_data(FDCtrl *fdctrl, uint32_t value)
         if (pos == 0) {
             /* The first byte specifies the command. Now we start reading
              * as many parameters as this command requires. */
-            cmd = get_command(value);
+            cmd = fdctrl_get_command(fdctrl, value);
             fdctrl->data_len = cmd->parameters + 1;
             if (cmd->parameters) {
                 fdctrl->msr |= FD_MSR_RQM;
@@ -2313,7 +2334,7 @@ static void fdctrl_write_data(FDCtrl *fdctrl, uint32_t value)
                 break;
             }
 
-            cmd = get_command(fdctrl->fifo[0]);
+            cmd = fdctrl_get_command(fdctrl, fdctrl->fifo[0]);
             FLOPPY_DPRINTF("Calling handler for '%s'\n", cmd->name);
             cmd->handler(fdctrl, cmd->direction);
         }

@@ -137,6 +137,15 @@ struct FDCtrl {
     /* Timers state */
     uint8_t timer0;
     uint8_t timer1;
+    /*
+     * x-cmd01: accept command 01h with four parameter bytes and no result
+     * phase instead of rejecting it as invalid. The Compaq AP500 ROM sends
+     * 01h 00h 00h 00h 00h during its boot-path floppy setup and then waits
+     * for DIO to clear; with the stock invalid-command result it waits
+     * forever. Parameters are stored, not acted on.
+     */
+    bool cmd01;
+    uint8_t cmd01_params[4];
 };
 
 extern const FDFormat fd_formats[];
