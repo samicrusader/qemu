@@ -3642,6 +3642,18 @@ static void stb_v2200_reset_hold(Object *obj, ResetType type)
      * state, and belong here.
      */
     s->pend_head = s->pend_tail = 0;
+    /*
+     * Section 205: a PCI reset blanks the card's output.  The LLE scan-out
+     * snapshot (s->disp) is not vram, so it survived the memset below and
+     * the compositor kept reading it: a rebooting guest left the last guide
+     * frame on tulsa-rgb right through the OS loader.  Drop the snapshot
+     * and force the next refresh to recompose everything from the cleared
+     * memory.
+     */
+    qatomic_set(&s->disp_valid, 0);
+    qatomic_set(&s->lle_dirty_rows, 0);
+    s->lle_snap_base = s->lle_snap_pitch = 0;
+    s->shown_base = UINT32_MAX;
     memset(s->prof, 0, sizeof(s->prof));
     s->prof_window = 0;
     if (s->vram) {
