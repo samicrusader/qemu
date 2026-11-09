@@ -357,6 +357,7 @@ static void elcr_ioport_write(void *opaque, hwaddr addr,
                               uint64_t val, unsigned size)
 {
     PICCommonState *s = opaque;
+    trace_pic_elcr_write(s->master, val);
     s->elcr = val & s->elcr_mask;
 }
 

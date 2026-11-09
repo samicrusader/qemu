@@ -6,6 +6,7 @@ pic_set_irq(bool master, int irq, int level) "master %d irq %d level %d"
 pic_interrupt(int irq, int intno) "irq %d intno %d"
 pic_ioport_write(bool master, uint64_t addr, uint64_t val) "master %d addr 0x%"PRIx64" val 0x%"PRIx64
 pic_ioport_read(bool master, uint64_t addr, int val) "master %d addr 0x%"PRIx64" val 0x%x"
+pic_elcr_write(bool master, uint64_t val) "master %d val 0x%"PRIx64
 
 # apic_common.c
 cpu_set_apic_base(uint64_t val) "0x%016"PRIx64
