@@ -34,4 +34,10 @@ struct PCII440FXState {
 
 #define TYPE_IGD_PASSTHROUGH_I440FX_PCI_DEVICE "igd-passthrough-i440FX"
 
+/*
+ * 82443BX host bridge (AP500 machine): the i440FX model with the BX's device
+ * ID and the registers its firmware depends on. Not a full 440BX.
+ */
+#define TYPE_I440BX_PCI_DEVICE "i440BX"
+
 #endif

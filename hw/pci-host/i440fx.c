@@ -412,9 +412,51 @@ static const TypeInfo i440fx_pcihost_info = {
     .class_init    = i440fx_pcihost_class_init,
 };
 
+/*
+ * 82443BX (ap500 machine). Same PAM (59h-5Fh) and SMRAM (72h) layout as the
+ * FX, so it inherits all of the i440FX model and changes only:
+ *  - device ID 8086:7190;
+ *  - ERRSTS (91h-92h): error status, write-1-to-clear, reads 0 because the
+ *    model never raises ECC/parity errors. The AP500 ROM writes 11h to clear
+ *    it after its first RAM test and fails POST (code 47) if it reads back
+ *    nonzero (PrevueWork TULSA.md 210).
+ * Revision is left at the FX's 02h until a real BX unit's value is known.
+ */
+#define PCI_DEVICE_ID_INTEL_82443BX_0 0x7190
+#define I440BX_ERRSTS 0x91
+
+static void i440bx_realize(PCIDevice *dev, Error **errp)
+{
+    int i;
+
+    i440fx_realize(dev, errp);
+    for (i = I440BX_ERRSTS; i < I440BX_ERRSTS + 2; i++) {
+        dev->config[i] = 0;
+        dev->wmask[i] = 0;
+        dev->w1cmask[i] = 0xff;
+    }
+}
+
+static void i440bx_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+
+    k->realize = i440bx_realize;
+    k->device_id = PCI_DEVICE_ID_INTEL_82443BX_0;
+    dc->desc = "Host bridge (82443BX)";
+}
+
+static const TypeInfo i440bx_info = {
+    .name          = TYPE_I440BX_PCI_DEVICE,
+    .parent        = TYPE_I440FX_PCI_DEVICE,
+    .class_init    = i440bx_class_init,
+};
+
 static void i440fx_register_types(void)
 {
     type_register_static(&i440fx_info);
+    type_register_static(&i440bx_info);
     type_register_static(&i440fx_pcihost_info);
 }
 

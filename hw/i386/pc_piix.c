@@ -99,7 +99,9 @@ static void piix_intx_routing_notifier_xen(PCIDevice *dev)
 }
 
 /* PC hardware initialisation */
-static void pc_init1(MachineState *machine, const char *pci_type)
+static void pc_init1(MachineState *machine, const char *pci_type,
+                     int south_bridge_devfn,
+                     const uint8_t *spd, int spd_size)
 {
     PCMachineState *pcms = PC_MACHINE(machine);
     PCMachineClass *pcmc = PC_MACHINE_GET_CLASS(pcms);
@@ -236,7 +238,7 @@ static void pc_init1(MachineState *machine, const char *pci_type)
 
     gsi_state = pc_gsi_create(&x86ms->gsi, true);
 
-    pci_dev = pci_new_multifunction(-1, pcms->south_bridge);
+    pci_dev = pci_new_multifunction(south_bridge_devfn, pcms->south_bridge);
     object_property_set_bool(OBJECT(pci_dev), "has-usb",
                              machine_usb(machine), &error_abort);
     object_property_set_bool(OBJECT(pci_dev), "has-acpi",
@@ -303,8 +305,8 @@ static void pc_init1(MachineState *machine, const char *pci_type)
 
         qdev_connect_gpio_out_named(DEVICE(piix4_pm), "smi-irq", 0, smi_irq);
         pcms->smbus = I2C_BUS(qdev_get_child_bus(DEVICE(piix4_pm), "i2c"));
-        /* TODO: Populate SPD eeprom data.  */
-        smbus_eeprom_init(pcms->smbus, 8, NULL, 0);
+        /* TODO: Populate SPD eeprom data (done for the ap500 machine).  */
+        smbus_eeprom_init(pcms->smbus, 8, spd, spd_size);
 
         object_property_set_link(OBJECT(machine), PC_MACHINE_ACPI_DEVICE_PROP,
                                  piix4_pm, &error_abort);
@@ -376,7 +378,7 @@ static void pc_xen_hvm_init(MachineState *machine)
 
     pc_init1(machine, xen_igd_gfx_pt_enabled()
                       ? TYPE_IGD_PASSTHROUGH_I440FX_PCI_DEVICE
-                      : TYPE_I440FX_PCI_DEVICE);
+                      : TYPE_I440FX_PCI_DEVICE, -1, NULL, 0);
 
     xen_igd_reserve_slot(pcms->pcibus);
     pci_create_simple(pcms->pcibus, -1, "xen-platform");
@@ -385,7 +387,105 @@ static void pc_xen_hvm_init(MachineState *machine)
 
 static void pc_i440fx_init(MachineState *machine)
 {
-    pc_init1(machine, TYPE_I440FX_PCI_DEVICE);
+    pc_init1(machine, TYPE_I440FX_PCI_DEVICE, -1, NULL, 0);
+}
+
+/*
+ * Compaq Professional Workstation AP500 ("LAREDO"): the board the Hollywood
+ * unit runs on, for booting its own System ROM instead of SeaBIOS.
+ * The ROM addresses the PIIX4 at device 20 (00:14.0-.3), as on the real board.
+ * Board-specific hardware (440BX, Super I/O, SPD, IRQ wiring) is added here
+ * step by step; see PrevueWork hollywood_work/ref/ap500.md.
+ */
+#define AP500_SOUTH_BRIDGE_DEVFN PCI_DEVFN(20, 0)
+#define AP500_SPD_SIZE 256 /* SMBUS_EEPROM_SIZE, private to smbus_eeprom.c */
+
+/*
+ * SPD for the DIMM slots (SMBus 0x50-0x53; the ROM reads byte 5 of each).
+ * The AP500 takes 100 MHz registered ECC SDRAM DIMMs of 64/128/256 MB
+ * (QuickSpecs 1999). This is a synthesised JEDEC SDR SPD for such a module,
+ * not a dump of a Compaq part: x8 SDRAMs, 4 internal banks, 4096 rows,
+ * 128 MB per module row (512 cols = 64 MB), 72-bit wide, PC100 timings.
+ */
+static void ap500_spd_fill(uint8_t *spd, unsigned module_mb)
+{
+    unsigned cols = module_mb == 64 ? 9 : 10;
+    unsigned rows = module_mb == 256 ? 2 : 1;
+    unsigned row_mb = module_mb / rows;
+    int i;
+    uint8_t sum = 0;
+
+    memset(spd, 0, AP500_SPD_SIZE);
+    spd[0] = 128;           /* bytes written by the module maker */
+    spd[1] = 8;             /* log2 EEPROM size: 256 */
+    spd[2] = SDR;           /* memory type: SDRAM */
+    spd[3] = 12;            /* row address bits */
+    spd[4] = cols;          /* column address bits */
+    spd[5] = rows;          /* module rows (physical banks) */
+    spd[6] = 72;            /* data width (with ECC) */
+    spd[7] = 0;
+    spd[8] = 0x01;          /* interface: LVTTL */
+    spd[9] = 0xa0;          /* tCK at max CL: 10 ns */
+    spd[10] = 0x60;         /* tAC: 6 ns */
+    spd[11] = 0x02;         /* configuration: ECC */
+    spd[12] = 0x80;         /* refresh: 15.625 us, self refresh */
+    spd[13] = 8;            /* primary SDRAM width */
+    spd[14] = 8;            /* ECC SDRAM width */
+    spd[15] = 0x01;         /* tCCD: 1 clock */
+    spd[16] = 0x8f;         /* burst lengths 1,2,4,8,page */
+    spd[17] = 4;            /* internal banks */
+    spd[18] = 0x06;         /* CAS latencies 2,3 */
+    spd[19] = 0x01;         /* CS latency 0 */
+    spd[20] = 0x01;         /* WE latency 0 */
+    spd[21] = 0x1f;         /* registered address/control, PLL */
+    spd[22] = 0x0e;         /* device attributes */
+    spd[23] = 0xa0;         /* tCK at CL-1 */
+    spd[24] = 0x60;         /* tAC at CL-1 */
+    spd[27] = 20;           /* tRP ns */
+    spd[28] = 15;           /* tRRD ns */
+    spd[29] = 20;           /* tRCD ns */
+    spd[30] = 50;           /* tRAS ns */
+    spd[31] = row_mb / 4;   /* density per row: bit n = 4 MB << n */
+    spd[32] = 0x20;         /* address/command setup */
+    spd[33] = 0x10;         /* address/command hold */
+    spd[34] = 0x20;         /* data setup */
+    spd[35] = 0x10;         /* data hold */
+    spd[62] = 0x12;         /* SPD revision 1.2 */
+    for (i = 0; i < 63; i++) {
+        sum += spd[i];
+    }
+    spd[63] = sum;
+    spd[126] = 0x64;        /* Intel spec frequency: 100 MHz */
+    spd[127] = 0x85;        /* Intel spec: CL2/CL3, clock 0-3, ... */
+}
+
+static void pc_ap500_init(MachineState *machine)
+{
+    uint8_t spd[4 * AP500_SPD_SIZE];
+    unsigned mb = machine->ram_size / MiB;
+    unsigned module_mb, nmod, i;
+
+    if (machine->ram_size % MiB) {
+        error_report("ap500: -m must be a whole number of MB");
+        exit(1);
+    }
+    if (mb == 64 || mb == 128) {
+        module_mb = mb;
+        nmod = 1;
+    } else if (mb % 256 == 0 && mb >= 256 && mb <= 1024) {
+        module_mb = 256;
+        nmod = mb / 256;
+    } else {
+        error_report("ap500: -m must be 64, 128 or 256..1024 in 256 MB steps "
+                     "(registered ECC DIMMs of 64/128/256 MB, 4 slots)");
+        exit(1);
+    }
+    memset(spd, 0, sizeof(spd));
+    for (i = 0; i < nmod; i++) {
+        ap500_spd_fill(spd + i * AP500_SPD_SIZE, module_mb);
+    }
+    pc_init1(machine, TYPE_I440BX_PCI_DEVICE, AP500_SOUTH_BRIDGE_DEVFN,
+             spd, nmod * AP500_SPD_SIZE);
 }
 
 #define DEFINE_I440FX_MACHINE(major, minor) \
@@ -656,6 +756,20 @@ static void pc_i440fx_machine_4_1_options(MachineClass *m)
 }
 
 DEFINE_I440FX_MACHINE(4, 1);
+
+static void pc_ap500_machine_options(MachineClass *m)
+{
+    PCMachineClass *pcmc = PC_MACHINE_CLASS(m);
+
+    pc_i440fx_machine_options(m);
+    pcmc->default_south_bridge = TYPE_PIIX4_PCI_DEVICE;
+    m->family = "pc_ap500";
+    m->desc = "Compaq Professional Workstation AP500 (440BX + PIIX4, 1998)";
+    m->default_machine_opts = NULL;
+    m->default_cpu_type = X86_CPU_TYPE_NAME("pentium2");
+}
+
+DEFINE_PC_MACHINE(ap500, "ap500", pc_ap500_init, pc_ap500_machine_options);
 
 #ifdef CONFIG_XEN
 static void xenfv_machine_4_2_options(MachineClass *m)
