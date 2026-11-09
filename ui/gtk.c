@@ -2967,10 +2967,51 @@ static void gd_menu_media_eject(GtkMenuItem *item, void *opaque)
     }
 }
 
+typedef struct GdMediaReply {
+    GtkNativeDialog *native;
+    int response;
+    GtkDisplayState *s;
+} GdMediaReply;
+
+static void gd_media_chooser_finish(GtkNativeDialog *native, int response,
+                                    GtkDisplayState *s);
+
+static void gd_media_chooser_bh(void *opaque)
+{
+    GdMediaReply *r = opaque;
+
+    gd_media_chooser_finish(r->native, r->response, r->s);
+    g_free(r);
+}
+
+/*
+ * On Windows GtkFileChooserNative runs the system dialog on a thread of its
+ * own and reports back with g_main_context_invoke(NULL, ...).  That runs the
+ * callback right there, on the dialog's thread, whenever the default context
+ * is free to acquire - and QEMU only holds it while it dispatches, so most of
+ * the time it is.  The "response" signal then arrives on a thread without
+ * the BQL and blk_by_name() aborts (TULSA section 206: the guest died dirty).
+ * Hand anything that is not on the main loop back to it.
+ */
 static void gd_media_chooser_response(GtkNativeDialog *native, int response,
                                       void *opaque)
 {
-    GtkDisplayState *s = opaque;
+    GdMediaReply *r;
+
+    if (bql_locked()) {
+        gd_media_chooser_finish(native, response, opaque);
+        return;
+    }
+    r = g_new0(GdMediaReply, 1);
+    r->native = native;
+    r->response = response;
+    r->s = opaque;
+    aio_bh_schedule_oneshot(qemu_get_aio_context(), gd_media_chooser_bh, r);
+}
+
+static void gd_media_chooser_finish(GtkNativeDialog *native, int response,
+                                    GtkDisplayState *s)
+{
     GdMedia *m = g_object_get_data(G_OBJECT(native), "gd-media");
     Error *err = NULL;
     char *filename;
