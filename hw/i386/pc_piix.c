@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/pci/pci_bus.h"
 #include CONFIG_DEVICES
 
 #include "qemu/units.h"
@@ -419,11 +420,77 @@ static const struct {
     { 20, { 0, 1, 2, 3 } },   /* PIIX4 */
 };
 
+/*
+ * PCI interrupt lines on the -M ap500 bus. 0..3 are the PIRQA..D links;
+ * on the real board they also reach I/O APIC pins 16..19. The embedded
+ * devices have a dedicated I/O APIC pin as well as a PIRQ link (the ROM's
+ * MP table: NIC pin 20, SCSI pin 21, AGP INTA/INTB pins 22/23), so each
+ * gets its own line here that drives both.
+ */
+enum {
+    AP500_LINE_SCSI = 4,    /* 00:0b INTx -> PIRQA + I/O APIC 21 */
+    AP500_LINE_NIC,         /* 00:0c INTx -> PIRQB + I/O APIC 20 */
+    AP500_LINE_AGP_A,       /* 00:01 INTA/C -> PIRQC + I/O APIC 22 */
+    AP500_LINE_AGP_B,       /* 00:01 INTB/D -> PIRQA + I/O APIC 23 */
+    AP500_NUM_LINES,
+};
+
+static const struct {
+    uint8_t pirq;
+    uint8_t gsi;
+} ap500_direct_lines[AP500_NUM_LINES - 4] = {
+    [AP500_LINE_SCSI - 4]  = { 0, 21 },
+    [AP500_LINE_NIC - 4]   = { 1, 20 },
+    [AP500_LINE_AGP_A - 4] = { 2, 22 },
+    [AP500_LINE_AGP_B - 4] = { 0, 23 },
+};
+
+typedef struct AP500IrqState {
+    PCIBus *bus;
+    pci_set_irq_fn piix_set_irq;    /* the PIIX's PIRQ handler */
+    void *piix_opaque;
+    qemu_irq *gsi;
+} AP500IrqState;
+
+static AP500IrqState ap500_irq;
+
+static void ap500_set_pci_irq(void *opaque, int line, int level)
+{
+    AP500IrqState *st = opaque;
+    int pirq, i, pirq_level, slot_level;
+
+    if (line >= 4) {
+        qemu_set_irq(st->gsi[ap500_direct_lines[line - 4].gsi], level);
+        pirq = ap500_direct_lines[line - 4].pirq;
+    } else {
+        pirq = line;
+    }
+    /* I/O APIC 16..19: devices wired to the PIRQ link itself */
+    slot_level = pci_bus_get_irq_level(st->bus, pirq);
+    qemu_set_irq(st->gsi[16 + pirq], slot_level);
+    /* PIC path through the PIIX router: everything on that link */
+    pirq_level = slot_level;
+    for (i = 4; i < AP500_NUM_LINES; i++) {
+        if (ap500_direct_lines[i - 4].pirq == pirq) {
+            pirq_level |= pci_bus_get_irq_level(st->bus, i);
+        }
+    }
+    st->piix_set_irq(st->piix_opaque, pirq, pirq_level);
+}
+
 static int ap500_pci_slot_get_pirq(PCIDevice *pci_dev, int pci_intx)
 {
     int slot = PCI_SLOT(pci_dev->devfn);
     size_t i;
 
+    switch (slot) {
+    case 11:
+        return AP500_LINE_SCSI;
+    case 12:
+        return AP500_LINE_NIC;
+    case 1:
+        return (pci_intx & 1) ? AP500_LINE_AGP_B : AP500_LINE_AGP_A;
+    }
     for (i = 0; i < ARRAY_SIZE(ap500_pirq_table); i++) {
         if (ap500_pirq_table[i].slot == slot) {
             return ap500_pirq_table[i].link[pci_intx & 3];
@@ -544,7 +611,16 @@ static void pc_ap500_init(MachineState *machine)
     }
     pc_init1(machine, TYPE_I440BX_PCI_DEVICE, AP500_SOUTH_BRIDGE_DEVFN,
              spd, nmod * AP500_SPD_SIZE);
-    pci_bus_map_irqs(PC_MACHINE(machine)->pcibus, ap500_pci_slot_get_pirq);
+    {
+        PCIBus *bus = PC_MACHINE(machine)->pcibus;
+
+        ap500_irq.bus = bus;
+        ap500_irq.piix_set_irq = bus->set_irq;
+        ap500_irq.piix_opaque = bus->irq_opaque;
+        ap500_irq.gsi = X86_MACHINE(machine)->gsi;
+        pci_bus_irqs(bus, ap500_set_pci_irq, &ap500_irq, AP500_NUM_LINES);
+        pci_bus_map_irqs(bus, ap500_pci_slot_get_pirq);
+    }
 
     isa_create_simple(ISA_BUS(object_resolve_path_type("", TYPE_ISA_BUS,
                                                        NULL)),
