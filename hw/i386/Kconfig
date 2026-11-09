@@ -82,6 +82,8 @@ config I440FX
     select PC_PCI
     select PC_ACPI
     select PCI_I440FX
+    select BITBANG_I2C  # ap500 system ASIC
+    select AT24C        # ap500 serial-number/config EEPROM
     select PIIX
     select DIMM
     select SP_MEM

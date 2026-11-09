@@ -23,6 +23,8 @@
 #include "migration/vmstate.h"
 #include "qom/object.h"
 #include "trace.h"
+#include "hw/i2c/bitbang_i2c.h"
+#include "hw/nvram/eeprom_at24c.h"
 
 #define TYPE_AP500_SIO "ap500-sio"
 OBJECT_DECLARE_SIMPLE_TYPE(AP500SioState, AP500_SIO)
@@ -134,9 +136,194 @@ static const TypeInfo ap500_sio_info = {
     .class_init    = ap500_sio_class_init,
 };
 
+/*
+ * ap500-asic: the Compaq system ASIC index/data pair at 0xC50/0xC51.
+ * Register 12h is a bit-banged I2C port (ROM E000:E453 mask table, E000:E4D4..
+ * E000:E66F routines): bit 7 SCL out, bit 6 SDA out, bit 5 SCL in, bit 4 SDA
+ * in. On it the ROM addresses a 24C-style EEPROM at A0h with two address
+ * bytes and checks addresses against 2000h, i.e. 8 KiB; that is modelled as
+ * an at24c-eeprom (blank, not persisted yet). Every other index is plain
+ * storage that powers on as FFh, what an unbacked port read returned before
+ * this model existed. None of their meanings is known.
+ */
+#define TYPE_AP500_ASIC "ap500-asic"
+OBJECT_DECLARE_SIMPLE_TYPE(AP500AsicState, AP500_ASIC)
+
+#define AP500_ASIC_BASE     0xc50
+#define AP500_ASIC_I2C      0x12
+#define AP500_ASIC_SCL_OUT  0x80
+#define AP500_ASIC_SDA_OUT  0x40
+#define AP500_ASIC_SCL_IN   0x20
+#define AP500_ASIC_SDA_IN   0x10
+#define AP500_EEPROM_ADDR   0x50
+#define AP500_EEPROM_SIZE   8192
+
+struct AP500AsicState {
+    ISADevice parent_obj;
+
+    MemoryRegion io;
+    uint8_t index;
+    uint8_t reg[256];
+    I2CBus *bus;
+    bitbang_i2c_interface bitbang;
+    int sda_in;
+};
+
+static uint64_t ap500_asic_read(void *opaque, hwaddr addr, unsigned size)
+{
+    AP500AsicState *s = opaque;
+    uint8_t val;
+
+    if (addr == 0) {
+        return s->index;
+    }
+    val = s->reg[s->index];
+    if (s->index == AP500_ASIC_I2C) {
+        val &= ~(AP500_ASIC_SCL_IN | AP500_ASIC_SDA_IN);
+        if (val & AP500_ASIC_SCL_OUT) {
+            val |= AP500_ASIC_SCL_IN;
+        }
+        if ((val & AP500_ASIC_SDA_OUT) && s->sda_in) {
+            val |= AP500_ASIC_SDA_IN;
+        }
+    } else {
+        trace_ap500_asic_read(s->index, val);
+    }
+    return val;
+}
+
+static void ap500_asic_write(void *opaque, hwaddr addr, uint64_t val,
+                             unsigned size)
+{
+    AP500AsicState *s = opaque;
+
+    if (addr == 0) {
+        s->index = val;
+        return;
+    }
+    s->reg[s->index] = val;
+    if (s->index == AP500_ASIC_I2C) {
+        bitbang_i2c_set(&s->bitbang, BITBANG_I2C_SCL,
+                        !!(val & AP500_ASIC_SCL_OUT));
+        s->sda_in = bitbang_i2c_set(&s->bitbang, BITBANG_I2C_SDA,
+                                    !!(val & AP500_ASIC_SDA_OUT));
+    } else {
+        trace_ap500_asic_write(s->index, val);
+    }
+}
+
+static const MemoryRegionOps ap500_asic_ops = {
+    .read = ap500_asic_read,
+    .write = ap500_asic_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = {
+        .min_access_size = 1,
+        .max_access_size = 1,
+    },
+};
+
+static void ap500_asic_reset(DeviceState *d)
+{
+    AP500AsicState *s = AP500_ASIC(d);
+
+    s->index = 0;
+    memset(s->reg, 0xff, sizeof(s->reg));
+    s->sda_in = 1;
+}
+
+static void ap500_asic_realize(DeviceState *dev, Error **errp)
+{
+    AP500AsicState *s = AP500_ASIC(dev);
+
+    memory_region_init_io(&s->io, OBJECT(s), &ap500_asic_ops, s,
+                          "ap500-asic", 2);
+    isa_register_ioport(ISA_DEVICE(dev), &s->io, AP500_ASIC_BASE);
+    s->bus = i2c_init_bus(dev, "i2c");
+    bitbang_i2c_init(&s->bitbang, s->bus);
+    at24c_eeprom_init(s->bus, AP500_EEPROM_ADDR, AP500_EEPROM_SIZE);
+}
+
+static void ap500_asic_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->realize = ap500_asic_realize;
+    dc->desc = "Compaq AP500 system ASIC (0xC50) with I2C EEPROM";
+    device_class_set_legacy_reset(dc, ap500_asic_reset);
+}
+
+static const TypeInfo ap500_asic_info = {
+    .name          = TYPE_AP500_ASIC,
+    .parent        = TYPE_ISA_DEVICE,
+    .instance_size = sizeof(AP500AsicState),
+    .class_init    = ap500_asic_class_init,
+};
+
+/*
+ * ap500-ioprobe: a debugging instrument, not hardware. Covers the whole ISA
+ * I/O space at a priority below every real device, so it sees exactly the
+ * accesses that would otherwise go unassigned; it traces them and behaves
+ * like unassigned I/O (reads all-ones, writes dropped).
+ *   -device ap500-ioprobe -trace enable=ap500_ioprobe_*
+ */
+#define TYPE_AP500_IOPROBE "ap500-ioprobe"
+OBJECT_DECLARE_SIMPLE_TYPE(AP500IoProbeState, AP500_IOPROBE)
+
+struct AP500IoProbeState {
+    ISADevice parent_obj;
+    MemoryRegion io;
+};
+
+static uint64_t ap500_ioprobe_read(void *opaque, hwaddr addr, unsigned size)
+{
+    trace_ap500_ioprobe_read(addr, size);
+    return ~0ULL;
+}
+
+static void ap500_ioprobe_write(void *opaque, hwaddr addr, uint64_t val,
+                                unsigned size)
+{
+    trace_ap500_ioprobe_write(addr, size, val);
+}
+
+static const MemoryRegionOps ap500_ioprobe_ops = {
+    .read = ap500_ioprobe_read,
+    .write = ap500_ioprobe_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
+static void ap500_ioprobe_realize(DeviceState *dev, Error **errp)
+{
+    AP500IoProbeState *s = AP500_IOPROBE(dev);
+
+    memory_region_init_io(&s->io, OBJECT(s), &ap500_ioprobe_ops, s,
+                          "ap500-ioprobe", 0x10000);
+    memory_region_add_subregion_overlap(isa_address_space_io(ISA_DEVICE(dev)),
+                                        0, &s->io, -1000);
+}
+
+static void ap500_ioprobe_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->realize = ap500_ioprobe_realize;
+    dc->desc = "Trace otherwise-unassigned ISA I/O accesses (debug)";
+}
+
+static const TypeInfo ap500_ioprobe_info = {
+    .name          = TYPE_AP500_IOPROBE,
+    .parent        = TYPE_ISA_DEVICE,
+    .instance_size = sizeof(AP500IoProbeState),
+    .class_init    = ap500_ioprobe_class_init,
+};
+
 static void ap500_sio_register_types(void)
 {
     type_register_static(&ap500_sio_info);
+    type_register_static(&ap500_ioprobe_info);
+    type_register_static(&ap500_asic_info);
 }
 
 type_init(ap500_sio_register_types)

@@ -491,6 +491,9 @@ static void pc_ap500_init(MachineState *machine)
     isa_create_simple(ISA_BUS(object_resolve_path_type("", TYPE_ISA_BUS,
                                                        NULL)),
                       "ap500-sio");
+    isa_create_simple(ISA_BUS(object_resolve_path_type("", TYPE_ISA_BUS,
+                                                       NULL)),
+                      "ap500-asic");
 }
 
 #define DEFINE_I440FX_MACHINE(major, minor) \
@@ -768,6 +771,7 @@ static void pc_ap500_machine_options(MachineClass *m)
 
     static GlobalProperty ap500_props[] = {
         { TYPE_PIIX4_PM, "x-glb-regs", "on" },
+        { TYPE_ISA_FDC, "x-cmd01", "on" },
     };
 
     pc_i440fx_machine_options(m);
