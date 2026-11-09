@@ -245,6 +245,12 @@ struct LSIState {
      */
     bool honor_disc_priv;
     bool disc_priv;
+    /*
+     * The 53C875 has no ISTAT1/MBOX0/MBOX1 (896/895A additions); 15h-17h are
+     * reserved. The AP500 F10 INSPECT storage probe reads ISTAT as a dword
+     * and spins until bytes 1-3 read FFh, so the 875 identity reads them so.
+     */
+    bool no_istat1;
     /* The tag is a combination of the device ID and the SCSI tag.  */
     uint32_t select_tag;
     int command_complete;
@@ -1742,13 +1748,13 @@ static uint8_t lsi_reg_readb(LSIState *s, int offset)
         ret = s->istat0;
         break;
     case 0x15: /* ISTAT1 */
-        ret = s->istat1;
+        ret = s->no_istat1 ? 0xff : s->istat1;
         break;
     case 0x16: /* MBOX0 */
-        ret = s->mbox0;
+        ret = s->no_istat1 ? 0xff : s->mbox0;
         break;
     case 0x17: /* MBOX1 */
-        ret = s->mbox1;
+        ret = s->no_istat1 ? 0xff : s->mbox1;
         break;
     case 0x18: /* CTEST0 */
         ret = 0xff;
@@ -2476,9 +2482,17 @@ static void lsi53c875_class_init(ObjectClass *klass, const void *data)
     k->device_id = PCI_DEVICE_ID_LSI_53C875;
 }
 
+static void lsi53c875_instance_init(Object *obj)
+{
+    LSIState *s = LSI53C895A(obj);
+
+    s->no_istat1 = true;
+}
+
 static const TypeInfo lsi53c875_info = {
     .name          = TYPE_LSI53C875,
     .parent        = TYPE_LSI53C895A,
+    .instance_init = lsi53c875_instance_init,
     .class_init    = lsi53c875_class_init,
 };
 
