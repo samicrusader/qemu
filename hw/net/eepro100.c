@@ -1381,9 +1381,12 @@ static void eepro100_write_mdi(EEPRO100State *s)
             }
             data = s->mdimem[reg];
         }
-        /* Emulation takes no time to finish MDI transaction.
-         * Set MDI bit in SCB status register. */
-        s->mem[SCBAck] |= 0x08;
+        /* Emulation takes no time to finish MDI transaction: set Ready.
+         * The MDI bit in the SCB stat/ack byte is only set when the cycle
+         * asked for an interrupt (IE, bit 29). Setting it unconditionally
+         * left it pending forever under drivers that poll the PHY without
+         * IE and ack only F2h (N100NT): every later interrupt re-raised the
+         * level-triggered line with no claimable cause - an ISR storm. */
         val |= BIT(28);
         if (raiseint) {
             eepro100_mdi_interrupt(s);
