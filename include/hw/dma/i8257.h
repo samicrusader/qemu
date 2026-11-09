@@ -43,6 +43,15 @@ struct I8257State {
     int running;
     PortioList portio_page;
     PortioList portio_pageh;
+    /*
+     * x-page-latch: the 8 page-register addresses no channel uses (base+0,
+     * +4..+6) are plain read/write latches on real chipsets; diagnostics
+     * pattern-test all 16 (Compaq 103-07). Not migrated.
+     */
+    bool page_latch;
+    uint8_t spare_page[8];
+    MemoryRegion spare_io0;
+    MemoryRegion spare_io4;
 };
 
 void i8257_dma_init(Object *parent, ISABus *bus, bool high_page_enable);

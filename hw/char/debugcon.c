@@ -42,6 +42,9 @@ typedef struct DebugconState {
     MemoryRegion io;
     CharFrontend chr;
     uint32_t readback;
+    /* x-latch: reads return the last byte written (a page-register port) */
+    bool latch;
+    uint8_t last;
 } DebugconState;
 
 struct ISADebugconState {
@@ -56,6 +59,8 @@ static void debugcon_ioport_write(void *opaque, hwaddr addr, uint64_t val,
 {
     DebugconState *s = opaque;
     unsigned char ch = val;
+
+    s->last = val;
 
 #ifdef DEBUG_DEBUGCON
     printf(" [debugcon: write addr=0x%04" HWADDR_PRIx " val=0x%02" PRIx64 "]\n", addr, val);
@@ -75,7 +80,7 @@ static uint64_t debugcon_ioport_read(void *opaque, hwaddr addr, unsigned width)
     printf("debugcon: read addr=0x%04" HWADDR_PRIx "\n", addr);
 #endif
 
-    return s->readback;
+    return s->latch ? s->last : s->readback;
 }
 
 static const MemoryRegionOps debugcon_ops = {
@@ -118,6 +123,7 @@ static const Property debugcon_isa_properties[] = {
     DEFINE_PROP_UINT32("iobase", ISADebugconState, iobase, 0xe9),
     DEFINE_PROP_CHR("chardev",  ISADebugconState, state.chr),
     DEFINE_PROP_UINT32("readback", ISADebugconState, state.readback, 0xe9),
+    DEFINE_PROP_BOOL("x-latch", ISADebugconState, state.latch, false),
 };
 
 static void debugcon_isa_class_initfn(ObjectClass *klass, const void *data)

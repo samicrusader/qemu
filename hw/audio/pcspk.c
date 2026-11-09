@@ -57,6 +57,7 @@ struct PCSpkState {
     unsigned int play_pos;
     uint8_t data_on;
     uint8_t dummy_refresh_clock;
+    uint8_t chk_enables;    /* port 61h bits 2-3 (parity/IOCHK), read back */
 };
 
 static const char *s_spk = "pcspk";
@@ -142,8 +143,8 @@ static uint64_t pcspk_io_read(void *opaque, hwaddr addr,
 
     s->dummy_refresh_clock ^= (1 << 4);
 
-    val = ch.gate | (s->data_on << 1) | s->dummy_refresh_clock |
-       (ch.out << 5);
+    val = ch.gate | (s->data_on << 1) | s->chk_enables |
+          s->dummy_refresh_clock | (ch.out << 5);
 
     trace_pcspk_io_read(s->iobase, val);
 
@@ -159,6 +160,7 @@ static void pcspk_io_write(void *opaque, hwaddr addr, uint64_t val,
     trace_pcspk_io_write(s->iobase, val);
 
     s->data_on = (val >> 1) & 1;
+    s->chk_enables = val & 0x0c;
     pit_set_gate(s->pit, 2, gate);
     if (s->voice) {
         if (gate) /* restart */
