@@ -32,6 +32,7 @@
 #include "hw/i386/apic.h"
 #include "hw/pci-host/i440fx.h"
 #include "hw/southbridge/piix.h"
+#include "hw/acpi/piix4.h"
 #include "hw/display/ramfb.h"
 #include "hw/pci/pci.h"
 #include "hw/pci/pci_ids.h"
@@ -486,6 +487,10 @@ static void pc_ap500_init(MachineState *machine)
     }
     pc_init1(machine, TYPE_I440BX_PCI_DEVICE, AP500_SOUTH_BRIDGE_DEVFN,
              spd, nmod * AP500_SPD_SIZE);
+
+    isa_create_simple(ISA_BUS(object_resolve_path_type("", TYPE_ISA_BUS,
+                                                       NULL)),
+                      "ap500-sio");
 }
 
 #define DEFINE_I440FX_MACHINE(major, minor) \
@@ -761,7 +766,12 @@ static void pc_ap500_machine_options(MachineClass *m)
 {
     PCMachineClass *pcmc = PC_MACHINE_CLASS(m);
 
+    static GlobalProperty ap500_props[] = {
+        { TYPE_PIIX4_PM, "x-glb-regs", "on" },
+    };
+
     pc_i440fx_machine_options(m);
+    compat_props_add(m->compat_props, ap500_props, G_N_ELEMENTS(ap500_props));
     pcmc->default_south_bridge = TYPE_PIIX4_PCI_DEVICE;
     m->family = "pc_ap500";
     m->desc = "Compaq Professional Workstation AP500 (440BX + PIIX4, 1998)";

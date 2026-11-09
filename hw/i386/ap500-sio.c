@@ -1,0 +1,142 @@
+/*
+ * Compaq Professional Workstation AP500: the I/O controller at 0x2E/0x2F.
+ *
+ * The AP500 System ROM (686W5) drives a configuration index/data pair at
+ * 0x2E/0x2F with no entry key, uses index 07h as a logical-device select and
+ * 30h/60h-61h-style per-device registers, and keeps its own state flags in
+ * global register 21h: bit 7 and bit 6 are set by the ROM (E000:C474,
+ * E000:C484) and tested on reset (F000:4A1C) and before every protected-mode
+ * entry (E000:C459) to choose between the ROM copy at E0000 and the flash
+ * alias at FFFE0000.
+ *
+ * The part is not identified yet, so this is a register file only: global
+ * registers 00h-2Fh, per-logical-device registers 30h-FFh, all reading back
+ * what was written and 00h after power-on. No device behind it is modelled
+ * (QEMU's fixed-address serial/parallel/floppy are separate).
+ * See PrevueWork hollywood_work/ref/ap500.md.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "hw/isa/isa.h"
+#include "migration/vmstate.h"
+#include "qom/object.h"
+#include "trace.h"
+
+#define TYPE_AP500_SIO "ap500-sio"
+OBJECT_DECLARE_SIMPLE_TYPE(AP500SioState, AP500_SIO)
+
+#define AP500_SIO_BASE      0x2e
+#define AP500_SIO_GLOBALS   0x30
+#define AP500_SIO_LDN_REG   0x07
+#define AP500_SIO_NLDN      16
+
+struct AP500SioState {
+    ISADevice parent_obj;
+
+    MemoryRegion io;
+    uint8_t index;
+    uint8_t global[AP500_SIO_GLOBALS];
+    uint8_t ldn[AP500_SIO_NLDN][256 - AP500_SIO_GLOBALS];
+};
+
+static uint8_t *ap500_sio_reg(AP500SioState *s)
+{
+    if (s->index < AP500_SIO_GLOBALS) {
+        return &s->global[s->index];
+    }
+    return &s->ldn[s->global[AP500_SIO_LDN_REG] % AP500_SIO_NLDN]
+                  [s->index - AP500_SIO_GLOBALS];
+}
+
+static uint64_t ap500_sio_read(void *opaque, hwaddr addr, unsigned size)
+{
+    AP500SioState *s = opaque;
+    uint8_t val;
+
+    if (addr == 0) {
+        return s->index;
+    }
+    val = *ap500_sio_reg(s);
+    trace_ap500_sio_read(s->global[AP500_SIO_LDN_REG], s->index, val);
+    return val;
+}
+
+static void ap500_sio_write(void *opaque, hwaddr addr, uint64_t val,
+                            unsigned size)
+{
+    AP500SioState *s = opaque;
+
+    if (addr == 0) {
+        s->index = val;
+        return;
+    }
+    trace_ap500_sio_write(s->global[AP500_SIO_LDN_REG], s->index, val);
+    *ap500_sio_reg(s) = val;
+}
+
+static const MemoryRegionOps ap500_sio_ops = {
+    .read = ap500_sio_read,
+    .write = ap500_sio_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = {
+        .min_access_size = 1,
+        .max_access_size = 1,
+    },
+};
+
+static void ap500_sio_reset(DeviceState *d)
+{
+    AP500SioState *s = AP500_SIO(d);
+
+    s->index = 0;
+    memset(s->global, 0, sizeof(s->global));
+    memset(s->ldn, 0, sizeof(s->ldn));
+}
+
+static void ap500_sio_realize(DeviceState *dev, Error **errp)
+{
+    AP500SioState *s = AP500_SIO(dev);
+
+    memory_region_init_io(&s->io, OBJECT(s), &ap500_sio_ops, s,
+                          "ap500-sio", 2);
+    isa_register_ioport(ISA_DEVICE(dev), &s->io, AP500_SIO_BASE);
+}
+
+static const VMStateDescription vmstate_ap500_sio = {
+    .name = TYPE_AP500_SIO,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(index, AP500SioState),
+        VMSTATE_UINT8_ARRAY(global, AP500SioState, AP500_SIO_GLOBALS),
+        VMSTATE_UINT8_2DARRAY(ldn, AP500SioState, AP500_SIO_NLDN,
+                              256 - AP500_SIO_GLOBALS),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static void ap500_sio_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->realize = ap500_sio_realize;
+    dc->vmsd = &vmstate_ap500_sio;
+    dc->desc = "Compaq AP500 I/O controller configuration (0x2E)";
+    device_class_set_legacy_reset(dc, ap500_sio_reset);
+}
+
+static const TypeInfo ap500_sio_info = {
+    .name          = TYPE_AP500_SIO,
+    .parent        = TYPE_ISA_DEVICE,
+    .instance_size = sizeof(AP500SioState),
+    .class_init    = ap500_sio_class_init,
+};
+
+static void ap500_sio_register_types(void)
+{
+    type_register_static(&ap500_sio_info);
+}
+
+type_init(ap500_sio_register_types)
