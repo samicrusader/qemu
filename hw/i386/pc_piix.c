@@ -1015,6 +1015,14 @@ static void pc_ap500_machine_options(MachineClass *m)
         { "ide-hd", "x-abort-dsc", "on" },
         { "lsi53c895a", "x-disc-priv", "on" },
         { "i82558b", "x-rx-flow", "on" },
+        /*
+         * Strap/sensor pages behind GPIREG (ROM E000:7CD3): page 2 = 6Fh
+         * (500 MHz, fan OK bit 1, temperature OK bits 0+2), page 3 = 10h
+         * (AP500, CPU socket 1 empty/terminator: no 212 with -smp 1),
+         * page 5 = 0 (terminator present). Otherwise POST shows 0 MHz,
+         * 1610, 1611, 212 and stops for F1.
+         */
+        { TYPE_PIIX4_PM, "x-gpi-pages", "0x106f0000" },
     };
 
     pc_i440fx_machine_options(m);
