@@ -1015,6 +1015,7 @@ static void pc_ap500_machine_options(MachineClass *m)
         { "ide-hd", "x-abort-dsc", "on" },
         { "lsi53c895a", "x-disc-priv", "on" },
         { "i82558b", "x-rx-flow", "on" },
+        { "i8042", "x-ram-cmds", "on" },
         /*
          * Strap/sensor pages behind GPIREG (ROM E000:7CD3): page 2 = 6Fh
          * (500 MHz, fan OK bit 1, temperature OK bits 0+2), page 3 = 10h
