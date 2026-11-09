@@ -114,8 +114,6 @@ typedef struct tap_win32_overlapped {
     tun_buffer_t* output_queue_back;
 } tap_win32_overlapped_t;
 
-static tap_win32_overlapped_t tap_overlapped;
-
 static tun_buffer_t* get_buffer_from_free_list(tap_win32_overlapped_t* const overlapped)
 {
     tun_buffer_t* buffer = NULL;
@@ -645,12 +643,19 @@ static int tap_win32_open(tap_win32_overlapped_t **phandle,
         return -1;
     }
 
-    tap_win32_overlapped_init(&tap_overlapped, handle);
+    /*
+     * One state block per open adapter. This used to be a single static
+     * shared by every tap netdev, so a second -netdev tap on Windows
+     * re-initialised the first one's buffers and events under its reader
+     * thread and QEMU crashed (0xC0000005) as soon as traffic arrived.
+     */
+    tap_win32_overlapped_t *overlapped = g_new0(tap_win32_overlapped_t, 1);
+    tap_win32_overlapped_init(overlapped, handle);
 
-    *phandle = &tap_overlapped;
+    *phandle = overlapped;
 
     CreateThread(NULL, 0, tap_win32_thread_entry,
-                 (LPVOID)&tap_overlapped, 0, &idThread);
+                 (LPVOID)overlapped, 0, &idThread);
     return 0;
 }
 
