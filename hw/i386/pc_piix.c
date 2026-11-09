@@ -399,6 +399,38 @@ static void pc_i440fx_init(MachineState *machine)
  * step by step; see PrevueWork hollywood_work/ref/ap500.md.
  */
 #define AP500_SOUTH_BRIDGE_DEVFN PCI_DEVFN(20, 0)
+
+/*
+ * INTx wiring from the System ROM's own $PIR table (image 0x51690 and
+ * 0x6de20, identical): PIRQ link per INTA..INTD, 0..3 = PIRQA..PIRQD.
+ * Devices not listed fall back to QEMU's usual swizzle.
+ */
+static const struct {
+    uint8_t slot;
+    uint8_t link[4];
+} ap500_pirq_table[] = {
+    { 1,  { 2, 0, 2, 0 } },   /* AGP bridge (QEMU: the VGA) */
+    { 11, { 0, 0, 0, 0 } },   /* embedded Symbios SCSI */
+    { 12, { 1, 1, 1, 1 } },   /* embedded NIC */
+    { 13, { 1, 2, 3, 0 } },   /* PCI slot 3 */
+    { 14, { 3, 0, 1, 2 } },   /* PCI slot 2 */
+    { 15, { 2, 3, 0, 1 } },   /* PCI slot 1 */
+    { 16, { 0, 1, 2, 3 } },   /* PCI slot 5 */
+    { 20, { 0, 1, 2, 3 } },   /* PIIX4 */
+};
+
+static int ap500_pci_slot_get_pirq(PCIDevice *pci_dev, int pci_intx)
+{
+    int slot = PCI_SLOT(pci_dev->devfn);
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(ap500_pirq_table); i++) {
+        if (ap500_pirq_table[i].slot == slot) {
+            return ap500_pirq_table[i].link[pci_intx & 3];
+        }
+    }
+    return pc_pci_slot_get_pirq(pci_dev, pci_intx);
+}
 #define AP500_SPD_SIZE 256 /* SMBUS_EEPROM_SIZE, private to smbus_eeprom.c */
 
 /*
@@ -512,6 +544,7 @@ static void pc_ap500_init(MachineState *machine)
     }
     pc_init1(machine, TYPE_I440BX_PCI_DEVICE, AP500_SOUTH_BRIDGE_DEVFN,
              spd, nmod * AP500_SPD_SIZE);
+    pci_bus_map_irqs(PC_MACHINE(machine)->pcibus, ap500_pci_slot_get_pirq);
 
     isa_create_simple(ISA_BUS(object_resolve_path_type("", TYPE_ISA_BUS,
                                                        NULL)),
@@ -530,6 +563,21 @@ static void pc_ap500_init(MachineState *machine)
                               &ap500_master_abort_ops, NULL,
                               "ap500-pci-master-abort", 4 * GiB);
         memory_region_add_subregion_overlap(pci_mem, 0, abort_mr, -1000);
+
+        /*
+         * QEMU's "pc.rom" (C0000-DFFFF, zero-filled, priority 1) hides the
+         * unclaimed expansion-ROM space. The AP500 ROM looks for a run of
+         * FFh there before placing an option ROM (its embedded SCSI ROM
+         * included) and deletes the device's entry when it finds none.
+         * Disable it so that space falls through to the master abort.
+         */
+        MemoryRegion *sub;
+        QTAILQ_FOREACH(sub, &pci_mem->subregions, subregions_link) {
+            if (!strcmp(memory_region_name(sub), "pc.rom")) {
+                memory_region_set_enabled(sub, false);
+                break;
+            }
+        }
     }
 }
 
@@ -810,6 +858,8 @@ static void pc_ap500_machine_options(MachineClass *m)
         { TYPE_PIIX4_PM, "x-glb-regs", "on" },
         { TYPE_ISA_FDC, "x-cmd01", "on" },
         { "piix4-ide", "x-legacy-decode", "on" },
+        { "ide-hd", "x-abort-dsc", "on" },
+        { "lsi53c895a", "x-disc-priv", "on" },
     };
 
     pc_i440fx_machine_options(m);
