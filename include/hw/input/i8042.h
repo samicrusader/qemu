@@ -38,6 +38,14 @@ typedef struct KBDState {
     qemu_irq irqs[2];
     qemu_irq a20_out;
     hwaddr mask;
+    /*
+     * x-ram-cmds: answer the 8042 controller-RAM commands 21h-3Fh (read byte
+     * n) and 61h-7Fh (write byte n); byte 0 stays the mode byte. The Compaq
+     * AP500 ROM and its F10 INSPECT use them (30h/70h, 3Bh/3Ch) and spin on
+     * OBF forever if nothing answers. Not migrated.
+     */
+    bool ram_cmds;
+    uint8_t ram[32];
 } KBDState;
 
 /*
