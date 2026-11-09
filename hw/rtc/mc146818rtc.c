@@ -625,6 +625,15 @@ static void rtc_set_time(MC146818RtcState *s)
     s->base_rtc = mktimegm(&tm);
     s->last_update = qemu_clock_get_ns(rtc_clock);
 
+    if (s->dow_counter) {
+        struct tm real;
+        time_t t = s->base_rtc;
+
+        gmtime_r(&t, &real);
+        /* tm.tm_wday is the register minus 1 (from rtc_get_time) */
+        s->dow_offset = ((tm.tm_wday - real.tm_wday) % 7 + 7) % 7;
+    }
+
     qapi_event_send_rtc_change(qemu_timedate_diff(&tm), qom_path);
 }
 
@@ -644,7 +653,12 @@ static void rtc_set_cmos(MC146818RtcState *s, const struct tm *tm)
         if (tm->tm_hour >= 12)
             s->cmos_data[RTC_HOURS] |= 0x80;
     }
-    s->cmos_data[RTC_DAY_OF_WEEK] = rtc_to_bcd(s, tm->tm_wday + 1);
+    if (s->dow_counter) {
+        s->cmos_data[RTC_DAY_OF_WEEK] =
+            rtc_to_bcd(s, (tm->tm_wday + s->dow_offset) % 7 + 1);
+    } else {
+        s->cmos_data[RTC_DAY_OF_WEEK] = rtc_to_bcd(s, tm->tm_wday + 1);
+    }
     s->cmos_data[RTC_DAY_OF_MONTH] = rtc_to_bcd(s, tm->tm_mday);
     s->cmos_data[RTC_MONTH] = rtc_to_bcd(s, tm->tm_mon + 1);
     year = tm->tm_year + 1900 - s->base_year;
@@ -1013,6 +1027,7 @@ static const Property mc146818rtc_properties[] = {
     DEFINE_PROP_UINT8("irq", MC146818RtcState, isairq, RTC_ISA_IRQ),
     /* slew without an irqchip that reports delivery (e.g. WHPX): see rtc_slew_raise */
     DEFINE_PROP_BOOL("x-slew-by-ack", MC146818RtcState, slew_by_ack, false),
+    DEFINE_PROP_BOOL("x-dow-counter", MC146818RtcState, dow_counter, false),
     /* x-nvram: a raw >= 128-byte drive holding CMOS 0Eh-7Fh across runs */
     DEFINE_PROP_DRIVE("x-nvram", MC146818RtcState, nvram_blk),
     DEFINE_PROP_LOSTTICKPOLICY("lost_tick_policy", MC146818RtcState,

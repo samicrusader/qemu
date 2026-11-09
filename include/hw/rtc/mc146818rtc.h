@@ -43,6 +43,13 @@ struct MC146818RtcState {
     uint64_t next_alarm_time;
     uint16_t irq_reinject_on_ack_count;
     bool slew_by_ack;           /* x-slew-by-ack: see rtc_slew_raise() */
+    /*
+     * x-dow-counter: day-of-week is a free-running 1-7 counter, as on the real
+     * part, not recomputed from the date. dow_offset is (register - 1 - real
+     * weekday) mod 7, latched whenever the guest sets the time. Not migrated.
+     */
+    bool dow_counter;
+    int dow_offset;
     BlockBackend *nvram_blk;    /* x-nvram: persistent CMOS 0Eh-7Fh */
     uint8_t nvram[128];
     uint32_t irq_coalesced;
