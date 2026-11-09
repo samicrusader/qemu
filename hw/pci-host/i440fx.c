@@ -438,6 +438,23 @@ static void i440bx_realize(PCIDevice *dev, Error **errp)
     }
 }
 
+/*
+ * Hard reset puts PAM0-6 back to 0 (C0000-FFFFF read from the ROM/PCI, not
+ * shadow DRAM) and SMRAM to 02h. QEMU never did, which SeaBIOS tolerates,
+ * but the AP500 boot block enters protected mode, reads the E/F segments
+ * expecting ROM, gets the old shadow copy and triple-faults: every reset
+ * looped on POST codes B0/B1 forever (PrevueWork TULSA.md 221).
+ */
+static void i440bx_reset(DeviceState *dev)
+{
+    PCIDevice *pd = PCI_DEVICE(dev);
+    PCII440FXState *d = I440FX_PCI_DEVICE(dev);
+
+    memset(pd->config + I440FX_PAM, 0, I440FX_PAM_SIZE);
+    pd->config[I440FX_SMRAM] = 0x02;
+    i440fx_update_memory_mappings(d);
+}
+
 static void i440bx_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -446,6 +463,7 @@ static void i440bx_class_init(ObjectClass *klass, const void *data)
     k->realize = i440bx_realize;
     k->device_id = PCI_DEVICE_ID_INTEL_82443BX_0;
     dc->desc = "Host bridge (82443BX)";
+    device_class_set_legacy_reset(dc, i440bx_reset);
 }
 
 static const TypeInfo i440bx_info = {
