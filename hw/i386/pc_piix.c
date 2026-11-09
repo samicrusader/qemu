@@ -1014,6 +1014,7 @@ static void pc_ap500_machine_options(MachineClass *m)
         { "piix4-ide", "x-legacy-decode", "on" },
         { "ide-hd", "x-abort-dsc", "on" },
         { "lsi53c895a", "x-disc-priv", "on" },
+        { "i82558b", "x-rx-flow", "on" },
     };
 
     pc_i440fx_machine_options(m);
