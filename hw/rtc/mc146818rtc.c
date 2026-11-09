@@ -41,6 +41,8 @@
 #include "hw/rtc/mc146818rtc_regs.h"
 #include "migration/vmstate.h"
 #include "qapi/error.h"
+#include "qemu/error-report.h"
+#include "system/block-backend.h"
 #include "qapi/qapi-events-misc.h"
 #include "qapi/visitor.h"
 #include "trace.h"
@@ -561,6 +563,14 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
             break;
         default:
             s->cmos_data[s->cmos_index] = data;
+            if (s->nvram_blk && s->cmos_index >= RTC_NVRAM_FIRST) {
+                /* x-nvram: keep the battery-backed bytes in the file */
+                s->nvram[s->cmos_index] = data;
+                if (blk_pwrite(s->nvram_blk, s->cmos_index, 1,
+                               &s->nvram[s->cmos_index], 0) < 0) {
+                    error_report_once("mc146818rtc: x-nvram write failed");
+                }
+            }
             break;
         }
     }
@@ -898,6 +908,25 @@ static void rtc_realizefn(DeviceState *dev, Error **errp)
     ISADevice *isadev = ISA_DEVICE(dev);
     MC146818RtcState *s = MC146818_RTC(dev);
 
+    if (s->nvram_blk) {
+        int64_t len = blk_getlength(s->nvram_blk);
+
+        if (len < (int64_t)sizeof(s->nvram)) {
+            error_setg(errp, "mc146818rtc: x-nvram backing must be at least "
+                       "%zu bytes", sizeof(s->nvram));
+            return;
+        }
+        if (blk_set_perm(s->nvram_blk,
+                         BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
+                         BLK_PERM_ALL, errp) < 0) {
+            return;
+        }
+        if (blk_pread(s->nvram_blk, 0, sizeof(s->nvram), s->nvram, 0) < 0) {
+            error_setg(errp, "mc146818rtc: x-nvram read failed");
+            return;
+        }
+    }
+
     s->cmos_data[RTC_REG_A] = 0x26;
     s->cmos_data[RTC_REG_B] = 0x02;
     s->cmos_data[RTC_REG_C] = 0x00;
@@ -984,6 +1013,8 @@ static const Property mc146818rtc_properties[] = {
     DEFINE_PROP_UINT8("irq", MC146818RtcState, isairq, RTC_ISA_IRQ),
     /* slew without an irqchip that reports delivery (e.g. WHPX): see rtc_slew_raise */
     DEFINE_PROP_BOOL("x-slew-by-ack", MC146818RtcState, slew_by_ack, false),
+    /* x-nvram: a raw >= 128-byte drive holding CMOS 0Eh-7Fh across runs */
+    DEFINE_PROP_DRIVE("x-nvram", MC146818RtcState, nvram_blk),
     DEFINE_PROP_LOSTTICKPOLICY("lost_tick_policy", MC146818RtcState,
                                lost_tick_policy, LOST_TICK_POLICY_DISCARD),
 };
@@ -1001,6 +1032,20 @@ static void rtc_reset_enter(Object *obj, ResetType type)
     s->cmos_data[RTC_REG_B] &= ~(REG_B_PIE | REG_B_AIE | REG_B_SQWE);
     s->cmos_data[RTC_REG_C] &= ~(REG_C_UF | REG_C_IRQF | REG_C_PF | REG_C_AF);
     check_update_timer(s);
+
+    /*
+     * x-nvram: the battery-backed bytes come back from the file on every
+     * reset, which is after the board's machine-done CMOS fill, so the
+     * firmware sees what it saved last time (checksums included).
+     */
+    if (s->nvram_blk) {
+        uint8_t century = s->cmos_data[RTC_CENTURY];
+
+        memcpy(&s->cmos_data[RTC_NVRAM_FIRST], &s->nvram[RTC_NVRAM_FIRST],
+               sizeof(s->nvram) - RTC_NVRAM_FIRST);
+        /* the century belongs to the clock (-rtc base), not to the file */
+        s->cmos_data[RTC_CENTURY] = century;
+    }
 
 
     if (s->lost_tick_policy == LOST_TICK_POLICY_SLEW) {

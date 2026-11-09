@@ -18,6 +18,8 @@
 #define TYPE_MC146818_RTC "mc146818rtc"
 OBJECT_DECLARE_SIMPLE_TYPE(MC146818RtcState, MC146818_RTC)
 
+#define RTC_NVRAM_FIRST 0x0e
+
 struct MC146818RtcState {
     ISADevice parent_obj;
 
@@ -41,6 +43,8 @@ struct MC146818RtcState {
     uint64_t next_alarm_time;
     uint16_t irq_reinject_on_ack_count;
     bool slew_by_ack;           /* x-slew-by-ack: see rtc_slew_raise() */
+    BlockBackend *nvram_blk;    /* x-nvram: persistent CMOS 0Eh-7Fh */
+    uint8_t nvram[128];
     uint32_t irq_coalesced;
     uint32_t period;
     QEMUTimer *coalesced_timer;
