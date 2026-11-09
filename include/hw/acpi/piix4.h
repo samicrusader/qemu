@@ -66,6 +66,16 @@ struct PIIX4PMState {
     CPUHotplugState cpuhp_state;
 
     MemHotplugState acpi_memory_hotplug;
+
+    /*
+     * x-glb-regs: the PIIX4 power-management registers above PM1/PMTMR
+     * (PMBASE+0Ch..3Fh: GPSTS/GPEN, PCNTRL, GLBSTS, DEVSTS, GLBEN, GLBCTL,
+     * DEVCTL, GPIREG, GPOREG) as a register file, for firmware that uses them
+     * (the Compaq AP500 System ROM). Off by default.
+     */
+    bool glb_regs;
+    MemoryRegion io_glb;
+    uint8_t glb[0x40 - 0x0c];
 };
 
 #endif

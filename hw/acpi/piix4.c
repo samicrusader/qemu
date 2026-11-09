@@ -263,11 +263,57 @@ static const VMStateDescription vmstate_acpi = {
     }
 };
 
+/*
+ * PMBASE+0Ch..3Fh when x-glb-regs is on. Plain storage except:
+ *  - GLBSTS (18h-19h) and DEVSTS (1Ch-1Fh) are status, write-1-to-clear; no
+ *    source sets them in this model, so they read 0.
+ *  - GLBCTL (28h-2Bh) EOS (bit 16): the SMI handler sets it and reads it back,
+ *    and goes round again while it reads 0 ("another SMI pending"). Nothing
+ *    here holds an SMI pending, so it keeps what was written.
+ * The Compaq AP500 ROM's SMI handler loops forever on an unbacked GLBCTL.
+ */
+#define PIIX4_GLB_BASE   0x0c
+#define PIIX4_GLBSTS     0x18
+#define PIIX4_DEVSTS     0x1c
+
+static uint64_t piix4_glb_read(void *opaque, hwaddr addr, unsigned size)
+{
+    PIIX4PMState *s = opaque;
+
+    return s->glb[addr];
+}
+
+static void piix4_glb_write(void *opaque, hwaddr addr, uint64_t val,
+                            unsigned size)
+{
+    PIIX4PMState *s = opaque;
+    hwaddr reg = addr + PIIX4_GLB_BASE;
+
+    if ((reg >= PIIX4_GLBSTS && reg < PIIX4_GLBSTS + 2) ||
+        (reg >= PIIX4_DEVSTS && reg < PIIX4_DEVSTS + 4)) {
+        s->glb[addr] &= ~val;
+        return;
+    }
+    s->glb[addr] = val;
+}
+
+static const MemoryRegionOps piix4_glb_ops = {
+    .read = piix4_glb_read,
+    .write = piix4_glb_write,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 1,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
 static void piix4_pm_reset(DeviceState *dev)
 {
     PIIX4PMState *s = PIIX4_PM(dev);
     PCIDevice *d = PCI_DEVICE(s);
     uint8_t *pci_conf = d->config;
+
+    memset(s->glb, 0, sizeof(s->glb));
 
     pci_conf[0x58] = 0;
     pci_conf[0x59] = 0;
@@ -479,6 +525,11 @@ static void piix4_pm_realize(PCIDevice *dev, Error **errp)
     acpi_pm1_cnt_init(&s->ar, &s->io, s->disable_s3, s->disable_s4, s->s4_val,
                       !s->smm_compat && !s->smm_enabled);
     acpi_gpe_init(&s->ar, GPE_LEN);
+    if (s->glb_regs) {
+        memory_region_init_io(&s->io_glb, OBJECT(s), &piix4_glb_ops, s,
+                              "piix4-pm-glb", sizeof(s->glb));
+        memory_region_add_subregion(&s->io, PIIX4_GLB_BASE, &s->io_glb);
+    }
 
     s->powerdown_notifier.notify = piix4_pm_powerdown_req;
     qemu_register_powerdown_notifier(&s->powerdown_notifier);
@@ -583,6 +634,7 @@ static const Property piix4_pm_properties[] = {
                      acpi_memory_hotplug.is_enabled, true),
     DEFINE_PROP_BOOL("smm-compat", PIIX4PMState, smm_compat, false),
     DEFINE_PROP_BOOL("smm-enabled", PIIX4PMState, smm_enabled, false),
+    DEFINE_PROP_BOOL("x-glb-regs", PIIX4PMState, glb_regs, false),
     DEFINE_PROP_BOOL("x-not-migrate-acpi-index", PIIX4PMState,
                       not_migrate_acpi_index, false),
 };
