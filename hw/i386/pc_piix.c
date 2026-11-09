@@ -809,6 +809,7 @@ static void pc_ap500_machine_options(MachineClass *m)
     static GlobalProperty ap500_props[] = {
         { TYPE_PIIX4_PM, "x-glb-regs", "on" },
         { TYPE_ISA_FDC, "x-cmd01", "on" },
+        { "piix4-ide", "x-legacy-decode", "on" },
     };
 
     pc_i440fx_machine_options(m);
