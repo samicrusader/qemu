@@ -311,6 +311,7 @@ struct LSIState {
 
 #define TYPE_LSI53C810  "lsi53c810"
 #define TYPE_LSI53C895A "lsi53c895a"
+#define TYPE_LSI53C875  "lsi53c875"
 
 OBJECT_DECLARE_SIMPLE_TYPE(LSIState, LSI53C895A)
 
@@ -2438,10 +2439,33 @@ static const TypeInfo lsi53c810_info = {
     .class_init    = lsi53c810_class_init,
 };
 
+/*
+ * 53C875 identity (1000:000F) on the 895A model, for the Compaq AP500: its
+ * System ROM carries the "Professional Workstation Embedded SCSI Host
+ * Adapter" option ROM with PCIR 1000:000F, the board's embedded Wide Ultra
+ * controller at 00:0b. Only the PCI ID changes; the 875's own differences
+ * from the 895A (no LVD/Ultra2, its revision) are not modelled.
+ */
+#define PCI_DEVICE_ID_LSI_53C875 0x000f
+
+static void lsi53c875_class_init(ObjectClass *klass, const void *data)
+{
+    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+
+    k->device_id = PCI_DEVICE_ID_LSI_53C875;
+}
+
+static const TypeInfo lsi53c875_info = {
+    .name          = TYPE_LSI53C875,
+    .parent        = TYPE_LSI53C895A,
+    .class_init    = lsi53c875_class_init,
+};
+
 static void lsi53c895a_register_types(void)
 {
     type_register_static(&lsi_info);
     type_register_static(&lsi53c810_info);
+    type_register_static(&lsi53c875_info);
 }
 
 type_init(lsi53c895a_register_types)
