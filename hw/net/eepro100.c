@@ -55,6 +55,9 @@
 #include "system/reset.h"
 #include "qemu/bitops.h"
 #include "qemu/module.h"
+#include "qemu/main-loop.h"
+#include "qemu/timer.h"
+#include "hw/core/cpu.h"
 #include "qapi/error.h"
 
 /* QEMU sends frames smaller than 60 bytes to ethernet nics.
@@ -281,6 +284,29 @@ typedef struct {
     /* Quasi static device properties (no need to save them). */
     uint16_t stats_size;
     bool has_extended_tcb_support;
+
+    /*
+     * Dynamic TBD mode (82558+, configure byte 7 bit 7): the driver may
+     * issue the CU command before it fills the TBD array. A TBD whose
+     * buffer address is 0 is "not ready yet": the CU stays active on that
+     * TxCB and re-reads it. Compaq's N100NT.SYS works this way. We park
+     * the walk and retry it on the next register access, and from vCPU
+     * work queued with async_run_on_cpu (runs between TBs, so the guest
+     * keeps executing and no lock is fought over; NT's HAL changes IRQL
+     * through the local APIC, so main-loop polling starved the driver),
+     * with a 1 ms timer as a backstop.
+     */
+    bool cu_parked;
+    bool cu_work_queued;
+    bool cu_in_work;
+    QEMUBH *cu_bh;
+    QEMUTimer *cu_timer;
+    /*
+     * x-rx-flow: hold received frames in the net layer while the RU is not
+     * ready, instead of dropping them with an RNR. Under TCG a burst from
+     * the host (IP fragments) outruns the guest's RFD refills.
+     */
+    bool rx_flow;
 } EEPRO100State;
 
 /* Word indices in EEPROM. */
@@ -612,6 +638,11 @@ static void nic_reset(void *opaque)
 {
     EEPRO100State *s = opaque;
     TRACE(OTHER, logout("%p\n", s));
+    if (s->cu_timer) {
+        timer_del(s->cu_timer);
+        qemu_bh_cancel(s->cu_bh);
+    }
+    s->cu_parked = false;
     /* TODO: Clearing of hash register for selective reset, too? */
     memset(&s->mult[0], 0, sizeof(s->mult));
     nic_selective_reset(s);
@@ -735,7 +766,7 @@ static void read_cb(EEPRO100State *s)
     s->tx.tcb_bytes = le16_to_cpu(s->tx.tcb_bytes);
 }
 
-static void tx_command(EEPRO100State *s)
+static bool tx_command(EEPRO100State *s)
 {
     const MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
     uint32_t tbd_array = s->tx.tbd_array_addr;
@@ -745,8 +776,8 @@ static void tx_command(EEPRO100State *s)
     uint16_t size = 0;
     uint32_t tbd_address = s->cb_address + 0x10;
     TRACE(RXTX, logout
-        ("transmit, TBD array address 0x%08x, TCB byte count 0x%04x, TBD count %u\n",
-         tbd_array, tcb_bytes, s->tx.tbd_count));
+        ("transmit @0x%08x cmd 0x%04x, TBD array address 0x%08x, TCB byte count 0x%04x, TBD count %u\n",
+         s->cb_address, s->tx.command, tbd_array, tcb_bytes, s->tx.tbd_count));
 
     if (tcb_bytes > 2600) {
         logout("TCB byte count too large, using 2600\n");
@@ -757,29 +788,44 @@ static void tx_command(EEPRO100State *s)
             ("illegal values of TBD array address and TCB byte count!\n");
     }
     assert(tcb_bytes <= sizeof(buf));
-    while (size < tcb_bytes) {
+    /* The SF bit, not the TBD array address, selects the mode (8255x SDM).
+     * A TBD array address of 0xffffffff in flexible mode only means "no
+     * external TBD array": with an extended TCB (82558+, configure byte 6
+     * bit 4 clear) the TBDs live in the TCB at offset 0x10. N100NT sends
+     * every frame that way, which the old test sent as a 0-byte frame. */
+    bool sf = (s->tx.command & COMMAND_SF) != 0;
+    bool ext = sf && s->has_extended_tcb_support &&
+               !(s->configuration[6] & BIT(4));
+    if (!sf || tcb_bytes) {
+        /* Simplified mode, or flexible mode with data in the TCB (after
+         * the two inline TBDs when the TCB is extended). */
+        uint32_t data_address = tbd_address + (ext ? 0x10 : 0);
         TRACE(RXTX, logout
-            ("TBD (simplified mode): buffer address 0x%08x, size 0x%04x\n",
-             tbd_address, tcb_bytes));
-        pci_dma_read(&s->dev, tbd_address, &buf[size], tcb_bytes);
-        size += tcb_bytes;
+            ("TBD (TCB data): buffer address 0x%08x, size 0x%04x\n",
+             data_address, tcb_bytes));
+        pci_dma_read(&s->dev, data_address, &buf[0], tcb_bytes);
+        size = tcb_bytes;
     }
-    if (tbd_array == 0xffffffff) {
-        /* Simplified mode. Was already handled by code above. */
-    } else {
+    if (sf) {
         /* Flexible mode. */
         uint8_t tbd_count = 0;
         uint32_t tx_buffer_address;
         uint16_t tx_buffer_size;
-        uint16_t tx_buffer_el;
+        bool el = false;
 
-        if (s->has_extended_tcb_support && !(s->configuration[6] & BIT(4))) {
+        bool dynamic = (s->configuration[7] & BIT(7)) != 0;
+
+        if (ext) {
             /* Extended Flexible TCB. */
-            for (; tbd_count < 2; tbd_count++) {
+            for (; tbd_count < 2 && tbd_count < s->tx.tbd_count; tbd_count++) {
                 ldl_le_pci_dma(&s->dev, tbd_address, &tx_buffer_address, attrs);
+                if (dynamic && tx_buffer_address == 0) {
+                    return false;       /* TBD not written yet */
+                }
                 lduw_le_pci_dma(&s->dev, tbd_address + 4, &tx_buffer_size, attrs);
-                lduw_le_pci_dma(&s->dev, tbd_address + 6, &tx_buffer_el, attrs);
                 tbd_address += 8;
+                el = (tx_buffer_size & 0x8000) != 0;
+                tx_buffer_size &= 0x3fff;
                 TRACE(RXTX, logout
                     ("TBD (extended flexible mode): buffer address 0x%08x, size 0x%04x\n",
                      tx_buffer_address, tx_buffer_size));
@@ -787,17 +833,27 @@ static void tx_command(EEPRO100State *s)
                 pci_dma_read(&s->dev, tx_buffer_address,
                              &buf[size], tx_buffer_size);
                 size += tx_buffer_size;
-                if (tx_buffer_el & 1) {
+                if (el) {
+                    tbd_count++;
                     break;
                 }
             }
         }
         tbd_address = tbd_array;
-        for (; tbd_count < s->tx.tbd_count; tbd_count++) {
+        for (; !el && tbd_array != 0xffffffff && tbd_count < s->tx.tbd_count;
+             tbd_count++) {
             ldl_le_pci_dma(&s->dev, tbd_address, &tx_buffer_address, attrs);
+            if (dynamic && tx_buffer_address == 0) {
+                /* Not written yet: the driver writes the address last. */
+                return false;
+            }
             lduw_le_pci_dma(&s->dev, tbd_address + 4, &tx_buffer_size, attrs);
-            lduw_le_pci_dma(&s->dev, tbd_address + 6, &tx_buffer_el, attrs);
             tbd_address += 8;
+            /* Size is bits 13:0, EL is bit 15 (N100NT ends its TBD arrays
+             * with {ffffffffh, 8000h} and a TBD count of FFh). Bits 14 and
+             * 16 hold whatever the driver left there. */
+            bool tbd_el = (tx_buffer_size & 0x8000) != 0;
+            tx_buffer_size &= 0x3fff;
             TRACE(RXTX, logout
                 ("TBD (flexible mode): buffer address 0x%08x, size 0x%04x\n",
                  tx_buffer_address, tx_buffer_size));
@@ -805,7 +861,7 @@ static void tx_command(EEPRO100State *s)
             pci_dma_read(&s->dev, tx_buffer_address,
                          &buf[size], tx_buffer_size);
             size += tx_buffer_size;
-            if (tx_buffer_el & 1) {
+            if (tbd_el) {
                 break;
             }
         }
@@ -813,6 +869,7 @@ static void tx_command(EEPRO100State *s)
     TRACE(RXTX, logout("%p sending frame, len=%d,%s\n", s, size, nic_dump(buf, size)));
     qemu_send_packet(qemu_get_queue(s->nic), buf, size);
     s->statistics.tx_good_frames++;
+    return true;
     /* Transmit with bad status would raise an CX/TNO interrupt.
      * (82557 only). Emulation never has bad status. */
 #if 0
@@ -836,6 +893,8 @@ static void set_multicast_list(EEPRO100State *s)
         s->mult[mcast_idx >> 3] |= (1 << (mcast_idx & 7));
     }
 }
+
+static void eepro100_cu_schedule(EEPRO100State *s);
 
 static void action_command(EEPRO100State *s)
 {
@@ -899,7 +958,13 @@ static void action_command(EEPRO100State *s)
                 ok_status = 0;
                 break;
             }
-            tx_command(s);
+            if (!tx_command(s)) {
+                /* Dynamic TBD not ready: stay active on this TxCB. */
+                s->cu_offset = s->cb_address - s->cu_base;
+                s->cu_parked = true;
+                eepro100_cu_schedule(s);
+                return;
+            }
             break;
         case CmdTDR:
             TRACE(OTHER, logout("load microcode\n"));
@@ -942,10 +1007,65 @@ static void action_command(EEPRO100State *s)
     /* List is empty. Now CU is idle or suspended. */
 }
 
+static void eepro100_cu_retry(EEPRO100State *s)
+{
+    if (!s->cu_parked) {
+        return;
+    }
+    s->cu_parked = false;
+    if (get_cu_state(s) == cu_active) {
+        action_command(s);
+    }
+}
+
+static void eepro100_cu_work(CPUState *cpu, run_on_cpu_data data)
+{
+    EEPRO100State *s = data.host_ptr;
+
+    s->cu_work_queued = false;
+    s->cu_in_work = true;
+    eepro100_cu_retry(s);       /* may re-park; see eepro100_cu_schedule */
+    s->cu_in_work = false;
+}
+
+static void eepro100_cu_queue(EEPRO100State *s)
+{
+    if (!s->cu_work_queued && s->cu_parked && first_cpu) {
+        s->cu_work_queued = true;
+        async_run_on_cpu(first_cpu, eepro100_cu_work, RUN_ON_CPU_HOST_PTR(s));
+    }
+}
+
+static void eepro100_cu_bh(void *opaque)
+{
+    eepro100_cu_queue(opaque);
+}
+
+static void eepro100_cu_schedule(EEPRO100State *s)
+{
+    if (s->cu_in_work) {
+        /*
+         * Re-queueing from inside the work item would be drained in the
+         * same pass and never let the guest run: hop through the main
+         * loop so the vCPU executes some guest code first.
+         */
+        qemu_bh_schedule(s->cu_bh);
+    } else {
+        eepro100_cu_queue(s);
+    }
+    timer_mod(s->cu_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
+}
+
+static void eepro100_cu_timer(void *opaque)
+{
+    eepro100_cu_retry(opaque);
+}
+
 static void eepro100_cu_command(EEPRO100State * s, uint8_t val)
 {
     const MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
     cu_state_t cu_state;
+
     switch (val) {
     case CU_NOP:
         /* No operation. */
@@ -959,9 +1079,19 @@ static void eepro100_cu_command(EEPRO100State * s, uint8_t val)
         }
         set_cu_state(s, cu_active);
         s->cu_offset = e100_read_reg4(s, SCBPointer);
+        s->cu_parked = false;
         action_command(s);
         break;
+    case CU_SRESUME:
+        /* CU static resume (82558+): resume at the suspended CB's link
+         * without re-checking its S bit, which N100NT leaves set. This
+         * model already advanced cu_offset past it, so it is a resume. */
     case CU_RESUME:
+        if (s->cu_parked) {
+            /* Active on a dynamic-TBD TxCB: just look at it again. */
+            eepro100_cu_retry(s);
+            break;
+        }
         if (get_cu_state(s) != cu_suspended) {
             logout("bad CU resume from CU state %u\n", get_cu_state(s));
             /* Workaround for bad Linux eepro100 driver which resumes
@@ -1008,10 +1138,6 @@ static void eepro100_cu_command(EEPRO100State * s, uint8_t val)
         stl_le_pci_dma(&s->dev, s->statsaddr + s->stats_size, 0xa007, attrs);
         memset(&s->statistics, 0, sizeof(s->statistics));
         break;
-    case CU_SRESUME:
-        /* CU static resume. */
-        missing("CU static resume");
-        break;
     default:
         missing("Undefined CU command");
     }
@@ -1046,6 +1172,7 @@ static void eepro100_ru_command(EEPRO100State * s, uint8_t val)
 #endif
         }
         set_ru_state(s, ru_ready);
+        qemu_flush_queued_packets(qemu_get_queue(s->nic));
         break;
     case RU_ABORT:
         /* RU abort. */
@@ -1580,6 +1707,7 @@ static uint64_t eepro100_read(void *opaque, hwaddr addr,
 {
     EEPRO100State *s = opaque;
 
+    eepro100_cu_retry(s);
     switch (size) {
     case 1: return eepro100_read1(s, addr);
     case 2: return eepro100_read2(s, addr);
@@ -1593,6 +1721,7 @@ static void eepro100_write(void *opaque, hwaddr addr,
 {
     EEPRO100State *s = opaque;
 
+    eepro100_cu_retry(s);
     switch (size) {
     case 1:
         eepro100_write1(s, addr, data);
@@ -1613,6 +1742,13 @@ static const MemoryRegionOps eepro100_ops = {
     .write = eepro100_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
+
+static bool nic_can_receive(NetClientState *nc)
+{
+    EEPRO100State *s = qemu_get_nic_opaque(nc);
+
+    return !s->rx_flow || get_ru_state(s) == ru_ready;
+}
 
 static ssize_t nic_receive(NetClientState *nc, const uint8_t * buf, size_t size)
 {
@@ -1704,6 +1840,10 @@ static ssize_t nic_receive(NetClientState *nc, const uint8_t * buf, size_t size)
         return size;
     }
 
+    if (get_ru_state(s) != ru_ready && s->rx_flow) {
+        /* Keep the frame queued until the driver restarts the RU. */
+        return 0;
+    }
     if (get_ru_state(s) != ru_ready) {
         /* No resources available. */
         logout("no resources, state=%u\n", get_ru_state(s));
@@ -1827,12 +1967,15 @@ static void pci_nic_uninit(PCIDevice *pci_dev)
     vmstate_unregister(VMSTATE_IF(&pci_dev->qdev), s->vmstate, s);
     g_free(s->vmstate);
     eeprom93xx_free(&pci_dev->qdev, s->eeprom);
+    timer_free(s->cu_timer);
+    qemu_bh_delete(s->cu_bh);
     qemu_del_nic(s->nic);
 }
 
 static NetClientInfo net_eepro100_info = {
     .type = NET_CLIENT_DRIVER_NIC,
     .size = sizeof(NICState),
+    .can_receive = nic_can_receive,
     .receive = nic_receive,
 };
 
@@ -1871,6 +2014,9 @@ static void e100_nic_realize(PCIDevice *pci_dev, Error **errp)
     qemu_macaddr_default_if_unset(&s->conf.macaddr);
     logout("macaddr: %s\n", nic_dump(&s->conf.macaddr.a[0], 6));
 
+    s->cu_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, eepro100_cu_timer, s);
+    s->cu_bh = qemu_bh_new_guarded(eepro100_cu_bh, s,
+                                   &DEVICE(s)->mem_reentrancy_guard);
     nic_reset(s);
 
     s->nic = qemu_new_nic(&net_eepro100_info, &s->conf,
@@ -2058,6 +2204,7 @@ static E100PCIDeviceInfo *eepro100_get_class(EEPRO100State *s)
 
 static const Property e100_properties[] = {
     DEFINE_NIC_PROPERTIES(EEPRO100State, conf),
+    DEFINE_PROP_BOOL("x-rx-flow", EEPRO100State, rx_flow, false),
 };
 
 static void eepro100_class_init(ObjectClass *klass, const void *data)
