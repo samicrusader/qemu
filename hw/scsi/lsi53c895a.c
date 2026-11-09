@@ -14,6 +14,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/core/qdev-properties.h"
 
 #include "hw/core/irq.h"
 #include "hw/pci/pci_device.h"
@@ -236,6 +237,14 @@ struct LSIState {
     int waiting;
     SCSIBus bus;
     int current_lun;
+    /*
+     * x-disc-priv: only disconnect when the initiator's IDENTIFY granted
+     * disconnect privilege (bit 6), as a real target must. Off by default
+     * (QEMU has always disconnected regardless); on for -M ap500, whose
+     * Symbios SDMS BIOS identifies without it and expects DATA IN at once.
+     */
+    bool honor_disc_priv;
+    bool disc_priv;
     /* The tag is a combination of the device ID and the SCSI tag.  */
     uint32_t select_tag;
     int command_complete;
@@ -902,7 +911,13 @@ static void lsi_do_command(LSIState *s)
         scsi_req_continue(s->current->req);
     }
     if (!s->command_complete) {
-        if (n) {
+        if (n && s->honor_disc_priv && !s->disc_priv) {
+            /*
+             * No disconnect privilege: stay connected in the data phase set
+             * above; the block move waits (LSI_DMA_IN_PROGRESS) until
+             * lsi_transfer_data() delivers the data.
+             */
+        } else if (n) {
             /* Command did not complete immediately so disconnect.  */
             lsi_add_msg_byte(s, 2); /* SAVE DATA POINTER */
             lsi_add_msg_byte(s, 4); /* DISCONNECT */
@@ -1114,6 +1129,7 @@ static void lsi_do_msgout(LSIState *s)
                 goto bad;
             }
             s->current_lun = msg & 7;
+            s->disc_priv = !!(msg & 0x40);
             trace_lsi_do_msgout_select(s->current_lun);
             lsi_set_phase(s, PHASE_CMD);
             break;
@@ -2399,6 +2415,10 @@ static void lsi_scsi_exit(PCIDevice *dev)
     timer_free(s->scripts_timer);
 }
 
+static const Property lsi_properties[] = {
+    DEFINE_PROP_BOOL("x-disc-priv", LSIState, honor_disc_priv, false),
+};
+
 static void lsi_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -2412,6 +2432,7 @@ static void lsi_class_init(ObjectClass *klass, const void *data)
     k->subsystem_id = 0x1000;
     device_class_set_legacy_reset(dc, lsi_scsi_reset);
     dc->vmsd = &vmstate_lsi_scsi;
+    device_class_set_props(dc, lsi_properties);
     set_bit(DEVICE_CATEGORY_STORAGE, dc->categories);
 }
 
