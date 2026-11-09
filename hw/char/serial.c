@@ -447,8 +447,38 @@ static void serial_ioport_write(void *opaque, hwaddr addr, uint64_t val,
         {
             int old_mcr = s->mcr;
             s->mcr = val & 0x1f;
-            if (val & UART_MCR_LOOP)
+            if (val & UART_MCR_LOOP) {
+                /*
+                 * Loopback: DTR->DSR, RTS->CTS, OUT1->RI, OUT2->DCD. Changes
+                 * set the delta bits and raise a modem-status interrupt, as
+                 * on a real 16550 (diagnostics check both).
+                 */
+                uint8_t omsr = s->msr;
+                uint8_t lines = ((val & 0x0c) << 4) | ((val & 0x02) << 3) |
+                                ((val & 0x01) << 5);
+
+                if (!(old_mcr & UART_MCR_LOOP)) {
+                    s->msr_ext = s->msr & 0xf0;
+                }
+                s->msr = (s->msr & UART_MSR_ANY_DELTA) | lines |
+                         ((lines ^ omsr) >> 4);
+                if ((s->msr & UART_MSR_TERI) && !(omsr & UART_MSR_RI)) {
+                    s->msr &= ~UART_MSR_TERI;
+                }
+                serial_update_irq(s);
                 break;
+            }
+            if (old_mcr & UART_MCR_LOOP) {
+                /* back to the external lines: changes count as deltas too */
+                uint8_t omsr = s->msr;
+
+                s->msr = (s->msr & UART_MSR_ANY_DELTA) | s->msr_ext |
+                         ((s->msr_ext ^ omsr) >> 4);
+                if ((s->msr & UART_MSR_TERI) && !(omsr & UART_MSR_RI)) {
+                    s->msr &= ~UART_MSR_TERI;
+                }
+                serial_update_irq(s);
+            }
 
             if (s->poll_msl >= 0 && old_mcr != s->mcr) {
                 serial_update_tiocm(s);
@@ -461,6 +491,14 @@ static void serial_ioport_write(void *opaque, hwaddr addr, uint64_t val,
     case 5:
         break;
     case 6:
+        /*
+         * 8250/16550 factory-test path: the MSR delta bits (3:0) are
+         * writable and a set one raises the modem-status interrupt like a
+         * line change. Compaq Diagnostics' SERIAL.TM identify writes 04h
+         * (TERI) with IER = 08h and waits for the MSI.
+         */
+        s->msr = (s->msr & 0xf0) | (val & UART_MSR_ANY_DELTA);
+        serial_update_irq(s);
         break;
     case 7:
         s->scr = val;
@@ -530,11 +568,12 @@ static uint64_t serial_ioport_read(void *opaque, hwaddr addr, unsigned size)
         break;
     case 6:
         if (s->mcr & UART_MCR_LOOP) {
-            /* in loopback, the modem output pins are connected to the
-               inputs */
-            ret = (s->mcr & 0x0c) << 4;
-            ret |= (s->mcr & 0x02) << 3;
-            ret |= (s->mcr & 0x01) << 5;
+            /* looped lines and deltas are kept in msr by the MCR write */
+            ret = s->msr;
+            if (s->msr & UART_MSR_ANY_DELTA) {
+                s->msr &= 0xF0;
+                serial_update_irq(s);
+            }
         } else {
             if (s->poll_msl >= 0)
                 serial_update_msl(s);
