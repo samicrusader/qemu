@@ -384,6 +384,18 @@ static const MemoryRegionOps pic_elcr_ioport_ops = {
         .min_access_size = 1,
         .max_access_size = 1,
     },
+    /*
+     * 4D0h and 4D1h are two one-byte regions. A word access at 4D0h must
+     * reach the slave's region for its high byte; with only .impl limited,
+     * the core splits it into two calls on the master (addr 0, then addr 1),
+     * so the slave's byte lands in the master. The Compaq AP500 ROM's PCI IRQ
+     * routing does OUT DX,AX to 4D0h with AX=0800h (IRQ11 level) and so made
+     * IRQ3 level-triggered.
+     */
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 1,
+    },
 };
 
 static void pic_realize(DeviceState *dev, Error **errp)
