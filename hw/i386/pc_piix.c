@@ -292,7 +292,7 @@ static void pc_init1(MachineState *machine, const char *pci_type,
 
     ioapic_init_gsi(gsi_state, phb);
 
-    if (tcg_enabled()) {
+    if (tcg_enabled() || kvm_enabled()) {   /* kvm: x-kvm-ferr-poll */
         x86_register_ferr_irq(x86ms->gsi[13]);
     }
 
