@@ -1291,25 +1291,55 @@ static void stb_v2200_scroll_tick(void *opaque)
  * off the RGB processor's alpha channel per pixel, so a blend that overwrote
  * the destination alpha would punch the video window out from under itself.
  */
+/*
+ * (s * a + d * (255 - a)) / 255 for the three colour bytes at once, one 16-bit
+ * lane each in a 64-bit word (R at bit 32, G at 16, B at 0).  A lane's sum is
+ * at most 255 * 255 = 65025, and floor(x / 255) == (x + 1 + (x >> 8)) >> 8
+ * for every x in 0..65025 without carrying out of the lane (max 65280), so
+ * this is bit-identical to the per-channel divide it replaced (checked
+ * exhaustively, TULSA.md 224).
+ */
+static inline uint32_t stb_mix255(uint32_t s, uint32_t d, uint32_t a)
+{
+    const uint64_t m = 0x000000ff00ff00ffull;
+    uint64_t sl = ((uint64_t)(s & 0xff0000) << 16) | ((s & 0xff00) << 8) |
+                  (s & 0xff);
+    uint64_t dl = ((uint64_t)(d & 0xff0000) << 16) | ((d & 0xff00) << 8) |
+                  (d & 0xff);
+    uint64_t x = sl * a + dl * (255 - a);
+
+    x = ((x + 0x0000000100010001ull + ((x >> 8) & m)) >> 8) & m;
+    return (uint32_t)((x >> 16) & 0xff0000) | (uint32_t)((x >> 8) & 0xff00) |
+           (uint32_t)(x & 0xff);
+}
+
 static void stb_v2200_blend_row(uint8_t *dst, const uint8_t *src, uint32_t n,
                                 bool invert, bool keep_dst_alpha)
 {
+    uint32_t amask = invert ? 0xff : 0;
     uint32_t i;
 
+    /*
+     * This runs for every blended slot on every field replay, and guide
+     * pixels are nearly all fully opaque or fully transparent: take those
+     * without the multiply.
+     */
     for (i = 0; i < n; i++) {
         uint32_t sp = ldl_le_p(src + i * 4);
-        uint32_t dp = ldl_le_p(dst + i * 4);
-        uint32_t a = sp >> 24;
-        uint32_t ia, out;
+        uint32_t a = (sp >> 24) ^ amask;
+        uint32_t dp, out;
 
-        if (invert) {
-            a = 255 - a;
+        if (a == 0 && keep_dst_alpha) {
+            continue;                   /* destination comes back unchanged */
         }
-        ia = 255 - a;
-
-        out = ((((sp >> 16) & 0xff) * a + ((dp >> 16) & 0xff) * ia) / 255) << 16;
-        out |= ((((sp >> 8) & 0xff) * a + ((dp >> 8) & 0xff) * ia) / 255) << 8;
-        out |= (((sp & 0xff) * a + (dp & 0xff) * ia) / 255);
+        dp = ldl_le_p(dst + i * 4);
+        if (a == 255) {
+            out = sp & 0x00ffffffu;
+        } else if (a == 0) {
+            out = dp & 0x00ffffffu;
+        } else {
+            out = stb_mix255(sp, dp, a);
+        }
         out |= (keep_dst_alpha ? (dp & 0xff000000u) : (sp & 0xff000000u));
         stl_le_p(dst + i * 4, out);
     }
