@@ -1028,6 +1028,13 @@ static void pc_ap500_machine_options(MachineClass *m)
          * 1610, 1611, 212 and stops for F1.
          */
         { TYPE_PIIX4_PM, "x-gpi-pages", "0x106f0000" },
+        /*
+         * NT 4.0 switches CR3 a few thousand times a second under
+         * Hollywood; each switch emptied the TB jump cache and ~47 % of
+         * the busy-regime vCPU went to TB lookup (TULSA.md 224).  Keep
+         * the cache and re-validate entries lazily instead.
+         */
+        { TYPE_X86_CPU, "x-tcg-jmp-cache-flush", "off" },
     };
 
     pc_i440fx_machine_options(m);
