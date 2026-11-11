@@ -156,6 +156,8 @@ static const Property cpu_system_props[] = {
      */
     DEFINE_PROP_LINK("memory", CPUState, memory, TYPE_MEMORY_REGION,
                      MemoryRegion *),
+    /* see CPUState::tcg_jc_flush */
+    DEFINE_PROP_BOOL("x-tcg-jmp-cache-flush", CPUState, tcg_jc_flush, true),
 };
 
 static bool cpu_get_start_powered_off(Object *obj, Error **errp)

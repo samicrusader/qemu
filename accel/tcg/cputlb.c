@@ -147,6 +147,20 @@ static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,
     desc->window_max_entries = max_entries;
 }
 
+/*
+ * x-tcg-jmp-cache-flush=off: instead of emptying the jump cache, start a new
+ * generation so each entry is re-checked against the TLB on its next hit.
+ * Runs on the owning vCPU (TLB flush work), like the lookups.
+ */
+static void tcg_jmp_cache_age(CPUState *cpu)
+{
+    CPUJumpCache *jc = cpu->tb_jmp_cache;
+
+    if (likely(jc)) {
+        jc->gen++;
+    }
+}
+
 static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
 {
     CPUJumpCache *jc = cpu->tb_jmp_cache;
@@ -391,7 +405,11 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
 
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 
-    tcg_flush_jmp_cache(cpu);
+    if (cpu->tcg_jc_flush) {
+        tcg_flush_jmp_cache(cpu);
+    } else {
+        tcg_jmp_cache_age(cpu);
+    }
 
     if (to_clean == ALL_MMUIDX_BITS) {
         qatomic_set(&cpu->neg.tlb.c.full_flush_count,
@@ -550,8 +568,12 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
      * Discard jump cache entries for any tb which might potentially
      * overlap the flushed page, which includes the previous.
      */
-    tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
-    tb_jmp_cache_clear_page(cpu, addr);
+    if (cpu->tcg_jc_flush) {
+        tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
+        tb_jmp_cache_clear_page(cpu, addr);
+    } else {
+        tcg_jmp_cache_age(cpu);
+    }
 }
 
 /**
@@ -735,6 +757,11 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
         }
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+
+    if (!cpu->tcg_jc_flush) {
+        tcg_jmp_cache_age(cpu); /* tb_lookup() re-validates instead */
+        return;
+    }
 
     /*
      * If the length is larger than the jump cache size, then it will take

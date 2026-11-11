@@ -897,9 +897,15 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
     CPUState *cpu;
 
     if (tb_cflags(tb) & CF_PCREL) {
-        /* A TB may be at any virtual address */
+        /*
+         * A TB may be at any virtual address.  A CPU that validates its
+         * jump cache on each hit needs nothing here: the TB already
+         * carries CF_INVALID, which tb_lookup()'s cflags compare rejects.
+         */
         CPU_FOREACH(cpu) {
-            tcg_flush_jmp_cache(cpu);
+            if (cpu->tcg_jc_flush) {
+                tcg_flush_jmp_cache(cpu);
+            }
         }
     } else {
         uint32_t h = tb_jmp_cache_hash_func(tb->pc);

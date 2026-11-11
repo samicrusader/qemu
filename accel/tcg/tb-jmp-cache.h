@@ -24,9 +24,16 @@
  */
 typedef struct CPUJumpCache {
     struct rcu_head rcu;
+    /*
+     * x-tcg-jmp-cache-flush=off only: bumped (by the owning vCPU) where a
+     * TLB flush would have emptied the cache.  An entry stamped with an
+     * older gen is re-checked against the code TLB once, then re-stamped.
+     */
+    uint64_t gen;
     struct {
         TranslationBlock *tb;
         vaddr pc;
+        uint64_t gen;
     } array[TB_JMP_CACHE_SIZE];
 } CPUJumpCache;
 

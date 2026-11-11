@@ -245,7 +245,25 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
                tb->cs_base == s.cs_base &&
                tb->flags == s.flags &&
                tb_cflags(tb) == s.cflags)) {
-        goto hit;
+        if (likely(cpu->tcg_jc_flush || jc->array[hash].gen == jc->gen)) {
+            goto hit;
+        }
+        /*
+         * x-tcg-jmp-cache-flush=off: the entry survived a TLB flush, so the
+         * virtual pc may now map elsewhere.  Accept it only if the code TLB
+         * still maps pc to the TB's first page (a TB that spans two pages
+         * takes the full lookup), and stamp it valid for this generation.
+         */
+        if (tb_page_addr1(tb) == -1) {
+            tb_page_addr_t p = get_page_addr_code(cpu_env(cpu), s.pc);
+
+            if (p != -1 &&
+                (p & TARGET_PAGE_MASK) ==
+                (tb_page_addr0(tb) & TARGET_PAGE_MASK)) {
+                jc->array[hash].gen = jc->gen;
+                goto hit;
+            }
+        }
     }
 
     tb = tb_htable_lookup(cpu, s);
@@ -254,6 +272,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
     }
 
     jc->array[hash].pc = s.pc;
+    jc->array[hash].gen = jc->gen;
     qatomic_set(&jc->array[hash].tb, tb);
 
 hit:
@@ -980,6 +999,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 h = tb_jmp_cache_hash_func(s.pc);
                 jc = cpu->tb_jmp_cache;
                 jc->array[h].pc = s.pc;
+                jc->array[h].gen = jc->gen;
                 qatomic_set(&jc->array[h].tb, tb);
             }
 
