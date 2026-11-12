@@ -307,6 +307,10 @@ typedef struct {
      * the host (IP fragments) outruns the guest's RFD refills.
      */
     bool rx_flow;
+    /* x-ssvid/x-ssid: PCI subsystem IDs (the real chip loads them from its
+     * serial EEPROM; a board vendor's ID, e.g. Compaq 0E11:B0C6 NC3161) */
+    uint32_t ssvid;
+    uint32_t ssid;
 } EEPRO100State;
 
 /* Word indices in EEPROM. */
@@ -1992,6 +1996,11 @@ static void e100_nic_realize(PCIDevice *pci_dev, Error **errp)
 
     s->device = info->device;
 
+    if (s->ssvid || s->ssid) {
+        pci_set_word(pci_dev->config + PCI_SUBSYSTEM_VENDOR_ID, s->ssvid);
+        pci_set_word(pci_dev->config + PCI_SUBSYSTEM_ID, s->ssid);
+    }
+
     e100_pci_reset(s, &local_err);
     if (local_err) {
         error_propagate(errp, local_err);
@@ -2208,6 +2217,8 @@ static E100PCIDeviceInfo *eepro100_get_class(EEPRO100State *s)
 static const Property e100_properties[] = {
     DEFINE_NIC_PROPERTIES(EEPRO100State, conf),
     DEFINE_PROP_BOOL("x-rx-flow", EEPRO100State, rx_flow, false),
+    DEFINE_PROP_UINT32("x-ssvid", EEPRO100State, ssvid, 0),
+    DEFINE_PROP_UINT32("x-ssid", EEPRO100State, ssid, 0),
 };
 
 static void eepro100_class_init(ObjectClass *klass, const void *data)
