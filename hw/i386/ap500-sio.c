@@ -30,6 +30,7 @@
 #include "hw/core/qdev-properties-system.h"
 #include "system/block-backend.h"
 #include "qapi/error.h"
+#include "system/runstate.h"
 
 #define TYPE_AP500_SIO "ap500-sio"
 OBJECT_DECLARE_SIMPLE_TYPE(AP500SioState, AP500_SIO)
@@ -149,8 +150,15 @@ static const TypeInfo ap500_sio_info = {
  * bytes and checks addresses against 2000h, i.e. 8 KiB; that is modelled as
  * an at24c-eeprom (blank, not persisted yet). Every other index is plain
  * storage that powers on as FFh, what an unbacked port read returned before
- * this model existed. None of their meanings is known.
+ * this model existed.
+ *
+ * Register 20h bit 7 is the power-supply off control: the ROM's SMM soft-off
+ * path (APM 5307 "off" -> image 0x3AB8E) sets register 05h[2:0] = 4, then
+ * sets 20h bit 7 and spins (`jmp $`) waiting for the power to drop. A rising
+ * write of that bit is taken as a guest power-off (TULSA 229).
  */
+#define AP500_ASIC_PWRCTL   0x20
+#define AP500_ASIC_PWROFF   0x80
 #define TYPE_AP500_ASIC "ap500-asic"
 OBJECT_DECLARE_SIMPLE_TYPE(AP500AsicState, AP500_ASIC)
 
@@ -207,6 +215,13 @@ static void ap500_asic_write(void *opaque, hwaddr addr, uint64_t val,
         s->index = val;
         return;
     }
+    if (s->index == AP500_ASIC_PWRCTL &&
+        (val & AP500_ASIC_PWROFF) && !(s->reg[s->index] & AP500_ASIC_PWROFF)) {
+        trace_ap500_asic_write(s->index, val);
+        s->reg[s->index] = val;
+        qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
+        return;
+    }
     s->reg[s->index] = val;
     if (s->index == AP500_ASIC_I2C) {
         bitbang_i2c_set(&s->bitbang, BITBANG_I2C_SCL,
@@ -234,6 +249,7 @@ static void ap500_asic_reset(DeviceState *d)
 
     s->index = 0;
     memset(s->reg, 0xff, sizeof(s->reg));
+    s->reg[AP500_ASIC_PWRCTL] &= ~AP500_ASIC_PWROFF;   /* powered on */
     s->sda_in = 1;
 }
 
