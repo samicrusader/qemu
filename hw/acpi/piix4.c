@@ -77,6 +77,16 @@ static void apm_ctrl_changed(uint32_t val, void *arg)
         return;
     }
 
+    /*
+     * x-glb-regs: a write to APMC (0xB2) sets GLBSTS.APM_STS (bit 5), as on
+     * the real PIIX4. SMI handlers that classify the SMI by GLBSTS (the
+     * Compaq AP500 ROM: APM_STS -> APM request, else a generic cause) never
+     * see the APM request without it - APM 5307 "off" was ignored (TULSA 229).
+     */
+    if (s->glb_regs) {
+        s->glb[0x18 - 0x0c] |= 0x20;
+    }
+
     if (d->config[0x5b] & (1 << 1)) {
         if (s->smi_irq) {
             qemu_irq_raise(s->smi_irq);
@@ -265,8 +275,9 @@ static const VMStateDescription vmstate_acpi = {
 
 /*
  * PMBASE+0Ch..3Fh when x-glb-regs is on. Plain storage except:
- *  - GLBSTS (18h-19h) and DEVSTS (1Ch-1Fh) are status, write-1-to-clear; no
- *    source sets them in this model, so they read 0.
+ *  - GLBSTS (18h-19h) and DEVSTS (1Ch-1Fh) are status, write-1-to-clear. The
+ *    only source modelled is GLBSTS.APM_STS (bit 5), set by an APMC write
+ *    (apm_ctrl_changed); everything else reads 0.
  *  - GLBCTL (28h-2Bh) EOS (bit 16): the SMI handler sets it and reads it back,
  *    and goes round again while it reads 0 ("another SMI pending"). Nothing
  *    here holds an SMI pending, so it keeps what was written.
