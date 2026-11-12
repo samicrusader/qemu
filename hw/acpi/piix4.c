@@ -578,9 +578,36 @@ static void piix4_pm_realize(PCIDevice *dev, Error **errp)
                                    pci_get_bus(dev), s);
 }
 
+/*
+ * "extsmi": the EXTSMI# pin (active high here). With x-glb-regs, its
+ * assertion sets GLBSTS.EXTSMI_STS (bit 10) and, when GLBEN.EXTSMI_EN
+ * (bit 10) and GLBCTL.SMI_EN (bit 0) are set, raises an SMI. The Compaq
+ * AP500 system ASIC drives it with its event register (power switch);
+ * the ROM sets GLBEN = 0500h (TULSA 229).
+ */
+#define PIIX4_GLBEN      0x20
+#define PIIX4_GLBCTL     0x28
+static void piix4_extsmi_set(void *opaque, int n, int level)
+{
+    PIIX4PMState *s = opaque;
+    bool rise = level && !s->extsmi_level;
+
+    s->extsmi_level = level;
+    if (!rise || !s->glb_regs) {
+        return;
+    }
+    s->glb[PIIX4_GLBSTS + 1 - PIIX4_GLB_BASE] |= 0x04;
+    if ((s->glb[PIIX4_GLBEN + 1 - PIIX4_GLB_BASE] & 0x04) &&
+        (s->glb[PIIX4_GLBCTL - PIIX4_GLB_BASE] & 0x01) && s->smi_irq) {
+        qemu_irq_raise(s->smi_irq);
+    }
+}
+
 static void piix4_pm_init(Object *obj)
 {
     PIIX4PMState *s = PIIX4_PM(obj);
+
+    qdev_init_gpio_in_named(DEVICE(obj), piix4_extsmi_set, "extsmi", 1);
 
     qdev_init_gpio_out(DEVICE(obj), &s->irq, 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->smi_irq, "smi-irq", 1);

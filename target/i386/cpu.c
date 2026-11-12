@@ -8682,6 +8682,14 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
     case 2: { /* cache info: needed for Pentium Pro compatibility */
         const CPUCaches *caches;
 
+        if (cpu->cpuid2_regs[0]) {
+            *eax = cpu->cpuid2_regs[0];
+            *ebx = cpu->cpuid2_regs[1];
+            *ecx = cpu->cpuid2_regs[2];
+            *edx = cpu->cpuid2_regs[3];
+            break;
+        }
+
         if (env->enable_legacy_cpuid2_cache) {
             caches = &legacy_intel_cpuid2_cache_info;
         } else if (env->enable_legacy_vendor_cache) {
@@ -10827,6 +10835,10 @@ static const Property x86_cpu_properties[] = {
      * own cache information (see x86_cpu_load_def()).
      */
     DEFINE_PROP_BOOL("legacy-cache", X86CPU, legacy_cache, true),
+    DEFINE_PROP_UINT32("x-cpuid2-eax", X86CPU, cpuid2_regs[0], 0),
+    DEFINE_PROP_UINT32("x-cpuid2-ebx", X86CPU, cpuid2_regs[1], 0),
+    DEFINE_PROP_UINT32("x-cpuid2-ecx", X86CPU, cpuid2_regs[2], 0),
+    DEFINE_PROP_UINT32("x-cpuid2-edx", X86CPU, cpuid2_regs[3], 0),
     DEFINE_PROP_BOOL("x-consistent-cache", X86CPU, consistent_cache, true),
     DEFINE_PROP_BOOL("legacy-multi-node", X86CPU, legacy_multi_node, false),
     DEFINE_PROP_BOOL("xen-vapic", X86CPU, xen_vapic, false),

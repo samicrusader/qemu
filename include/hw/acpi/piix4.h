@@ -85,6 +85,7 @@ struct PIIX4PMState {
      */
     uint64_t gpi_pages;
     uint8_t gpi_page_idx;
+    bool extsmi_level;      /* last level on the "extsmi" input */
 };
 
 #endif
