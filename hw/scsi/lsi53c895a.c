@@ -251,6 +251,9 @@ struct LSIState {
      * and spins until bytes 1-3 read FFh, so the 875 identity reads them so.
      */
     bool no_istat1;
+    /* x-ssvid/x-ssid: PCI subsystem IDs (0 = keep the class default) */
+    uint32_t pci_ssvid;
+    uint32_t pci_ssid;
     /* The tag is a combination of the device ID and the SCSI tag.  */
     uint32_t select_tag;
     int command_complete;
@@ -2388,6 +2391,11 @@ static void lsi_scsi_realize(PCIDevice *dev, Error **errp)
 
     pci_conf = dev->config;
 
+    if (s->pci_ssvid || s->pci_ssid) {
+        pci_set_word(pci_conf + PCI_SUBSYSTEM_VENDOR_ID, s->pci_ssvid);
+        pci_set_word(pci_conf + PCI_SUBSYSTEM_ID, s->pci_ssid);
+    }
+
     /* PCI latency timer = 255 */
     pci_conf[PCI_LATENCY_TIMER] = 0xff;
     /* Interrupt pin A */
@@ -2429,6 +2437,8 @@ static void lsi_scsi_exit(PCIDevice *dev)
 
 static const Property lsi_properties[] = {
     DEFINE_PROP_BOOL("x-disc-priv", LSIState, honor_disc_priv, false),
+    DEFINE_PROP_UINT32("x-ssvid", LSIState, pci_ssvid, 0),
+    DEFINE_PROP_UINT32("x-ssid", LSIState, pci_ssid, 0),
 };
 
 static void lsi_class_init(ObjectClass *klass, const void *data)
