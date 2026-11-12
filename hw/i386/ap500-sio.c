@@ -9,9 +9,13 @@
  * entry (E000:C459) to choose between the ROM copy at E0000 and the flash
  * alias at FFFE0000.
  *
- * The part is not identified yet, so this is a register file only: global
- * registers 00h-2Fh, per-logical-device registers 30h-FFh, all reading back
- * what was written and 00h after power-on. No device behind it is modelled
+ * The part is a National Semiconductor PC87307 (board photo of a 1999
+ * system board 149872-001/402124-001: U-"SIO" marked PC87307-IBY/VUL), whose
+ * logical devices match what the ROM programs (0 KBC, 1 mouse, 2 RTC, 3 FDC,
+ * 4 parallel, 5 UART2, 6 UART1, 7 GPIO, 8 power management). Modelled as a
+ * register file: global registers 00h-2Fh, per-logical-device registers
+ * 30h-FFh, reading back what was written and 00h after power-on, except the
+ * read-only SID register (20h) = C0h, the PC87307's ID. No device behind it is modelled
  * (QEMU's fixed-address serial/parallel/floppy are separate).
  * See PrevueWork hollywood_work/ref/ap500.md.
  *
@@ -38,6 +42,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(AP500SioState, AP500_SIO)
 #define AP500_SIO_BASE      0x2e
 #define AP500_SIO_GLOBALS   0x30
 #define AP500_SIO_LDN_REG   0x07
+#define AP500_SIO_SID_REG   0x20
+#define AP500_SIO_SID       0xc0    /* PC87307 (PC97307 = CFh) */
 #define AP500_SIO_NLDN      16
 
 struct AP500SioState {
@@ -81,6 +87,9 @@ static void ap500_sio_write(void *opaque, hwaddr addr, uint64_t val,
         return;
     }
     trace_ap500_sio_write(s->global[AP500_SIO_LDN_REG], s->index, val);
+    if (s->index == AP500_SIO_SID_REG) {
+        return;                         /* SID is read-only */
+    }
     *ap500_sio_reg(s) = val;
 }
 
@@ -101,6 +110,7 @@ static void ap500_sio_reset(DeviceState *d)
     s->index = 0;
     memset(s->global, 0, sizeof(s->global));
     memset(s->ldn, 0, sizeof(s->ldn));
+    s->global[AP500_SIO_SID_REG] = AP500_SIO_SID;
 }
 
 static void ap500_sio_realize(DeviceState *dev, Error **errp)
