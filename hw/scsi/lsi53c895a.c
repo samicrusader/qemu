@@ -1981,6 +1981,9 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
            SCRIPTS register move instructions are.  */
         s->sfbr = val;
         break;
+    case 0x09: /* SOCL: read/write (low-level mode control lines); stored */
+        s->socl = val;
+        break;
     case 0x0a: case 0x0b:
         /* Openserver writes to these readonly registers on startup */
         return;
@@ -2039,6 +2042,9 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
         s->ctest5 = val;
         break;
     CASE_SET_REG24(dbc, 0x24)
+    case 0x27: /* DCMD: read/write on the 53C8xx (the AP500 ROM writes it) */
+        s->dcmd = val;
+        break;
     CASE_SET_REG32(dnad, 0x28)
     case 0x2c: /* DSP[0:7] */
         s->dsp &= 0xffffff00;
