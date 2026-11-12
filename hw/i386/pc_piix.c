@@ -1016,6 +1016,7 @@ static void pc_ap500_machine_options(MachineClass *m)
         { "lsi53c895a", "x-disc-priv", "on" },
         { "i82558b", "x-rx-flow", "on" },
         { "i8042", "x-ram-cmds", "on" },
+        { "isa-i8259", "x-edge-drop", "on" },
         { "i8257", "x-page-latch", "on" },
         { "mc146818rtc", "x-dow-counter", "on" },
         { "mc146818rtc", "x-upper128", "on" },
