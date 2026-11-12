@@ -198,6 +198,7 @@ static const Property pic_properties_common[] = {
     DEFINE_PROP_UINT32("elcr_addr", PICCommonState, elcr_addr,  -1),
     DEFINE_PROP_UINT8("elcr_mask", PICCommonState, elcr_mask,  -1),
     DEFINE_PROP_BIT("master", PICCommonState, master,  0, false),
+    DEFINE_PROP_BOOL("x-edge-drop", PICCommonState, edge_drop, false),
 };
 
 static void pic_common_class_init(ObjectClass *klass, const void *data)

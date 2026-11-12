@@ -148,6 +148,19 @@ static void pic_set_irq(void *opaque, int irq, int level)
             s->last_irr |= mask;
         } else {
             s->last_irr &= ~mask;
+            /*
+             * x-edge-drop: the 8259A needs IR held high until the first INTA;
+             * a request that goes away first is not delivered (the real chip
+             * answers a spurious IR7). Without this QEMU keeps the latched
+             * request and delivers it later - the Compaq AP500 ROM reads 8042
+             * RAM (cmd 30h) under CLI, the response byte raises IRQ1, the ROM
+             * polls it away, and at POPF INT 9 re-reads port 60h and queues it
+             * as a keystroke ("8"), which cancels NTLDR's countdown (TULSA 229).
+             * Off by default: devices that pulse an edge line rely on the latch.
+             */
+            if (s->edge_drop && !(s->isr & mask)) {
+                s->irr &= ~mask;
+            }
         }
     }
     pic_update_irq(s);
