@@ -159,6 +159,23 @@ static const TypeInfo ap500_sio_info = {
  */
 #define AP500_ASIC_PWRCTL   0x20
 #define AP500_ASIC_PWROFF   0x80
+/*
+ * Register C0h bit 0 is a latch the ROM sets once its power-on security
+ * setup has run (image 0x6EB23, after the 0C06h/0C07h password device).
+ * POST runs that setup (4000:10F0, from 0x60EA8) only while the bit is
+ * clear, and a diskette boot asks for the Setup password whenever it is
+ * set (F000:9D73 from D000:6A08). It is kept across warm resets; its
+ * power-on value is the property x-sec-latch: on (default, = the old FFh)
+ * skips that setup, so POST is clean, but a diskette boot (ROMPaq) asks for
+ * the Setup password; off = the real power-on state, no prompt, but the
+ * setup's port probes (F000:8D9A: 3F0h, 3F8h, 2F8h must read FFh) then see
+ * QEMU's always-decoding FDC/UARTs and POST logs 1151/1152/611 and waits at
+ * F1. The Super I/O never sets its UART/FDC activate bits (LDN 5/6/3 read 0
+ * while NT uses COM1/COM2), so gating decode on them is not right either
+ * (TULSA 229).
+ */
+#define AP500_ASIC_SECLATCH 0xc0
+#define AP500_ASIC_SECDONE  0x01
 #define TYPE_AP500_ASIC "ap500-asic"
 OBJECT_DECLARE_SIMPLE_TYPE(AP500AsicState, AP500_ASIC)
 
@@ -181,6 +198,8 @@ struct AP500AsicState {
     bitbang_i2c_interface bitbang;
     int sda_in;
     char *eeprom_drive;     /* -drive id backing the EEPROM, or NULL */
+    bool powered;           /* false until the first reset (power-on) */
+    bool sec_latch_on;      /* x-sec-latch: C0h bit 0 at power-on */
 };
 
 static uint64_t ap500_asic_read(void *opaque, hwaddr addr, unsigned size)
@@ -247,9 +266,14 @@ static void ap500_asic_reset(DeviceState *d)
 {
     AP500AsicState *s = AP500_ASIC(d);
 
+    uint8_t latch = s->powered ? s->reg[AP500_ASIC_SECLATCH] :
+                    s->sec_latch_on ? 0xff : 0xfe;
+
     s->index = 0;
     memset(s->reg, 0xff, sizeof(s->reg));
     s->reg[AP500_ASIC_PWRCTL] &= ~AP500_ASIC_PWROFF;   /* powered on */
+    s->reg[AP500_ASIC_SECLATCH] = latch;   /* survives warm resets */
+    s->powered = true;
     s->sda_in = 1;
 }
 
@@ -285,6 +309,7 @@ static void ap500_asic_realize(DeviceState *dev, Error **errp)
 
 static const Property ap500_asic_properties[] = {
     DEFINE_PROP_STRING("eeprom-drive", AP500AsicState, eeprom_drive),
+    DEFINE_PROP_BOOL("x-sec-latch", AP500AsicState, sec_latch_on, true),
 };
 
 static void ap500_asic_class_init(ObjectClass *klass, const void *data)
