@@ -511,6 +511,13 @@ static const struct {
      * NC3161 embedded 0E11:B0C6, NC3121 add-in 0E11:B0D7 (pci.ids).
      */
     { 0x8086, 0x1229, 0x05, 0 },
+    /*
+     * STB Velocity 4400 (RIVA TNT) on AGP: the chip loads its subsystem ID
+     * from the VBIOS (offset 54h of every STB 1.01/1.10 image: 10B4:274D),
+     * which is why the real units' Computer Setup lists "STB SYSTEMS" for
+     * Bus 1 Dev 0; QEMU's default would be 1AF4:1100.
+     */
+    { 0x10de, 0x0020, 0x04, 0, 0x10b4, 0x274d },
     { 0x10b4, 0x0100, 0x05, 0 },        /* STB Tulsa bridge */
     { 0x10b4, 0x0101, 0x05, 0x0400 },   /* STB Tulsa ATU: multimedia video */
     { 0x1131, 0x7146, 0x01, 0x0480 },   /* SAA7146: multimedia, other */
