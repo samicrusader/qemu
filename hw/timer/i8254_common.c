@@ -46,6 +46,7 @@ int pit_get_out(PITChannelState *s, int64_t current_time)
     uint64_t d;
     int out;
 
+    current_time = pit_eff_time(s, current_time);
     d = muldiv64(current_time - s->count_load_time, PIT_FREQ,
                  NANOSECONDS_PER_SECOND);
     switch (s->mode) {
@@ -66,7 +67,13 @@ int pit_get_out(PITChannelState *s, int64_t current_time)
         break;
     case 4:
     case 5:
-        out = (d == s->count);
+        /*
+         * Real 8254: OUT is high, and goes low for one clock at terminal
+         * count. QEMU has always had it inverted; x-gate-hold (8254
+         * fidelity for -M ap500) corrects it - Compaq Diagnostics' timer
+         * test watches OUT2 in mode 4 through port 61h.
+         */
+        out = s->gate_hold ? (d != s->count) : (d == s->count);
         break;
     }
     return out;

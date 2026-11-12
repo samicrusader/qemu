@@ -28,6 +28,7 @@
 #include "qemu/timer.h"
 #include "hw/timer/i8254.h"
 #include "hw/timer/i8254_internal.h"
+#include "hw/core/qdev-properties.h"
 #include "qom/object.h"
 #include "trace.h"
 
@@ -55,8 +56,8 @@ static int pit_get_count(PITChannelState *s)
     uint64_t d;
     int counter;
 
-    d = muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->count_load_time, PIT_FREQ,
-                 NANOSECONDS_PER_SECOND);
+    d = muldiv64(pit_eff_time(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) -
+                 s->count_load_time, PIT_FREQ, NANOSECONDS_PER_SECOND);
     switch(s->mode) {
     case 0:
     case 1:
@@ -83,7 +84,18 @@ static void pit_set_channel_gate(PITCommonState *s, PITChannelState *sc,
     default:
     case 0:
     case 4:
-        /* XXX: just disable/enable counting */
+        if (sc->gate_hold && sc->gate != val) {
+            int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+            if (!val) {
+                sc->gate_low_time = now;        /* stop counting */
+            } else {
+                /* resume where it stopped */
+                sc->count_load_time += now - sc->gate_low_time;
+                sc->gate = val;
+                pit_irq_timer_update(sc, now);
+            }
+        }
         break;
     case 1:
     case 5:
@@ -112,6 +124,9 @@ static inline void pit_load_count(PITChannelState *s, int val)
         val = 0x10000;
     s->count_load_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     s->count = val;
+    if (s->gate_hold && !s->gate) {
+        s->gate_low_time = s->count_load_time;  /* loaded, held */
+    }
     pit_irq_timer_update(s, s->count_load_time);
 }
 
@@ -342,6 +357,11 @@ static void pit_realizefn(DeviceState *dev, Error **errp)
     PITCommonState *pit = PIT_COMMON(dev);
     PITClass *pc = PIT_GET_CLASS(dev);
     PITChannelState *s;
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        pit->channels[i].gate_hold = pit->gate_hold;
+    }
 
     s = &pit->channels[0];
     /* the timer 0 is connected to an IRQ */
@@ -356,6 +376,10 @@ static void pit_realizefn(DeviceState *dev, Error **errp)
     pc->parent_realize(dev, errp);
 }
 
+static const Property pit_properties[] = {
+    DEFINE_PROP_BOOL("x-gate-hold", PITCommonState, gate_hold, false),
+};
+
 static void pit_class_initfn(ObjectClass *klass, const void *data)
 {
     PITClass *pc = PIT_CLASS(klass);
@@ -367,6 +391,7 @@ static void pit_class_initfn(ObjectClass *klass, const void *data)
     k->get_channel_info = pit_get_channel_info_common;
     k->post_load = pit_post_load;
     device_class_set_legacy_reset(dc, pit_reset);
+    device_class_set_props(dc, pit_properties);
 }
 
 static const TypeInfo pit_info = {
