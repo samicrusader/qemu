@@ -38,6 +38,7 @@
 #include "system/block-backend.h"
 #include "qapi/error.h"
 #include "system/runstate.h"
+#include "hw/core/irq.h"
 
 #define TYPE_AP500_SIO "ap500-sio"
 OBJECT_DECLARE_SIMPLE_TYPE(AP500SioState, AP500_SIO)
@@ -237,6 +238,29 @@ static const TypeInfo ap500_sio_info = {
 #define AP500_ASIC_PWRCTL   0x20
 #define AP500_ASIC_PWROFF   0x80
 /*
+ * Registers 21h-23h are the ASIC's event block, read by the SMM handler at
+ * image 0x3ACE4: pending = 21h & ~22h & ~23h. 21h is the event latch: a
+ * written 0 clears a bit and a written 1 leaves it alone (POST acks with
+ * 21h &= F8h etc.; the handler writes 21h ^ (~22h & ~23h), which only
+ * zeroes the enabled bits). 22h and 23h are masks (1 = masked). Bit 0
+ * is the front-panel power switch: the handler clears 20h bit 1 and, unless
+ * CMOS 94h bit 2 or 36h bit 4 is set, takes the soft-off path (image
+ * 0x3AB8E); otherwise it acks and does nothing. Any unmasked
+ * pending bit drives the "extsmi" output, wired to the PIIX4's EXTSMI#.
+ * A QEMU powerdown request (QMP system_powerdown) latches bit 0.
+ *
+ * Power-on values: 21h = 00h (nothing pending) and 23h = 00h. POST (image
+ * 0x5CEBA) programs 19h=00, 20h=48, 22h=FF, 23h=00 only when 23h bit 7
+ * reads 0, so 23h powers on with bit 7 clear; with the old FFh default it
+ * wrote 23h = 7Fh, masking every event, and 21h = FFh made bit 2 pend at
+ * each SMI.
+ */
+#define AP500_ASIC_EVSTS    0x21
+#define AP500_ASIC_EVMASK   0x22
+#define AP500_ASIC_EVMASK2  0x23
+#define AP500_ASIC_EV_PWRSW 0x01
+#define AP500_ASIC_EV_ALL   0x3f
+/*
  * Register C0h bit 0 is a latch the ROM sets once its power-on security
  * setup has run (image 0x6EB23, after the 0C06h/0C07h password device).
  * POST runs that setup (4000:10F0, from 0x60EA8) only while the bit is
@@ -277,7 +301,26 @@ struct AP500AsicState {
     char *eeprom_drive;     /* -drive id backing the EEPROM, or NULL */
     bool powered;           /* false until the first reset (power-on) */
     bool sec_latch_on;      /* x-sec-latch: C0h bit 0 at power-on */
+    qemu_irq extsmi;        /* to PIIX4 EXTSMI# */
+    Notifier powerdown;
 };
+
+static void ap500_asic_update_extsmi(AP500AsicState *s)
+{
+    uint8_t ev = s->reg[AP500_ASIC_EVSTS] & ~s->reg[AP500_ASIC_EVMASK] &
+                 ~s->reg[AP500_ASIC_EVMASK2] & AP500_ASIC_EV_ALL;
+
+    qemu_set_irq(s->extsmi, ev != 0);
+}
+
+static void ap500_asic_powerdown(Notifier *n, void *opaque)
+{
+    AP500AsicState *s = container_of(n, AP500AsicState, powerdown);
+
+    s->reg[AP500_ASIC_EVSTS] |= AP500_ASIC_EV_PWRSW;
+    trace_ap500_asic_write(AP500_ASIC_EVSTS, s->reg[AP500_ASIC_EVSTS]);
+    ap500_asic_update_extsmi(s);
+}
 
 static uint64_t ap500_asic_read(void *opaque, hwaddr addr, unsigned size)
 {
@@ -318,6 +361,9 @@ static void ap500_asic_write(void *opaque, hwaddr addr, uint64_t val,
         qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
         return;
     }
+    if (s->index == AP500_ASIC_EVSTS) {
+        val &= s->reg[s->index];        /* event latch: write 0 to clear */
+    }
     s->reg[s->index] = val;
     if (s->index == AP500_ASIC_I2C) {
         bitbang_i2c_set(&s->bitbang, BITBANG_I2C_SCL,
@@ -326,6 +372,9 @@ static void ap500_asic_write(void *opaque, hwaddr addr, uint64_t val,
                                     !!(val & AP500_ASIC_SDA_OUT));
     } else {
         trace_ap500_asic_write(s->index, val);
+    }
+    if (s->index >= AP500_ASIC_EVSTS && s->index <= AP500_ASIC_EVMASK2) {
+        ap500_asic_update_extsmi(s);
     }
 }
 
@@ -350,6 +399,9 @@ static void ap500_asic_reset(DeviceState *d)
     memset(s->reg, 0xff, sizeof(s->reg));
     s->reg[AP500_ASIC_PWRCTL] &= ~AP500_ASIC_PWROFF;   /* powered on */
     s->reg[AP500_ASIC_SECLATCH] = latch;   /* survives warm resets */
+    s->reg[AP500_ASIC_EVSTS] = 0;
+    s->reg[AP500_ASIC_EVMASK2] = 0;
+    ap500_asic_update_extsmi(s);
     s->powered = true;
     s->sda_in = 1;
 }
@@ -362,6 +414,9 @@ static void ap500_asic_realize(DeviceState *dev, Error **errp)
                           "ap500-asic", 2);
     isa_register_ioport(ISA_DEVICE(dev), &s->io, AP500_ASIC_BASE);
     s->bus = i2c_init_bus(dev, "i2c");
+    qdev_init_gpio_out_named(dev, &s->extsmi, "extsmi", 1);
+    s->powerdown.notify = ap500_asic_powerdown;
+    qemu_register_powerdown_notifier(&s->powerdown);
     bitbang_i2c_init(&s->bitbang, s->bus);
     if (s->eeprom_drive) {
         /* persistent: serial number and config survive between runs */

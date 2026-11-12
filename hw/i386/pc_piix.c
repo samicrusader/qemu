@@ -593,7 +593,13 @@ static int ap500_pci_slot_get_pirq(PCIDevice *pci_dev, int pci_intx)
  * not a dump of a Compaq part: x8 SDRAMs, 4 internal banks, 4096 rows,
  * 128 MB per module row (512 cols = 64 MB), 72-bit wide, PC100 timings.
  */
-static void ap500_spd_fill(uint8_t *spd, unsigned module_mb)
+/* -M ap500,dimms=...,dimm-type=... (one machine instance per process) */
+static char *ap500_dimms;
+static char *ap500_dimm_type;
+
+enum { AP500_DIMM_REG_ECC, AP500_DIMM_ECC, AP500_DIMM_UNBUF };
+
+static void ap500_spd_fill(uint8_t *spd, unsigned module_mb, int type)
 {
     unsigned cols = module_mb == 64 ? 9 : 10;
     unsigned rows = module_mb == 256 ? 2 : 1;
@@ -608,22 +614,22 @@ static void ap500_spd_fill(uint8_t *spd, unsigned module_mb)
     spd[3] = 12;            /* row address bits */
     spd[4] = cols;          /* column address bits */
     spd[5] = rows;          /* module rows (physical banks) */
-    spd[6] = 72;            /* data width (with ECC) */
+    spd[6] = type == AP500_DIMM_UNBUF ? 64 : 72;    /* data width */
     spd[7] = 0;
     spd[8] = 0x01;          /* interface: LVTTL */
     spd[9] = 0xa0;          /* tCK at max CL: 10 ns */
     spd[10] = 0x60;         /* tAC: 6 ns */
-    spd[11] = 0x02;         /* configuration: ECC */
+    spd[11] = type == AP500_DIMM_UNBUF ? 0x00 : 0x02;   /* ECC or none */
     spd[12] = 0x80;         /* refresh: 15.625 us, self refresh */
     spd[13] = 8;            /* primary SDRAM width */
-    spd[14] = 8;            /* ECC SDRAM width */
+    spd[14] = type == AP500_DIMM_UNBUF ? 0 : 8;     /* ECC SDRAM width */
     spd[15] = 0x01;         /* tCCD: 1 clock */
     spd[16] = 0x8f;         /* burst lengths 1,2,4,8,page */
     spd[17] = 4;            /* internal banks */
     spd[18] = 0x06;         /* CAS latencies 2,3 */
     spd[19] = 0x01;         /* CS latency 0 */
     spd[20] = 0x01;         /* WE latency 0 */
-    spd[21] = 0x1f;         /* registered address/control, PLL */
+    spd[21] = type == AP500_DIMM_REG_ECC ? 0x1f : 0x00; /* registered + PLL */
     spd[22] = 0x0e;         /* device attributes */
     spd[23] = 0xa0;         /* tCK at CL-1 */
     spd[24] = 0x60;         /* tAC at CL-1 */
@@ -676,24 +682,77 @@ static void pc_ap500_init(MachineState *machine)
     unsigned mb = machine->ram_size / MiB;
     unsigned module_mb, nmod, i;
 
+    unsigned slot_mb[4] = { 0 };
+    unsigned total = 0;
+    int type = AP500_DIMM_REG_ECC;
+
     if (machine->ram_size % MiB) {
         error_report("ap500: -m must be a whole number of MB");
         exit(1);
     }
-    if (mb == 64 || mb == 128) {
-        module_mb = mb;
-        nmod = 1;
-    } else if (mb % 256 == 0 && mb >= 256 && mb <= 1024) {
-        module_mb = 256;
-        nmod = mb / 256;
+    if (ap500_dimm_type) {
+        if (!strcmp(ap500_dimm_type, "registered-ecc")) {
+            type = AP500_DIMM_REG_ECC;
+        } else if (!strcmp(ap500_dimm_type, "ecc")) {
+            type = AP500_DIMM_ECC;
+        } else if (!strcmp(ap500_dimm_type, "unbuffered")) {
+            type = AP500_DIMM_UNBUF;
+        } else {
+            error_report("ap500: dimm-type must be registered-ecc, ecc or "
+                         "unbuffered");
+            exit(1);
+        }
+    }
+    if (ap500_dimms && *ap500_dimms) {
+        /*
+         * dimms=128:128[:0:0] (or 128/128; "," works too but must be doubled
+         * inside -M): module size per slot (DIMM 1-4), 0 = empty
+         */
+        gchar **v = g_strsplit_set(ap500_dimms, ",:/", -1);
+
+        nmod = g_strv_length(v);
+        if (nmod > 4) {
+            error_report("ap500: dimms= takes at most 4 slots");
+            exit(1);
+        }
+        for (i = 0; i < nmod; i++) {
+            slot_mb[i] = strtoul(v[i], NULL, 0);
+            if (slot_mb[i] && slot_mb[i] != 64 && slot_mb[i] != 128 &&
+                slot_mb[i] != 256) {
+                error_report("ap500: DIMM %u: %u MB (64, 128, 256 or 0)",
+                             i + 1, slot_mb[i]);
+                exit(1);
+            }
+            total += slot_mb[i];
+        }
+        g_strfreev(v);
+        if (total != mb) {
+            error_report("ap500: dimms= adds up to %u MB but -m is %u MB",
+                         total, mb);
+            exit(1);
+        }
+        nmod = 4;
     } else {
-        error_report("ap500: -m must be 64, 128 or 256..1024 in 256 MB steps "
-                     "(registered ECC DIMMs of 64/128/256 MB, 4 slots)");
-        exit(1);
+        if (mb == 64 || mb == 128) {
+            module_mb = mb;
+            nmod = 1;
+        } else if (mb % 256 == 0 && mb >= 256 && mb <= 1024) {
+            module_mb = 256;
+            nmod = mb / 256;
+        } else {
+            error_report("ap500: -m must be 64, 128 or 256..1024 in 256 MB "
+                         "steps, or give the slots with dimms=");
+            exit(1);
+        }
+        for (i = 0; i < nmod; i++) {
+            slot_mb[i] = module_mb;
+        }
     }
     memset(spd, 0, sizeof(spd));
     for (i = 0; i < nmod; i++) {
-        ap500_spd_fill(spd + i * AP500_SPD_SIZE, module_mb);
+        if (slot_mb[i]) {
+            ap500_spd_fill(spd + i * AP500_SPD_SIZE, slot_mb[i], type);
+        }
     }
     pc_init1(machine, TYPE_I440BX_PCI_DEVICE, AP500_SOUTH_BRIDGE_DEVFN,
              spd, nmod * AP500_SPD_SIZE);
@@ -718,9 +777,18 @@ static void pc_ap500_init(MachineState *machine)
     isa_create_simple(ISA_BUS(object_resolve_path_type("", TYPE_ISA_BUS,
                                                        NULL)),
                       "ap500-sio");
-    isa_create_simple(ISA_BUS(object_resolve_path_type("", TYPE_ISA_BUS,
-                                                       NULL)),
-                      "ap500-asic");
+    {
+        /* power switch: ASIC event register -> PIIX4 EXTSMI# */
+        ISADevice *asic = isa_create_simple(
+            ISA_BUS(object_resolve_path_type("", TYPE_ISA_BUS, NULL)),
+            "ap500-asic");
+        Object *pm = object_resolve_path_type("", TYPE_PIIX4_PM, NULL);
+
+        if (pm) {
+            qdev_connect_gpio_out_named(DEVICE(asic), "extsmi", 0,
+                qdev_get_gpio_in_named(DEVICE(pm), "extsmi", 0));
+        }
+    }
     {
         Object *phb = object_resolve_path("/machine/i440fx", NULL);
         MemoryRegion *pci_mem = MEMORY_REGION(
@@ -1019,6 +1087,28 @@ static void pc_i440fx_machine_4_1_options(MachineClass *m)
 
 DEFINE_I440FX_MACHINE(4, 1);
 
+static char *ap500_get_dimms(Object *obj, Error **errp)
+{
+    return g_strdup(ap500_dimms ? ap500_dimms : "");
+}
+
+static void ap500_set_dimms(Object *obj, const char *val, Error **errp)
+{
+    g_free(ap500_dimms);
+    ap500_dimms = g_strdup(val);
+}
+
+static char *ap500_get_dimm_type(Object *obj, Error **errp)
+{
+    return g_strdup(ap500_dimm_type ? ap500_dimm_type : "registered-ecc");
+}
+
+static void ap500_set_dimm_type(Object *obj, const char *val, Error **errp)
+{
+    g_free(ap500_dimm_type);
+    ap500_dimm_type = g_strdup(val);
+}
+
 static void pc_ap500_machine_options(MachineClass *m)
 {
     PCMachineClass *pcmc = PC_MACHINE_CLASS(m);
@@ -1041,13 +1131,15 @@ static void pc_ap500_machine_options(MachineClass *m)
         { "mc146818rtc", "x-ds-banks", "on" },
         { "isa-pit", "x-gate-hold", "on" },
         /*
-         * Strap/sensor pages behind GPIREG (ROM E000:7CD3): page 2 = 6Fh
-         * (500 MHz, fan OK bit 1, temperature OK bits 0+2), page 3 = 10h
+         * Strap/sensor pages behind GPIREG (ROM E000:7CD3): page 2 = 2Fh
+         * (bits 7:3 = CPU speed: 28h 400, A8h 450, 68h 500, E8h 550, 18h
+         * 600 MHz - the TV Guide units are Pentium II 400s; fan OK bit 1,
+         * temperature OK bits 0+2), page 3 = 10h
          * (AP500, CPU socket 1 empty/terminator: no 212 with -smp 1),
          * page 5 = 0 (terminator present). Otherwise POST shows 0 MHz,
          * 1610, 1611, 212 and stops for F1.
          */
-        { TYPE_PIIX4_PM, "x-gpi-pages", "0x106f0000" },
+        { TYPE_PIIX4_PM, "x-gpi-pages", "0x102f0000" },
         /*
          * NT 4.0 switches CR3 a few thousand times a second under
          * Hollywood; each switch emptied the TB jump cache and ~47 % of
@@ -1064,6 +1156,16 @@ static void pc_ap500_machine_options(MachineClass *m)
     m->desc = "Compaq Professional Workstation AP500 (440BX + PIIX4, 1998)";
     m->default_machine_opts = NULL;
     m->default_cpu_type = X86_CPU_TYPE_NAME("pentium2");
+
+    object_class_property_add_str(OBJECT_CLASS(m), "dimms",
+                                  ap500_get_dimms, ap500_set_dimms);
+    object_class_property_set_description(OBJECT_CLASS(m), "dimms",
+        "DIMM sizes in MB per slot 1-4, e.g. 128:128 (0 = empty; 64/128/256; "
+        "must add up to -m). Default: derived from -m");
+    object_class_property_add_str(OBJECT_CLASS(m), "dimm-type",
+                                  ap500_get_dimm_type, ap500_set_dimm_type);
+    object_class_property_set_description(OBJECT_CLASS(m), "dimm-type",
+        "SPD module type: registered-ecc (default), ecc or unbuffered");
 }
 
 DEFINE_PC_MACHINE(ap500, "ap500", pc_ap500_init, pc_ap500_machine_options);
