@@ -15,7 +15,10 @@
  * 4 parallel, 5 UART2, 6 UART1, 7 GPIO, 8 power management). Modelled as a
  * register file: global registers 00h-2Fh, per-logical-device registers
  * 30h-FFh, reading back what was written and 00h after power-on, except the
- * read-only SID register (20h) = C0h, the PC87307's ID. No device behind it is modelled
+ * read-only SID register (20h) = C0h, the PC87307's ID; hard-reset values
+ * are the datasheet's (standard PC-AT addresses, UARTs/parallel inactive),
+ * and SIOC1 (21h) keeps its lockable scratch bits 7,6 - which the ROM uses
+ * as its ROM-shadow state flags. No device behind it is modelled
  * (QEMU's fixed-address serial/parallel/floppy are separate).
  * See PrevueWork hollywood_work/ref/ap500.md.
  *
@@ -45,6 +48,47 @@ OBJECT_DECLARE_SIMPLE_TYPE(AP500SioState, AP500_SIO)
 #define AP500_SIO_SID_REG   0x20
 #define AP500_SIO_SID       0xc0    /* PC87307 (PC97307 = CFh) */
 #define AP500_SIO_NLDN      16
+#define AP500_SIO_SIOC1     0x21
+#define AP500_SIO_SIOC1_LOCK    0x20    /* locks scratch bits 7,6 */
+#define AP500_SIO_SIOC1_SCRATCH 0xc0
+#define AP500_SIO_SIOC1_RO      0x10    /* XDB select: CFG1 strap */
+#define AP500_SIO_SIOC2     0x22
+
+/*
+ * Hard-reset values from the PC87307/PC97307 datasheet (March 1998),
+ * Tables 2-12 to 2-20. Straps assumed for this board: BADDR1,0 = 11
+ * (index/data at 2Eh/2Fh, Config state at reset), CFG0 = 1 (KBC, RTC and FDC
+ * wake up active), CFG1 = 0 (no X-Bus data buffer), SELCS = 0.
+ */
+static const struct { uint8_t ldn, reg, val; } ap500_sio_defaults[] = {
+    { 0, 0x30, 0x01 }, { 0, 0x61, 0x60 }, { 0, 0x63, 0x64 },   /* KBC */
+    { 0, 0x70, 0x01 }, { 0, 0x71, 0x02 }, { 0, 0x74, 0x04 }, { 0, 0x75, 0x04 },
+    { 1, 0x70, 0x0c }, { 1, 0x71, 0x02 }, { 1, 0x74, 0x04 }, { 1, 0x75, 0x04 },
+    { 2, 0x30, 0x01 }, { 2, 0x61, 0x70 }, { 2, 0x70, 0x08 },   /* RTC/APC */
+    { 2, 0x74, 0x04 }, { 2, 0x75, 0x04 },
+    { 3, 0x30, 0x01 }, { 3, 0x60, 0x03 }, { 3, 0x61, 0xf2 },   /* FDC */
+    { 3, 0x70, 0x06 }, { 3, 0x71, 0x03 }, { 3, 0x74, 0x02 }, { 3, 0x75, 0x04 },
+    { 4, 0x60, 0x02 }, { 4, 0x61, 0x78 }, { 4, 0x70, 0x07 },   /* parallel */
+    { 4, 0x74, 0x04 }, { 4, 0x75, 0x04 },
+    { 5, 0x60, 0x02 }, { 5, 0x61, 0xf8 }, { 5, 0x70, 0x03 },   /* UART2/IR */
+    { 5, 0x71, 0x03 }, { 5, 0x74, 0x04 }, { 5, 0x75, 0x04 },
+    { 6, 0x60, 0x03 }, { 6, 0x61, 0xf8 }, { 6, 0x70, 0x04 },   /* UART1 */
+    { 6, 0x71, 0x03 }, { 6, 0x74, 0x04 }, { 6, 0x75, 0x04 },
+    { 7, 0x74, 0x04 }, { 7, 0x75, 0x04 },                      /* GPIO */
+    { 8, 0x74, 0x04 }, { 8, 0x75, 0x04 },                      /* PM */
+};
+
+/* "Report no DMA assignment" registers: read-only 04h. */
+static bool ap500_sio_ro(uint8_t ldn, uint8_t reg)
+{
+    switch (reg) {
+    case 0x74:
+        return ldn != 3 && ldn != 4 && ldn != 5;
+    case 0x75:
+        return ldn != 5;
+    }
+    return false;
+}
 
 struct AP500SioState {
     ISADevice parent_obj;
@@ -90,6 +134,22 @@ static void ap500_sio_write(void *opaque, hwaddr addr, uint64_t val,
     if (s->index == AP500_SIO_SID_REG) {
         return;                         /* SID is read-only */
     }
+    if (s->index == AP500_SIO_SIOC1) {
+        uint8_t old = s->global[AP500_SIO_SIOC1];
+        uint8_t keep = AP500_SIO_SIOC1_RO;
+
+        if (old & AP500_SIO_SIOC1_LOCK) {
+            keep |= AP500_SIO_SIOC1_SCRATCH;
+        }
+        /* the lock bit is cleared only by a hardware reset */
+        s->global[AP500_SIO_SIOC1] = (old & keep) | (val & ~keep) |
+                                     (old & AP500_SIO_SIOC1_LOCK);
+        return;
+    }
+    if (s->index >= AP500_SIO_GLOBALS &&
+        ap500_sio_ro(s->global[AP500_SIO_LDN_REG], s->index)) {
+        return;
+    }
     *ap500_sio_reg(s) = val;
 }
 
@@ -111,6 +171,13 @@ static void ap500_sio_reset(DeviceState *d)
     memset(s->global, 0, sizeof(s->global));
     memset(s->ldn, 0, sizeof(s->ldn));
     s->global[AP500_SIO_SID_REG] = AP500_SIO_SID;
+    s->global[AP500_SIO_SIOC1] = 0x04;  /* PC-AT drive mode; SELCS = CFG1 = 0 */
+    s->global[AP500_SIO_SIOC2] = 0x03;  /* BADDR1,0 = 11: 2Eh/2Fh */
+    for (size_t i = 0; i < ARRAY_SIZE(ap500_sio_defaults); i++) {
+        s->ldn[ap500_sio_defaults[i].ldn]
+              [ap500_sio_defaults[i].reg - AP500_SIO_GLOBALS] =
+            ap500_sio_defaults[i].val;
+    }
 }
 
 static void ap500_sio_realize(DeviceState *dev, Error **errp)
