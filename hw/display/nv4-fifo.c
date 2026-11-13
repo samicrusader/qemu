@@ -361,8 +361,19 @@ typedef struct NV4Draw {
     int32_t cx0, cy0, cx1, cy1; /* exclusive right/bottom */
     NV4Obj *pat;
     uint32_t mask;              /* bits of the destination pixel */
+    bool key;                   /* source colour key active */
+    uint32_t keyval;
     int64_t dirty_lo, dirty_hi;
 } NV4Draw;
+
+/*
+ * CHROMA (0x57) colour key on an image object's SetContextColorKey (ctx 1,
+ * method 0x184).  The driver enables it by writing SET_COLOR (0x304) with
+ * the alpha bits for the destination depth set (8 bpp 0xFF00, 16 bpp
+ * 0xFFFF0000, 32 bpp 0xFF000000) and disables it by writing 0; source
+ * pixels equal to the key are not written.
+ */
+static void nv4_draw_key(NV4State *s, NV4Obj *o, NV4Draw *dw);
 
 static void nv4_draw_setup(NV4State *s, NV4Obj *o, NV4Draw *dw,
                            int clip_i, int pat_i, int rop_i, int surf_i)
@@ -444,6 +455,9 @@ static inline void nv4_plot(NV4Draw *dw, int x, int y, uint32_t src)
     if (a + dw->sf.bpp > s->vga.vram_size) {
         return;
     }
+    if (dw->key && !((src ^ dw->keyval) & dw->mask)) {
+        return;
+    }
     if (dw->rop == 0xcc) {
         v = src;
     } else {
@@ -514,6 +528,7 @@ static void nv4_blit(NV4State *s, NV4Obj *o)
     if (!dw.sf.ok || dw.sf.src < 0 || !w || !h) {
         return;
     }
+    nv4_draw_key(s, o, &dw);
     tmp = g_new(uint32_t, (size_t)w * h);
     for (int r = 0; r < h; r++) {
         for (int c = 0; c < w; c++) {
@@ -562,6 +577,7 @@ static void nv4_ifc_data(NV4State *s, NV4Obj *o, uint32_t data)
     if (!dw.sf.ok) {
         return;
     }
+    nv4_draw_key(s, o, &dw);
     /* the driver sends native-depth pixels, packed in little-endian dwords */
     n = 4 / dw.sf.bpp;
     for (int i = 0; i < n; i++) {
@@ -569,6 +585,180 @@ static void nv4_ifc_data(NV4State *s, NV4Obj *o, uint32_t data)
 
         nv4_stream_px(&dw, o, px, py, ow, iw, ih, v & dw.mask);
     }
+    nv4_draw_done(&dw);
+}
+
+static void nv4_draw_key(NV4State *s, NV4Obj *o, NV4Draw *dw)
+{
+    NV4Obj *k;
+    uint32_t amask, kv;
+
+    if (!o->ctx[1]) {
+        return;
+    }
+    k = nv4_obj(s, o->ctx[1]);
+    if (k->cls != 0x57 && k->cls != 0x17) {
+        return;
+    }
+    amask = dw->sf.bpp == 1 ? 0xff00 : dw->sf.bpp == 2 ? 0xffff0000
+                                                       : 0xff000000;
+    kv = R(k, 0x304);
+    if (kv & amask) {
+        dw->key = true;
+        dw->keyval = kv & dw->mask;
+    }
+}
+
+/*
+ * Stretched image from CPU (0x76), nearest neighbour: 0x304 SIZE_IN
+ * (w | h << 16, w even), 0x308 DELTA_DX_DU / 0x30C DELTA_DY_DV (dst per
+ * src, 12.20), 0x310/0x314 clip point/size, 0x318 POINT_12D4 (x | y << 16,
+ * 12.4; restarts the stream), pixels at 0x400.. in native depth.
+ * Contexts: 0x184 colour key, 0x188 pattern, 0x18C rop, 0x198 surface.
+ */
+static void nv4_sifc_data(NV4State *s, NV4Obj *o, uint32_t data)
+{
+    NV4Draw dw;
+    uint32_t iw = R(o, 0x304) & 0xffff, ih = R(o, 0x304) >> 16;
+    uint64_t dxdu = R(o, 0x308), dydv = R(o, 0x30c);
+    int32_t x0 = (int16_t)(R(o, 0x318) & 0xffff) >> 4;
+    int32_t y0 = (int16_t)(R(o, 0x318) >> 16) >> 4;
+    int32_t clx = (int16_t)(R(o, 0x310) & 0xffff);
+    int32_t cly = (int16_t)(R(o, 0x310) >> 16);
+    int n;
+
+    nv4_draw_setup(s, o, &dw, -1, 2, 3, 6);
+    if (!dw.sf.ok || !iw || !ih) {
+        return;
+    }
+    nv4_draw_key(s, o, &dw);
+    dw.cx0 = MAX(dw.cx0, clx);
+    dw.cy0 = MAX(dw.cy0, cly);
+    dw.cx1 = MIN(dw.cx1, clx + (int32_t)(R(o, 0x314) & 0xffff));
+    dw.cy1 = MIN(dw.cy1, cly + (int32_t)(R(o, 0x314) >> 16));
+    n = 4 / dw.sf.bpp;
+    for (int i = 0; i < n && o->sy < (int)ih; i++) {
+        uint32_t v = (dw.sf.bpp == 4 ? data : data >> (i * 8 * dw.sf.bpp)) &
+                     dw.mask;
+        int xa = x0 + (int)(((uint64_t)o->sx * dxdu) >> 20);
+        int xb = x0 + (int)(((uint64_t)(o->sx + 1) * dxdu) >> 20);
+        int ya = y0 + (int)(((uint64_t)o->sy * dydv) >> 20);
+        int yb = y0 + (int)(((uint64_t)(o->sy + 1) * dydv) >> 20);
+
+        for (int y = ya; y < yb; y++) {
+            for (int x = xa; x < xb; x++) {
+                nv4_plot(&dw, x, y, v);
+            }
+        }
+        if (++o->sx >= (int)iw) {
+            o->sx = 0;
+            o->sy++;
+        }
+    }
+    nv4_draw_done(&dw);
+}
+
+/* x8r8g8b8 -> destination depth (8 bpp: 3:3:2 approximation) */
+static uint32_t nv4_rgb_to_dst(NV4Draw *dw, uint32_t c)
+{
+    switch (dw->sf.bpp) {
+    case 2:
+        return ((c >> 8) & 0xf800) | ((c >> 5) & 0x7e0) | ((c >> 3) & 0x1f);
+    case 1:
+        return ((c >> 16) & 0xe0) | ((c >> 11) & 0x1c) | ((c >> 6) & 0x03);
+    default:
+        return c & 0xffffff;
+    }
+}
+
+static uint32_t nv4_yuv_rgb(int y, int u, int v)
+{
+    int c = y - 16, d = u - 128, e = v - 128;
+    int r = (298 * c + 409 * e + 128) >> 8;
+    int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+    int b = (298 * c + 516 * d + 128) >> 8;
+
+    r = MIN(MAX(r, 0), 255);
+    g = MIN(MAX(g, 0), 255);
+    b = MIN(MAX(b, 0), 255);
+    return r << 16 | g << 8 | b;
+}
+
+/*
+ * Scaled image from memory (0x77), nearest neighbour.  0x300 colour format
+ * (1 A1R5G5B5, 2 X1R5G5B5, 3 A8R8G8B8, 4 X8R8G8B8, 5 YUY2, 6 UYVY,
+ * 7 R5G6B5, 8 Y8), 0x308/0x30C clip point/size, 0x310/0x314 out point/size,
+ * 0x318 DU_DX, 0x31C DV_DY (12.20), 0x400 in size (w | h << 16), 0x404 in
+ * pitch (15:0; origin 23:16, filter 31:24 ignored), 0x408 in offset in the
+ * image DMA (0x184), 0x40C in point (12.4): starts the draw.  Contexts:
+ * 0x188 pattern, 0x18C rop, 0x198 surface.  The driver uses it for every
+ * VRAM->VRAM stretch and for FOURCC (YUV) sources.
+ */
+static void nv4_sifm(NV4State *s, NV4Obj *o)
+{
+    NV4Draw dw;
+    NV4Dma src = nv4_dma(s, o->ctx[1]);
+    uint32_t fmt = R(o, 0x300);
+    int sbpp = (fmt == 3 || fmt == 4) ? 4 : fmt == 8 || fmt == 9 ? 1 : 2;
+    bool yuv = fmt == 5 || fmt == 6;
+    uint32_t iw = R(o, 0x400) & 0xffff, ih = R(o, 0x400) >> 16;
+    uint32_t pitch = R(o, 0x404) & 0xffff, off = R(o, 0x408);
+    int32_t ox = (int16_t)(R(o, 0x310) & 0xffff);
+    int32_t oy = (int16_t)(R(o, 0x310) >> 16);
+    int32_t ow = R(o, 0x314) & 0xffff, oh = R(o, 0x314) >> 16;
+    int32_t clx = (int16_t)(R(o, 0x308) & 0xffff);
+    int32_t cly = (int16_t)(R(o, 0x308) >> 16);
+    uint64_t dudx = R(o, 0x318), dvdy = R(o, 0x31c);
+    /* in point 12.4 -> 12.20 */
+    uint64_t u0 = (uint64_t)(R(o, 0x40c) & 0xffff) << 16;
+    uint64_t v0 = (uint64_t)(R(o, 0x40c) >> 16) << 16;
+    uint8_t *row;
+    int last = -1;
+
+    nv4_draw_setup(s, o, &dw, -1, 2, 3, 6);
+    if (!dw.sf.ok || !iw || !ih || !src.ok) {
+        return;
+    }
+    dw.cx0 = MAX(dw.cx0, MAX(clx, ox));
+    dw.cy0 = MAX(dw.cy0, MAX(cly, oy));
+    dw.cx1 = MIN(dw.cx1, MIN(clx + (int32_t)(R(o, 0x30c) & 0xffff), ox + ow));
+    dw.cy1 = MIN(dw.cy1, MIN(cly + (int32_t)(R(o, 0x30c) >> 16), oy + oh));
+    row = g_malloc((size_t)iw * sbpp + 4);
+    for (int y = dw.cy0; y < dw.cy1; y++) {
+        int sy = (v0 + (uint64_t)(y - oy) * dvdy) >> 20;
+
+        if (sy >= (int)ih) {
+            break;
+        }
+        if (sy != last) {
+            nv4_dma_rw(s, &src, off + sy * pitch, row, iw * sbpp, false);
+            last = sy;
+        }
+        for (int x = dw.cx0; x < dw.cx1; x++) {
+            int sx = (u0 + (uint64_t)(x - ox) * dudx) >> 20;
+            uint32_t v;
+
+            if (sx >= (int)iw) {
+                break;
+            }
+            if (yuv) {
+                const uint8_t *p = row + (sx & ~1) * 2;
+                int y0 = fmt == 5 ? p[(sx & 1) * 2] : p[1 + (sx & 1) * 2];
+                int cb = fmt == 5 ? p[1] : p[0];
+                int cr = fmt == 5 ? p[3] : p[2];
+
+                v = nv4_rgb_to_dst(&dw, nv4_yuv_rgb(y0, cb, cr));
+            } else if (sbpp == 2) {
+                v = lduw_le_p(row + sx * 2);
+            } else if (sbpp == 4) {
+                v = ldl_le_p(row + sx * 4);
+            } else {
+                v = row[sx];
+            }
+            nv4_plot(&dw, x, y, v & dw.mask);
+        }
+    }
+    g_free(row);
     nv4_draw_done(&dw);
 }
 
@@ -786,6 +976,18 @@ static void nv4_gr_method(NV4State *s, int chid, NV4Obj *o, uint32_t m,
             nv4_blit(s, o);
         }
         return;
+    case 0x77:                                  /* scaled image from mem */
+        if (m == 0x40c) {
+            nv4_sifm(s, o);
+        }
+        return;
+    case 0x76:                                  /* stretched IFC */
+        if (m == 0x318) {
+            o->sx = o->sy = 0;
+        } else if (m >= 0x400 && m < 0x2000) {
+            nv4_sifc_data(s, o, v);
+        }
+        return;
     case 0x61:                                  /* IFC */
         if (m == 0x30c) {
             o->sx = o->sy = 0;
@@ -944,9 +1146,29 @@ static void nv4_fifo_trap(NV4State *s, int chid, uint32_t subc, uint32_t m,
 {
     uint32_t get = nv4_rreg(s, NV_PFIFO_CACHE1_GET) & 0x3fc;
     uint32_t i = get / 4;
+    uint32_t push1 = nv4_rreg(s, NV_PFIFO_CACHE1_PUSH1);
+    int cur = push1 & 0x1f;
+    /* a trap from inside the pusher is a DMA channel's; else PIO */
+    bool dma = s->fifo_busy;
 
+    if (cur != chid) {
+        /* CACHE1 context switch: park the old channel, load the new one */
+        static const hwaddr live[] = { NV_PFIFO_CACHE1_DMA_PUT,
+                                       NV_PFIFO_CACHE1_DMA_GET,
+                                       NV_PFIFO_CACHE1_DMA_INSTANCE };
+
+        for (int f = 0; f < 3; f++) {
+            nv4_ramin_wr32(s, nv4_ramfc(s, cur) + f * 4,
+                           nv4_rreg(s, live[f]));
+            nv4_wreg(s, live[f], nv4_ramin_rd32(s, nv4_ramfc(s, chid) + f * 4));
+        }
+    }
+    s->fifo_stall_dma = dma;
+    if (dma) {
+        s->dma_resume_chid = chid;
+    }
     nv4_wreg(s, NV_PFIFO_CACHE1_PUSH1,
-             (nv4_rreg(s, NV_PFIFO_CACHE1_PUSH1) & ~0x1fu) | chid);
+             (push1 & ~0x11fu) | chid | (dma ? 0x100 : 0));
     nv4_wreg(s, NV_PFIFO_CACHE1_METHOD + i * 8, m | (subc << 13));
     nv4_wreg(s, NV_PFIFO_CACHE1_DATA + i * 8, v);
     nv4_wreg(s, NV_PFIFO_CACHE1_PUT, (get + 4) & 0x3fc);
@@ -1009,6 +1231,7 @@ static bool nv4_pull(NV4State *s, int chid, uint32_t subc, uint32_t m,
     {
         NV4Obj *o = nv4_obj(s, c->subc_inst[subc]);
 
+        trace_nv4_gr_method(chid, o->cls, o->inst, m, v);
         if (o->cls == 0x4a && m >= 0x400 && m < 0x600) {
             nv4_gdi_rect_a(s, o, m, v);
             s->gr_methods++;
@@ -1069,6 +1292,9 @@ static void nv4_push_run(NV4State *s, int chid)
     }
     nv4_chan_set(s, chid, 1, get);
     s->fifo_busy = false;
+    if (!s->fifo_stalled && get == put) {
+        s->dma_resume_chid = -1;
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1078,9 +1304,10 @@ uint32_t nv4_fifo_user_read(NV4State *s, hwaddr off)
 {
     int chid = (off >> 16) & 0xf;
 
+    if ((off & 0x1fff) == 0x10) {               /* FREE, any subchannel */
+        return s->pioq_n >= 31 ? 0 : 0x7c - 4 * s->pioq_n;
+    }
     switch (off & 0xffff) {
-    case 0x10:                                  /* FREE */
-        return 0x7c;
     case 0x40:
         return nv4_chan_get(s, chid, 0);
     case 0x44:
@@ -1101,9 +1328,35 @@ void nv4_fifo_user_write(NV4State *s, hwaddr off, uint32_t val)
     }
     /* PIO: subchannel (sub >> 13), method (sub & 0x1ffc) */
     if ((sub & 0x1fff) >= 0x100 || (sub & 0x1fff) == 0) {
-        if (!s->fifo_stalled) {
-            nv4_pull(s, chid, (sub >> 13) & 7, sub & 0x1ffc, val);
+        if (s->fifo_stalled || s->pioq_n) {
+            if (s->pioq_n < NV4_PIOQ) {
+                unsigned i = (s->pioq_head + s->pioq_n++) % NV4_PIOQ;
+
+                s->pioq[i].chid = chid;
+                s->pioq[i].subc = (sub >> 13) & 7;
+                s->pioq[i].m = sub & 0x1ffc;
+                s->pioq[i].v = val;
+            } else {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "nv4: PIO write %05x dropped (queue full)\n",
+                              (unsigned)off);
+            }
+            return;
         }
+        nv4_pull(s, chid, (sub >> 13) & 7, sub & 0x1ffc, val);
+    }
+}
+
+/* replay PIO writes queued during a stall; stops if one traps again */
+static void nv4_pioq_drain(NV4State *s)
+{
+    while (s->pioq_n && !s->fifo_stalled) {
+        unsigned i = s->pioq_head;
+
+        s->pioq_head = (s->pioq_head + 1) % NV4_PIOQ;
+        s->pioq_n--;
+        nv4_pull(s, s->pioq[i].chid, s->pioq[i].subc, s->pioq[i].m,
+                 s->pioq[i].v);
     }
 }
 
@@ -1155,7 +1408,10 @@ void nv4_fifo_reg_written(NV4State *s, hwaddr a4)
     /* the RM took the software method: carry on with the push buffer */
     s->pull0_status = 0;
     s->fifo_stalled = false;
-    nv4_push_run(s, s->fifo_stall_chid);
+    nv4_pioq_drain(s);
+    if (!s->fifo_stalled && s->dma_resume_chid >= 0) {
+        nv4_push_run(s, s->dma_resume_chid);
+    }
 }
 
 static void nv4_obj_free(gpointer p)
@@ -1175,6 +1431,8 @@ void nv4_fifo_reset(NV4State *s)
     s->fifo_stalled = false;
     s->fifo_busy = false;
     s->pull0_status = 0;
+    s->pioq_head = s->pioq_n = 0;
+    s->dma_resume_chid = -1;
     g_hash_table_remove_all(s->objs);
 }
 

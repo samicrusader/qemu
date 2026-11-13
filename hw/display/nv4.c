@@ -33,6 +33,7 @@
 #include "qemu/log.h"
 #include "qapi/error.h"
 #include "hw/pci/pci_device.h"
+#include "hw/pci/pci_bus.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/display/vga.h"
 #include "hw/display/i2c-ddc.h"
@@ -112,14 +113,62 @@ static void nv4_alarm_cb(void *opaque)
 }
 
 /* PCRTC vertical blank, 60 Hz */
+/*
+ * Vertical timing from the CRTC: displayed lines (CR12/CR07/CR25) and the
+ * vertical total (CR06/CR07/CR25).  The frame is a fixed 60 Hz; the raster
+ * counter (0x600808) and the vblank interrupt both run on it, so the IRQ
+ * lands exactly as bit 16 goes up (the RM's vblank ISR spins on it).
+ */
+static void nv4_vtiming(NV4State *s, uint32_t *vis, uint32_t *tot)
+{
+    const uint8_t *cr = s->vga.cr;
+    uint32_t v = (cr[0x12] | ((cr[0x07] & 0x02) << 7) |
+                  ((cr[0x07] & 0x40) << 3) | ((cr[0x25] & 0x02) << 9)) + 1;
+    uint32_t t = (cr[0x06] | ((cr[0x07] & 0x01) << 8) |
+                  ((cr[0x07] & 0x20) << 4) | ((cr[0x25] & 0x01) << 10)) + 2;
+
+    if (v < 200 || t <= v || t > 2048) {
+        v = 480;
+        t = 525;
+    }
+    *vis = v;
+    *tot = t;
+}
+
+static uint32_t nv4_raster(NV4State *s)
+{
+    uint64_t f = NANOSECONDS_PER_SECOND / 60;
+    uint64_t t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) % f;
+    uint32_t vis, tot, line;
+
+    nv4_vtiming(s, &vis, &tot);
+    line = t * tot / f;
+    return (line >= vis ? 0x10000 : 0) | (line & 0x7ff);
+}
+
+static void nv4_vblank_arm(NV4State *s)
+{
+    uint64_t f = NANOSECONDS_PER_SECOND / 60;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t vis, tot;
+    int64_t next;
+
+    nv4_vtiming(s, &vis, &tot);
+    /* first line of vblank: ceil so the raster already reads bit 16 */
+    next = now - now % f + (f * vis + tot - 1) / tot;
+    if (next <= now) {
+        next += f;
+    }
+    timer_mod(s->vblank_timer, next);
+}
+
 static void nv4_vblank_cb(void *opaque)
 {
     NV4State *s = opaque;
 
     s->pcrtc_intr |= NV_PCRTC_INTR_VBLANK;
     nv4_update_irq(s);
-    timer_mod(s->vblank_timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
+    nv4_vblank_arm(s);
 }
 
 /* ------------------------------------------------------------------ */
@@ -243,14 +292,9 @@ static uint32_t nv4_read32(NV4State *s, hwaddr a4)
         return 0x10;                    /* empty */
     case NV_PGRAPH_STATUS:
         return 0;                       /* idle */
-    case NV_PCRTC_RASTER: {
-        /* bit 16 = in vertical blank; a 60 Hz frame with ~8 % blanking */
-        uint64_t f = NANOSECONDS_PER_SECOND / 60;
-        uint64_t t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) % f;
-        uint32_t line = t * 525 / f;
-
-        return (line >= 480 ? 0x10000 : 0) | line;
-    }
+    case NV_PCRTC_RASTER:
+        /* bit 16 = in vertical blank, 10:0 = scan line */
+        return nv4_raster(s);
     }
     if (a4 >= NV_PBUS_PCI && a4 < NV_PBUS_PCI + 0x100) {
         return pci_default_read_config(d, a4 - NV_PBUS_PCI, 4);
@@ -555,6 +599,12 @@ static void nv4_realize(PCIDevice *dev, Error **errp)
     qdev_realize(DEVICE(&s->ddc), BUS(s->ddc_bus), &error_abort);
     s->ddc_sda_in = 1;
 
+    if (s->straps == UINT32_MAX) {
+        s->straps = 0x000000d1 |
+                    (pci_bus_is_root(pci_get_bus(dev)) ? 0 : 0x00004000);
+    }
+    s->straps_init = s->straps;
+
     nv4_fifo_init(s);
     s->alarm_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nv4_alarm_cb, s);
     s->vblank_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nv4_vblank_cb, s);
@@ -579,11 +629,39 @@ static void nv4_exit(PCIDevice *dev)
     g_free(s->reg);
 }
 
+/*
+ * The chip loads its PCI subsystem ID from the VBIOS at power-up: offset
+ * 54h of the image (every STB Velocity 4400 image: 10B4:274D).  Without a
+ * ROM, QEMU's default stays.
+ */
+static void nv4_load_subsystem(NV4State *s)
+{
+    PCIDevice *pd = &s->parent_obj;
+    const uint8_t *rom;
+    uint16_t sv, sd;
+
+    if (!pd->has_rom || memory_region_size(&pd->rom) < 0x58) {
+        return;
+    }
+    rom = memory_region_get_ram_ptr(&pd->rom);
+    if (rom[0] != 0x55 || rom[1] != 0xaa) {
+        return;
+    }
+    sv = lduw_le_p(rom + 0x54);
+    sd = lduw_le_p(rom + 0x56);
+    if (sv && sv != 0xffff) {
+        pci_set_word(pd->config + PCI_SUBSYSTEM_VENDOR_ID, sv);
+        pci_set_word(pd->config + PCI_SUBSYSTEM_ID, sd);
+    }
+}
+
 static void nv4_reset(DeviceState *d)
 {
     NV4State *s = NV4_VGA(d);
 
     memset(s->reg, 0, NV4_REGFILE);
+    s->straps = s->straps_init;
+    nv4_load_subsystem(s);
     s->rma_addr = 0;
     s->rma_partial = 0;
     s->pbus_intr = s->pfifo_intr = s->pgraph_intr = 0;
@@ -592,8 +670,7 @@ static void nv4_reset(DeviceState *d)
     s->ddc_out = 0x30;
     s->ddc_sda_in = 1;
     timer_del(s->alarm_timer);
-    timer_mod(s->vblank_timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
+    nv4_vblank_arm(s);
     nv4_fifo_reset(s);
     s->disp_ext = false;
     s->disp_full = true;
@@ -607,8 +684,10 @@ static const Property nv4_properties[] = {
     /*
      * PEXTDEV straps: PCI_AD normal (0), 128-bit RAM (4), 14.318 MHz crystal
      * (6), TV NTSC (7:8 = 1; the Velocity 4400 has a Bt869), AGP bus (14).
+     * Default (all ones) = auto: 0xd1, plus the AGP bit when the card sits
+     * behind a bridge (the AGP slot) rather than on the root bus.
      */
-    DEFINE_PROP_UINT32("straps", NV4State, straps, 0x000040d1),
+    DEFINE_PROP_UINT32("straps", NV4State, straps, UINT32_MAX),
     /* PFB_BOOT_0: 16 MiB (1:0 = 3), 128-bit (2) */
     DEFINE_PROP_UINT32("pfb-boot0", NV4State, pfb_boot0, 0x00000007),
     DEFINE_EDID_PROPERTIES(NV4State, ddc.edid_info),

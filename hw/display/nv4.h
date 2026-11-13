@@ -131,6 +131,7 @@ struct NV4State {
 
     uint32_t boot0;             /* properties */
     uint32_t straps;
+    uint32_t straps_init;       /* power-up straps (property or auto) */
     uint32_t pfb_boot0;
 
     uint32_t rma_addr;
@@ -155,8 +156,14 @@ struct NV4State {
     NV4Chan chan[NV4_CHANNELS];
     bool fifo_stalled;          /* a software method waits in CACHE1 */
     int fifo_stall_chid;
+    bool fifo_stall_dma;        /* the stalled method came from the pusher */
+    int dma_resume_chid;        /* DMA channel parked mid-buffer, or -1 */
     bool fifo_busy;             /* re-entry guard */
-    uint32_t pull0_status;      /* CACHE1_PULL0 bits 4/8: read-only status */
+    uint32_t pull0_status;
+    /* PIO writes that arrive while the puller is stalled on a trap */
+#define NV4_PIOQ 32
+    struct { uint8_t chid, subc; uint16_t m; uint32_t v; } pioq[NV4_PIOQ];
+    unsigned pioq_head, pioq_n;      /* CACHE1_PULL0 bits 4/8: read-only status */
     GHashTable *objs;           /* instance -> NV4Obj */
     uint64_t gr_ops;            /* counters, for QOM */
     uint64_t gr_methods;
