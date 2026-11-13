@@ -1,80 +1,182 @@
 /*
- * NVIDIA RIVA TNT (NV4, 10de:0020) - VGA-level model for the STB Velocity 4400
- * that sits in the Compaq AP500's AGP slot (ref/ap500.md, the original box's
- * lspci: 01:00.0 NV4 rev 04).
+ * NVIDIA RIVA TNT (NV4, 10de:0020) for the STB Velocity 4400 that sits in the
+ * Compaq AP500's AGP slot (ref/ap500.md, the original box's lspci: 01:00.0
+ * NV4 rev 04).
  *
- * Scope: what the card's own VBIOS needs to POST and set VGA modes, and what
- * NT 4.0's stock VGA.SYS uses - the units never had an NVIDIA driver installed
- * (only VGA.SYS/vga.dll/vga256.dll in their SYSTEM hive). There is no PGRAPH,
- * PFIFO, DMA or 3D here.
+ * Two levels, one device:
+ *  - VGA: what the card's own VBIOS needs to POST and set VGA modes, and what
+ *    NT 4.0's stock VGA.SYS uses (the units ran VGA.SYS).
+ *  - The NVIDIA NT 4.0 driver 3.68 (nv4_mini.sys resource manager +
+ *    nv4_disp.dll): the engines it initialises and the 2D path it draws with
+ *    (ref/nv4-rm.md, ref/nv4-disp.md).
  *
- *   BAR0  16 MiB  NV registers: a sparse register store with the identity and
- *                 strap registers fixed, PTIMER from the virtual clock, and the
- *                 PRMVIO/PRMCIO/PRMDIO windows forwarded to the VGA core.
+ *   BAR0  16 MiB  NV registers.  Engines with behaviour (PMC, PBUS, PFIFO,
+ *                 PTIMER, PFB, PGRAPH, PCRTC, PRAMDAC) are decoded; anything
+ *                 else is a plain register file.  Interrupt status registers
+ *                 are write-1-to-clear and roll up into PMC_INTR_0 -> INTA.
+ *                 0x700000 PRAMIN = the last 1 MiB of VRAM; 0x800000 USER =
+ *                 the PFIFO channel submission area.
  *   BAR1  16 MiB  framebuffer = the VGA core's VRAM.
  *   ROM           the STB VBIOS (romfile=).
  *   I/O 3D0-3D3   real-mode access (RMA) to BAR0, register picked by CR38.
+ *   CR3E/CR3F     DDC: bit-banged I2C to an EDID (i2c-ddc at 0x50).
  *
- * Register offsets: envytools rnndb (pmc, nv3_pfb, pstraps, prma) and the
- * X.org nv driver's NV4 paths.
+ * Register offsets: envytools rnndb (pmc, pbus, nv4_pfifo, ptimer, nv3_pfb,
+ * pstraps, prma, nv4_pgraph), Linux nouveau nvkm nv04 engines and the X.org
+ * nv driver's NV4 paths.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
+#include "qemu/log.h"
 #include "qapi/error.h"
 #include "hw/pci/pci_device.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/display/vga.h"
+#include "hw/display/i2c-ddc.h"
+#include "hw/i2c/bitbang_i2c.h"
 #include "vga_int.h"
 #include "ui/console.h"
 #include "qemu/timer.h"
 #include "qom/object.h"
 #include "trace.h"
 
-#define TYPE_NV4_VGA "nv4-vga"
-OBJECT_DECLARE_SIMPLE_TYPE(NV4State, NV4_VGA)
+#include "nv4.h"
 
-#define NV4_MMIO_SIZE   (16 * MiB)
-#define NV4_VRAM_MB     16
+/* ------------------------------------------------------------------ */
+/* interrupts                                                          */
 
-/* registers with fixed contents */
-#define NV_PMC_BOOT_0       0x000000
-#define NV_PFB_BOOT_0       0x100000
-#define NV_PEXTDEV_STRAPS   0x101000
-#define NV_PTIMER_TIME_0    0x009400
-#define NV_PTIMER_TIME_1    0x009410
-#define NV_PRMVIO_BASE      0x0c0000
-#define NV_PRMCIO_BASE      0x601000
-#define NV_PRMDIO_BASE      0x681000
-#define NV_PROM_BASE        0x300000
-
-/* RMA (NV3:NV4 layout), selected through CR38 */
-#define NV_RMA_SIG          0x2b16d065
-
-struct NV4State {
-    PCIDevice parent_obj;
-
-    VGACommonState vga;
-    MemoryRegion mmio;
-    MemoryRegion rma_io;
-    GHashTable *regs;           /* offset -> value, everything not fixed */
-
-    uint32_t boot0;             /* properties */
-    uint32_t straps;
-    uint32_t pfb_boot0;
-
-    uint32_t rma_addr;
-    uint32_t rma_partial;
-};
-
-static uint32_t nv4_reg_get(NV4State *s, hwaddr addr)
+static uint32_t nv4_pmc_intr(NV4State *s)
 {
-    gpointer v = g_hash_table_lookup(s->regs, GUINT_TO_POINTER(addr));
+    uint32_t v = s->pmc_soft;
 
-    return GPOINTER_TO_UINT(v);
+    if (s->pmedia_intr & nv4_rreg(s, NV_PMEDIA_INTR_0 + 0x40)) {
+        v |= NV_PMC_INTR_PMEDIA;
+    }
+    if (s->pfifo_intr & nv4_rreg(s, NV_PFIFO_INTR_EN_0)) {
+        v |= NV_PMC_INTR_PFIFO;
+    }
+    if (s->pgraph_intr & nv4_rreg(s, NV_PGRAPH_INTR_EN)) {
+        v |= NV_PMC_INTR_PGRAPH;
+    }
+    if (s->pvideo_intr & nv4_rreg(s, NV_PVIDEO_INTR + 0x40)) {
+        v |= NV_PMC_INTR_PVIDEO;
+    }
+    if (s->ptimer_intr & nv4_rreg(s, NV_PTIMER_INTR_EN_0)) {
+        v |= NV_PMC_INTR_PTIMER;
+    }
+    if (s->pcrtc_intr & nv4_rreg(s, NV_PCRTC_INTR_EN_0)) {
+        v |= NV_PMC_INTR_PCRTC;
+    }
+    if (s->pbus_intr & nv4_rreg(s, NV_PBUS_INTR_EN_0)) {
+        v |= NV_PMC_INTR_PBUS;
+    }
+    return v;
 }
+
+void nv4_update_irq(NV4State *s)
+{
+    uint32_t en = nv4_rreg(s, NV_PMC_INTR_EN_0);
+    uint32_t pend = nv4_pmc_intr(s);
+    bool level = ((en & 1) && (pend & ~NV_PMC_INTR_SOFTWARE)) ||
+                 ((en & 2) && (pend & NV_PMC_INTR_SOFTWARE));
+
+    pci_set_irq(&s->parent_obj, level);
+}
+
+/* ------------------------------------------------------------------ */
+/* PTIMER: TIME counts nanoseconds (what the RM programs NUM/DEN for)  */
+
+static uint64_t nv4_ptimer_now(void)
+{
+    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+}
+
+static void nv4_alarm_arm(NV4State *s)
+{
+    uint32_t alarm = nv4_rreg(s, NV_PTIMER_ALARM_0);
+    uint64_t now = nv4_ptimer_now();
+    uint32_t delta = alarm - (uint32_t)now;   /* wraps like the 32-bit compare */
+
+    timer_mod(s->alarm_timer, now + (delta ? delta : 1));
+}
+
+static void nv4_alarm_cb(void *opaque)
+{
+    NV4State *s = opaque;
+
+    s->ptimer_intr |= 1;
+    nv4_update_irq(s);
+}
+
+/* PCRTC vertical blank, 60 Hz */
+static void nv4_vblank_cb(void *opaque)
+{
+    NV4State *s = opaque;
+
+    s->pcrtc_intr |= NV_PCRTC_INTR_VBLANK;
+    nv4_update_irq(s);
+    timer_mod(s->vblank_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
+}
+
+/* ------------------------------------------------------------------ */
+/* VGA ports with the NV extended CRTC hooks                           */
+
+static bool nv4_crtc_port(NV4State *s, uint32_t port)
+{
+    /* 3D5, or 3B5 in mono mode */
+    return port == 0x3d5 || port == 0x3b5;
+}
+
+static uint32_t nv4_vga_read(NV4State *s, uint32_t port)
+{
+    if (nv4_crtc_port(s, port) && s->vga.cr_index == NV_CIO_CRE_DDC_STATUS) {
+        /* lines read back as driven and-ed with the device */
+        uint8_t v = s->vga.cr[NV_CIO_CRE_DDC_STATUS] & ~0x0c;
+
+        if (s->ddc_out & 0x20) {
+            v |= 0x04;
+        }
+        if ((s->ddc_out & 0x10) && s->ddc_sda_in) {
+            v |= 0x08;
+        }
+        return v;
+    }
+    return vga_ioport_read(&s->vga, port);
+}
+
+static void nv4_vga_write(NV4State *s, uint32_t port, uint32_t val)
+{
+    vga_ioport_write(&s->vga, port, val);
+    if (nv4_crtc_port(s, port) && s->vga.cr_index == NV_CIO_CRE_DDC_WR) {
+        s->ddc_out = val;
+        bitbang_i2c_set(&s->ddc_bb, BITBANG_I2C_SCL, !!(val & 0x20));
+        s->ddc_sda_in = bitbang_i2c_set(&s->ddc_bb, BITBANG_I2C_SDA,
+                                        !!(val & 0x10));
+    }
+}
+
+static uint32_t nv4_portio_read(void *opaque, uint32_t addr)
+{
+    return nv4_vga_read(opaque, addr);
+}
+
+static void nv4_portio_write(void *opaque, uint32_t addr, uint32_t val)
+{
+    nv4_vga_write(opaque, addr, val);
+}
+
+static const MemoryRegionPortio nv4_vga_portio[] = {
+    { 0x04,  2, 1, .read = nv4_portio_read, .write = nv4_portio_write }, /* 3b4 */
+    { 0x0a,  1, 1, .read = nv4_portio_read, .write = nv4_portio_write }, /* 3ba */
+    { 0x10, 16, 1, .read = nv4_portio_read, .write = nv4_portio_write }, /* 3c0 */
+    { 0x24,  2, 1, .read = nv4_portio_read, .write = nv4_portio_write }, /* 3d4 */
+    { 0x2a,  1, 1, .read = nv4_portio_read, .write = nv4_portio_write }, /* 3da */
+    PORTIO_END_OF_LIST(),
+};
 
 static bool nv4_vga_window(hwaddr addr, hwaddr base, uint32_t *port)
 {
@@ -85,41 +187,159 @@ static bool nv4_vga_window(hwaddr addr, hwaddr base, uint32_t *port)
     return false;
 }
 
+/* ------------------------------------------------------------------ */
+/* PRAMIN                                                              */
+
+static inline uint32_t nv4_pramin_off(NV4State *s, hwaddr addr)
+{
+    return nv4_ramin_off(s, addr - NV_PRAMIN_BASE);
+}
+
+/* ------------------------------------------------------------------ */
+/* BAR0                                                                */
+
+static uint32_t *nv4_intr_reg(NV4State *s, hwaddr a4)
+{
+    switch (a4) {
+    case NV_PBUS_INTR_0:    return &s->pbus_intr;
+    case NV_PFIFO_INTR_0:   return &s->pfifo_intr;
+    case NV_PMEDIA_INTR_0:  return &s->pmedia_intr;
+    case NV_PVIDEO_INTR:    return &s->pvideo_intr;
+    case NV_PTIMER_INTR_0:  return &s->ptimer_intr;
+    case NV_PGRAPH_INTR:    return &s->pgraph_intr;
+    case NV_PCRTC_INTR_0:   return &s->pcrtc_intr;
+    }
+    return NULL;
+}
+
+static uint32_t nv4_read32(NV4State *s, hwaddr a4)
+{
+    uint32_t *ip = nv4_intr_reg(s, a4);
+    PCIDevice *d = &s->parent_obj;
+
+    uint32_t fv;
+
+    if (ip) {
+        return *ip;
+    }
+    if (a4 >= 0x2000 && a4 < 0x4000 && nv4_fifo_reg_read(s, a4, &fv)) {
+        return fv;
+    }
+    switch (a4) {
+    case NV_PMC_BOOT_0:
+        return s->boot0;
+    case NV_PMC_INTR_0:
+        return nv4_pmc_intr(s);
+    case NV_PFB_BOOT_0:
+        return s->pfb_boot0;
+    case NV_PEXTDEV_STRAPS:
+        return s->straps;
+    case NV_PTIMER_TIME_0:
+        return (uint32_t)nv4_ptimer_now() & ~0x1fu;
+    case NV_PTIMER_TIME_1:
+        return nv4_ptimer_now() >> 32;
+    case NV_PFIFO_RUNOUT_STATUS:
+    case NV_PFIFO_CACHE0_STATUS:
+        return 0x10;                    /* empty */
+    case NV_PGRAPH_STATUS:
+        return 0;                       /* idle */
+    case NV_PCRTC_RASTER: {
+        /* bit 16 = in vertical blank; a 60 Hz frame with ~8 % blanking */
+        uint64_t f = NANOSECONDS_PER_SECOND / 60;
+        uint64_t t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) % f;
+        uint32_t line = t * 525 / f;
+
+        return (line >= 480 ? 0x10000 : 0) | line;
+    }
+    }
+    if (a4 >= NV_PBUS_PCI && a4 < NV_PBUS_PCI + 0x100) {
+        return pci_default_read_config(d, a4 - NV_PBUS_PCI, 4);
+    }
+    return nv4_rreg(s, a4);
+}
+
+static void nv4_write32(NV4State *s, hwaddr a4, uint32_t val)
+{
+    uint32_t *ip = nv4_intr_reg(s, a4);
+    PCIDevice *d = &s->parent_obj;
+
+    if (ip) {
+        *ip &= ~val;
+        nv4_update_irq(s);
+        return;
+    }
+    switch (a4) {
+    case NV_PMC_BOOT_0:
+    case NV_PFB_BOOT_0:
+    case NV_PTIMER_TIME_0:
+    case NV_PTIMER_TIME_1:
+        return;
+    case NV_PMC_INTR_0:
+        s->pmc_soft = val & NV_PMC_INTR_SOFTWARE;
+        nv4_update_irq(s);
+        return;
+    case NV_PEXTDEV_STRAPS:
+        /* bit 31 = override enable: the written value replaces the straps */
+        if (val & 0x80000000u) {
+            s->straps = val & 0x7fffffffu;
+        }
+        return;
+    case NV_PTIMER_ALARM_0:
+        nv4_wreg(s, a4, val);
+        nv4_alarm_arm(s);
+        return;
+    case NV_PMC_INTR_EN_0:
+    case NV_PBUS_INTR_EN_0:
+    case NV_PFIFO_INTR_EN_0:
+    case NV_PMEDIA_INTR_0 + 0x40:
+    case NV_PVIDEO_INTR + 0x40:
+    case NV_PTIMER_INTR_EN_0:
+    case NV_PGRAPH_INTR_EN:
+    case NV_PCRTC_INTR_EN_0:
+        nv4_wreg(s, a4, val);
+        nv4_update_irq(s);
+        return;
+    }
+    if (a4 >= NV_PBUS_PCI && a4 < NV_PBUS_PCI + 0x100) {
+        pci_default_write_config(d, a4 - NV_PBUS_PCI, val, 4);
+        return;
+    }
+    nv4_wreg(s, a4, val);
+    if (a4 >= 0x2000 && a4 < 0x4000) {
+        nv4_fifo_reg_written(s, a4);
+    }
+}
+
 static uint64_t nv4_mmio_read(void *opaque, hwaddr addr, unsigned size)
 {
     NV4State *s = opaque;
     uint32_t port, val;
-    uint64_t ns;
+    hwaddr a4 = addr & ~3;
 
     if (nv4_vga_window(addr, NV_PRMVIO_BASE, &port) ||
         nv4_vga_window(addr, NV_PRMCIO_BASE, &port) ||
         nv4_vga_window(addr, NV_PRMDIO_BASE, &port)) {
-        val = vga_ioport_read(&s->vga, port);
+        val = nv4_vga_read(s, port);
         trace_nv4_mmio_vga(addr, port, val, 0);
         return val;
     }
+    if (addr >= NV_PRAMIN_BASE && addr < NV_PRAMIN_BASE + NV_PRAMIN_SIZE) {
+        uint32_t off = nv4_pramin_off(s, addr);
 
-    switch (addr & ~3) {
-    case NV_PMC_BOOT_0:
-        val = s->boot0;
-        break;
-    case NV_PFB_BOOT_0:
-        val = s->pfb_boot0;
-        break;
-    case NV_PEXTDEV_STRAPS:
-        val = s->straps;
-        break;
-    case NV_PTIMER_TIME_0:
-        ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-        val = (uint32_t)ns & ~0x1fu;
-        break;
-    case NV_PTIMER_TIME_1:
-        ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-        val = ns >> 32;
-        break;
-    default:
-        if (addr >= NV_PROM_BASE && addr < NV_PROM_BASE + 0x10000 &&
-            s->parent_obj.has_rom) {
+        val = 0;
+        for (unsigned i = 0; i < size; i++) {
+            val |= s->vga.vram_ptr[off + i] << (8 * i);
+        }
+        return val;
+    }
+    if (addr >= NV_USER_BASE) {
+        val = nv4_fifo_user_read(s, (addr - NV_USER_BASE) & ~3);
+        trace_nv4_mmio_read(addr, size, val);
+        return val >> ((addr & 3) * 8);
+    }
+    if (addr >= NV_PROM_BASE && addr < NV_PROM_BASE + 0x10000) {
+        val = 0xffffffffu;
+        if (s->parent_obj.has_rom) {
             /* PROM: the VBIOS image */
             uint8_t *rom = memory_region_get_ram_ptr(&s->parent_obj.rom);
             uint32_t off = addr - NV_PROM_BASE;
@@ -129,17 +349,18 @@ static uint64_t nv4_mmio_read(void *opaque, hwaddr addr, unsigned size)
             for (unsigned i = 0; i < size; i++) {
                 val |= (off + i < rsz ? rom[off + i] : 0xff) << (8 * i);
             }
-            trace_nv4_mmio_read(addr, size, val);
-            return val;
         }
-        val = nv4_reg_get(s, addr & ~3);
-        break;
+        return size == 4 ? val : val & ((1u << (size * 8)) - 1);
     }
+
+    val = nv4_read32(s, a4);
     val >>= (addr & 3) * 8;
     if (size < 4) {
         val &= (1u << (size * 8)) - 1;
     }
-    trace_nv4_mmio_read(addr, size, val);
+    if (a4 != NV_PTIMER_TIME_0 && a4 != NV_PTIMER_TIME_1) {
+        trace_nv4_mmio_read(addr, size, val);
+    }
     return val;
 }
 
@@ -155,31 +376,42 @@ static void nv4_mmio_write(void *opaque, hwaddr addr, uint64_t val,
         nv4_vga_window(addr, NV_PRMDIO_BASE, &port)) {
         trace_nv4_mmio_vga(addr, port, val, 1);
         for (unsigned i = 0; i < size; i++) {
-            vga_ioport_write(&s->vga, port + i, (val >> (8 * i)) & 0xff);
+            nv4_vga_write(s, port + i, (val >> (8 * i)) & 0xff);
         }
+        return;
+    }
+    if (addr >= NV_PRAMIN_BASE && addr < NV_PRAMIN_BASE + NV_PRAMIN_SIZE) {
+        uint32_t off = nv4_pramin_off(s, addr);
+
+        for (unsigned i = 0; i < size; i++) {
+            s->vga.vram_ptr[off + i] = val >> (8 * i);
+        }
+        memory_region_set_dirty(&s->vga.vram, off, size);
         return;
     }
     trace_nv4_mmio_write(addr, size, val);
-
-    switch (a4) {
-    case NV_PMC_BOOT_0:
-    case NV_PFB_BOOT_0:
-    case NV_PTIMER_TIME_0:
-    case NV_PTIMER_TIME_1:
-        return;
-    case NV_PEXTDEV_STRAPS:
-        /* bit 31 = override enable: the written value replaces the straps */
-        if (size == 4 && (val & 0x80000000u)) {
-            s->straps = val & 0x7fffffffu;
+    if (addr >= NV_USER_BASE) {
+        if (size == 4) {
+            nv4_fifo_user_write(s, addr - NV_USER_BASE, val);
         }
         return;
     }
+    if (addr >= NV_PROM_BASE && addr < NV_PROM_BASE + 0x10000) {
+        return;
+    }
+    if (size == 4) {
+        nv4_write32(s, a4, val);
+        return;
+    }
     shift = (addr & 3) * 8;
-    mask = (size == 4 ? 0xffffffffu : ((1u << (size * 8)) - 1)) << shift;
-    old = nv4_reg_get(s, a4);
-    g_hash_table_insert(s->regs, GUINT_TO_POINTER(a4),
-                        GUINT_TO_POINTER((old & ~mask) |
-                                         (((uint32_t)val << shift) & mask)));
+    mask = ((1u << (size * 8)) - 1) << shift;
+    old = nv4_read32(s, a4);
+    if (nv4_intr_reg(s, a4)) {
+        /* sub-dword W1C: only the written bytes clear */
+        nv4_write32(s, a4, ((uint32_t)val << shift) & mask);
+        return;
+    }
+    nv4_write32(s, a4, (old & ~mask) | (((uint32_t)val << shift) & mask));
 }
 
 static const MemoryRegionOps nv4_mmio_ops = {
@@ -292,15 +524,20 @@ static void nv4_realize(PCIDevice *dev, Error **errp)
     NV4State *s = NV4_VGA(dev);
     VGACommonState *vga = &s->vga;
 
-    s->regs = g_hash_table_new(g_direct_hash, g_direct_equal);
+    s->reg = g_malloc0(NV4_REGFILE);
 
     vga->vram_size_mb = NV4_VRAM_MB;
     if (!vga_common_init(vga, OBJECT(dev), errp)) {
         return;
     }
+    /* legacy ports go through nv4_vga_read/write for the CRTC extensions */
     vga_init(vga, OBJECT(dev), pci_address_space(dev),
-             pci_address_space_io(dev), true);
-    vga->con = qemu_graphic_console_create(DEVICE(dev), 0, vga->hw_ops, vga);
+             pci_address_space_io(dev), false);
+    portio_list_init(&s->vga_port_list, OBJECT(dev), nv4_vga_portio, s, "vga");
+    portio_list_set_flush_coalesced(&s->vga_port_list);
+    portio_list_add(&s->vga_port_list, pci_address_space_io(dev), 0x3b0);
+    s->vga_hw_ops = vga->hw_ops;
+    vga->con = qemu_graphic_console_create(DEVICE(dev), 0, &nv4_hw_ops, s);
 
     memory_region_init_io(&s->mmio, OBJECT(dev), &nv4_mmio_ops, s,
                           "nv4.mmio", NV4_MMIO_SIZE);
@@ -311,24 +548,57 @@ static void nv4_realize(PCIDevice *dev, Error **errp)
                           "nv4.rma", 4);
     memory_region_add_subregion(pci_address_space_io(dev), 0x3d0, &s->rma_io);
 
+    /* DDC on CR3E/CR3F */
+    s->ddc_bus = i2c_init_bus(DEVICE(dev), "nv4.ddc");
+    bitbang_i2c_init(&s->ddc_bb, s->ddc_bus);
+    i2c_slave_set_address(I2C_SLAVE(&s->ddc), 0x50);
+    qdev_realize(DEVICE(&s->ddc), BUS(s->ddc_bus), &error_abort);
+    s->ddc_sda_in = 1;
+
+    nv4_fifo_init(s);
+    s->alarm_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nv4_alarm_cb, s);
+    s->vblank_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nv4_vblank_cb, s);
+
     pci_config_set_interrupt_pin(dev->config, 1);
+}
+
+static void nv4_init(Object *obj)
+{
+    NV4State *s = NV4_VGA(obj);
+
+    object_initialize_child(obj, "edid", &s->ddc, TYPE_I2CDDC);
 }
 
 static void nv4_exit(PCIDevice *dev)
 {
     NV4State *s = NV4_VGA(dev);
 
-    g_hash_table_destroy(s->regs);
+    timer_free(s->alarm_timer);
+    timer_free(s->vblank_timer);
+    nv4_fifo_finalize(s);
+    g_free(s->reg);
 }
 
 static void nv4_reset(DeviceState *d)
 {
     NV4State *s = NV4_VGA(d);
 
-    g_hash_table_remove_all(s->regs);
+    memset(s->reg, 0, NV4_REGFILE);
     s->rma_addr = 0;
     s->rma_partial = 0;
+    s->pbus_intr = s->pfifo_intr = s->pgraph_intr = 0;
+    s->ptimer_intr = s->pcrtc_intr = s->pmedia_intr = s->pvideo_intr = 0;
+    s->pmc_soft = 0;
+    s->ddc_out = 0x30;
+    s->ddc_sda_in = 1;
+    timer_del(s->alarm_timer);
+    timer_mod(s->vblank_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
+    nv4_fifo_reset(s);
+    s->disp_ext = false;
+    s->disp_full = true;
     vga_common_reset(&s->vga);
+    pci_set_irq(&s->parent_obj, 0);
 }
 
 static const Property nv4_properties[] = {
@@ -341,6 +611,7 @@ static const Property nv4_properties[] = {
     DEFINE_PROP_UINT32("straps", NV4State, straps, 0x000040d1),
     /* PFB_BOOT_0: 16 MiB (1:0 = 3), 128-bit (2) */
     DEFINE_PROP_UINT32("pfb-boot0", NV4State, pfb_boot0, 0x00000007),
+    DEFINE_EDID_PROPERTIES(NV4State, ddc.edid_info),
 };
 
 static void nv4_class_init(ObjectClass *klass, const void *data)
@@ -357,7 +628,7 @@ static void nv4_class_init(ObjectClass *klass, const void *data)
     k->romfile = "";
     device_class_set_legacy_reset(dc, nv4_reset);
     device_class_set_props(dc, nv4_properties);
-    dc->desc = "NVIDIA RIVA TNT (NV4), VGA-level (STB Velocity 4400)";
+    dc->desc = "NVIDIA RIVA TNT (NV4) (STB Velocity 4400)";
     set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
 }
 
@@ -365,6 +636,7 @@ static const TypeInfo nv4_info = {
     .name          = TYPE_NV4_VGA,
     .parent        = TYPE_PCI_DEVICE,
     .instance_size = sizeof(NV4State),
+    .instance_init = nv4_init,
     .class_init    = nv4_class_init,
     .interfaces = (const InterfaceInfo[]) {
         { INTERFACE_CONVENTIONAL_PCI_DEVICE },
