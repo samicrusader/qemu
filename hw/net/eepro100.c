@@ -44,6 +44,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
+#include "qemu/log.h"
 #include "hw/pci/pci_device.h"
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
@@ -121,6 +122,7 @@
 #define  CU_NOP         0x0000  /* No operation. */
 #define  CU_START       0x0010  /* CU start. */
 #define  CU_RESUME      0x0020  /* CU resume. */
+#define  CU_HPQ_START   0x0030  /* CU high priority queue start (82559+). */
 #define  CU_STATSADDR   0x0040  /* Load dump counters address. */
 #define  CU_SHOWSTATS   0x0050  /* Dump statistical counters. */
 #define  CU_CMD_BASE    0x0060  /* Load CU base address. */
@@ -297,6 +299,7 @@ typedef struct {
      * with a 1 ms timer as a backstop.
      */
     bool cu_parked;
+    bool cu_in_hpq;             /* walking the high priority queue */
     bool cu_work_queued;
     bool cu_in_work;
     QEMUBH *cu_bh;
@@ -311,6 +314,14 @@ typedef struct {
      * serial EEPROM; a board vendor's ID, e.g. Compaq 0E11:B0C6 NC3161) */
     uint32_t ssvid;
     uint32_t ssid;
+    /*
+     * x-eeprom-words: board-specific serial EEPROM words, each entry
+     * (word index << 16) | value, applied over the defaults (MAC, ID, PHY)
+     * before the checksum word is computed. A board's own data goes here,
+     * e.g. MSN TV 2's hardware-entropy words 16-21.
+     */
+    uint32_t eeprom_words_len;
+    uint32_t *eeprom_words;
 } EEPRO100State;
 
 /* Word indices in EEPROM. */
@@ -506,6 +517,29 @@ static void eepro100_fcp_interrupt(EEPRO100State * s)
 }
 #endif
 
+/*
+ * Size of the statistical counters dump, from configuration byte 6:
+ * bit 5 set alone gives the 82557 compatible 16 counters, bit 5 clear the
+ * 82558 19 counters, and bits 5 and 2 set the 82559 TCO counters (80
+ * bytes); bit 2 alone is reserved.  The dump completion word follows the
+ * block and drivers poll for it there, so this follows every Configure.
+ */
+static void eepro100_update_stats_size(EEPRO100State *s)
+{
+    E100PCIDeviceInfo *info = eepro100_get_class(s);
+    uint8_t byte6 = s->configuration[6];
+
+    if (!(byte6 & BIT(5)) && info->stats_size >= 76) {
+        s->stats_size = 76;
+    } else if ((byte6 & BIT(5)) && (byte6 & BIT(2)) &&
+               info->stats_size >= 80) {
+        s->stats_size = 80;
+    } else {
+        s->stats_size = 64;
+    }
+    assert(s->stats_size <= sizeof(s->statistics));
+}
+
 static void e100_pci_reset(EEPRO100State *s, Error **errp)
 {
     E100PCIDeviceInfo *info = eepro100_get_class(s);
@@ -528,7 +562,6 @@ static void e100_pci_reset(EEPRO100State *s, Error **errp)
     /* Maximum Latency */
     pci_set_byte(pci_conf + PCI_MAX_LAT, 0x18);
 
-    s->stats_size = info->stats_size;
     s->has_extended_tcb_support = info->has_extended_tcb_support;
 
     switch (device) {
@@ -556,27 +589,16 @@ static void e100_pci_reset(EEPRO100State *s, Error **errp)
     /* Standard statistical counters. */
     s->configuration[6] |= BIT(5);
 
-    if (s->stats_size == 80) {
-        /* TODO: check TCO Statistical Counters bit. Documentation not clear. */
-        if (s->configuration[6] & BIT(2)) {
-            /* TCO statistical counters. */
-            assert(s->configuration[6] & BIT(5));
-        } else {
-            if (s->configuration[6] & BIT(5)) {
-                /* No extended statistical counters, i82557 compatible. */
-                s->stats_size = 64;
-            } else {
-                /* i82558 compatible. */
-                s->stats_size = 76;
-            }
-        }
-    } else {
-        if (s->configuration[6] & BIT(5)) {
-            /* No extended statistical counters. */
-            s->stats_size = 64;
-        }
+    if (device == i82801) {
+        /*
+         * The ICH integrated LAN comes up with the TCO counters on: Intel's
+         * E100CE5 (MSN TV 2) dumps and resets the counters before its first
+         * Configure and polls for completion at offset 80.
+         */
+        s->configuration[6] |= BIT(2);
     }
-    assert(s->stats_size > 0 && s->stats_size <= sizeof(s->statistics));
+
+    eepro100_update_stats_size(s);
 
     if (info->power_management) {
         /* Power Management Capabilities */
@@ -624,6 +646,13 @@ static void nic_selective_reset(EEPRO100State * s)
     if (s->device == i82557B || s->device == i82557C)
         eeprom_contents[5] = 0x0100;
     eeprom_contents[EEPROM_PHY_ID] = 1;
+    for (i = 0; i < s->eeprom_words_len; i++) {
+        unsigned index = s->eeprom_words[i] >> 16;
+
+        if (index < EEPROM_SIZE - 1) {
+            eeprom_contents[index] = s->eeprom_words[i];
+        }
+    }
     uint16_t sum = 0;
     for (i = 0; i < EEPROM_SIZE - 1; i++) {
         sum += eeprom_contents[i];
@@ -798,12 +827,15 @@ static bool tx_command(EEPRO100State *s)
      * bit 4 clear) the TBDs live in the TCB at offset 0x10. N100NT sends
      * every frame that way, which the old test sent as a 0-byte frame. */
     bool sf = (s->tx.command & COMMAND_SF) != 0;
-    bool ext = sf && s->has_extended_tcb_support &&
-               !(s->configuration[6] & BIT(4));
+    bool ext_tcb = s->has_extended_tcb_support &&
+                   !(s->configuration[6] & BIT(4));
+    bool ext = sf && ext_tcb;
     if (!sf || tcb_bytes) {
-        /* Simplified mode, or flexible mode with data in the TCB (after
-         * the two inline TBDs when the TCB is extended). */
-        uint32_t data_address = tbd_address + (ext ? 0x10 : 0);
+        /* Simplified mode, or flexible mode with data in the TCB. Either
+         * way an extended TCB is 8 dwords long and the data follows it
+         * (in flexible mode the two inline TBDs take that space; E100CE5
+         * sends simplified mode frames from an extended TCB). */
+        uint32_t data_address = tbd_address + (ext_tcb ? 0x10 : 0);
         TRACE(RXTX, logout
             ("TBD (TCB data): buffer address 0x%08x, size 0x%04x\n",
              data_address, tcb_bytes));
@@ -952,6 +984,7 @@ static void action_command(EEPRO100State *s)
             if (s->configuration[20] & BIT(6)) {
                 TRACE(OTHER, logout("Multiple IA bit\n"));
             }
+            eepro100_update_stats_size(s);
             break;
         case CmdMulticastList:
             set_multicast_list(s);
@@ -963,6 +996,11 @@ static void action_command(EEPRO100State *s)
                 break;
             }
             if (!tx_command(s)) {
+                if (s->cu_in_hpq) {
+                    qemu_log_mask(LOG_UNIMP, "eepro100: dynamic TBD on the "
+                                  "high priority queue\n");
+                    return;
+                }
                 /* Dynamic TBD not ready: stay active on this TxCB. */
                 s->cu_offset = s->cb_address - s->cu_base;
                 s->cu_parked = true;
@@ -1065,6 +1103,32 @@ static void eepro100_cu_timer(void *opaque)
     eepro100_cu_retry(opaque);
 }
 
+/*
+ * CU HPQ Start: the 82559 has a second, high priority command block list
+ * (SCB status CUS 11 is "HQP active"), started at the General Pointer.
+ * The open SDM leaves the command out; Intel's E100CE5 uses it at init
+ * for a CB with S and I set and waits for its C bit.  The CU here runs a
+ * list to its end (or suspension) in one go, so the HPQ walk is done in
+ * place and the low priority queue's position and state put back after.
+ * HPQ resume is not modelled.
+ */
+static void eepro100_cu_hpq_start(EEPRO100State *s)
+{
+    cu_state_t lpq_state = get_cu_state(s);
+    uint32_t lpq_offset = s->cu_offset;
+    bool lpq_parked = s->cu_parked;
+
+    set_cu_state(s, cu_hqp_active);
+    s->cu_offset = e100_read_reg4(s, SCBPointer);
+    s->cu_parked = false;
+    s->cu_in_hpq = true;
+    action_command(s);
+    s->cu_in_hpq = false;
+    s->cu_offset = lpq_offset;
+    s->cu_parked = lpq_parked;
+    set_cu_state(s, lpq_state);
+}
+
 static void eepro100_cu_command(EEPRO100State * s, uint8_t val)
 {
     const MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
@@ -1085,6 +1149,9 @@ static void eepro100_cu_command(EEPRO100State * s, uint8_t val)
         s->cu_offset = e100_read_reg4(s, SCBPointer);
         s->cu_parked = false;
         action_command(s);
+        break;
+    case CU_HPQ_START:
+        eepro100_cu_hpq_start(s);
         break;
     case CU_SRESUME:
         /* CU static resume (82558+): resume at the suspended CB's link
@@ -1143,7 +1210,8 @@ static void eepro100_cu_command(EEPRO100State * s, uint8_t val)
         memset(&s->statistics, 0, sizeof(s->statistics));
         break;
     default:
-        missing("Undefined CU command");
+        qemu_log_mask(LOG_UNIMP, "eepro100: undefined CU command 0x%02x\n",
+                      val);
     }
 }
 
@@ -2219,6 +2287,8 @@ static const Property e100_properties[] = {
     DEFINE_PROP_BOOL("x-rx-flow", EEPRO100State, rx_flow, false),
     DEFINE_PROP_UINT32("x-ssvid", EEPRO100State, ssvid, 0),
     DEFINE_PROP_UINT32("x-ssid", EEPRO100State, ssid, 0),
+    DEFINE_PROP_ARRAY("x-eeprom-words", EEPRO100State, eeprom_words_len,
+                      eeprom_words, qdev_prop_uint32, uint32_t),
 };
 
 static void eepro100_class_init(ObjectClass *klass, const void *data)
