@@ -324,6 +324,62 @@ int qemu_timeout_ns_to_ms(int64_t ns)
 /* qemu implementation of g_poll which uses a nanosecond timeout but is
  * otherwise identical to g_poll
  */
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+/*
+ * g_poll() takes whole milliseconds, rounded up, and Windows then wakes on
+ * its own tick, so a deadline 0.3 ms away is met 1-2 ms late. Emulated
+ * timers that fire every millisecond (a 1 kHz PIT) then arrive in bursts
+ * and their guests lose ticks. A high-resolution waitable timer (Windows
+ * 10 1803 and later) waited on next to the other handles keeps a sub-ms
+ * deadline.
+ */
+static int qemu_poll_ns_hires(GPollFD *fds, guint nfds, int64_t timeout)
+{
+    static __thread HANDLE timer;
+    static __thread bool tried;
+    static __thread GPollFD *all;
+    static __thread guint all_len;
+    LARGE_INTEGER due;
+    guint i;
+    int ret;
+
+    if (!tried) {
+        tried = true;
+        timer = CreateWaitableTimerExW(NULL, NULL,
+                                       CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                       TIMER_ALL_ACCESS);
+    }
+    if (!timer) {
+        return -2;
+    }
+    /* relative, in 100 ns units */
+    due.QuadPart = -MAX(timeout / 100, 1);
+    if (!SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
+        return -2;
+    }
+    if (all_len < nfds + 1) {
+        all_len = nfds + 1;
+        all = g_renew(GPollFD, all, all_len);
+    }
+    memcpy(all, fds, nfds * sizeof(*fds));
+    all[nfds] = (GPollFD) { .fd = (gintptr)timer, .events = G_IO_IN };
+    ret = g_poll(all, nfds + 1, -1);
+    for (i = 0; i < nfds; i++) {
+        fds[i].revents = all[i].revents;
+    }
+    if (ret > 0 && all[nfds].revents) {
+        ret--;
+    } else {
+        CancelWaitableTimer(timer);
+    }
+    return ret;
+}
+#endif
+
 int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
 {
 #ifdef CONFIG_PPOLL
@@ -343,6 +399,15 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
         return ppoll((struct pollfd *)fds, nfds, &ts, NULL);
     }
 #else
+#ifdef _WIN32
+    if (timeout > 0) {
+        int ret = qemu_poll_ns_hires(fds, nfds, timeout);
+
+        if (ret != -2) {
+            return ret;
+        }
+    }
+#endif
     return g_poll(fds, nfds, qemu_timeout_ns_to_ms(timeout));
 #endif
 }
