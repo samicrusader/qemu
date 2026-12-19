@@ -27,6 +27,12 @@ hda_audio_overrun(const char *stream) "st %s"
 pcspk_io_read(uint16_t addr, uint8_t val) "[0x%"PRIx16"] -> 0x%"PRIx8
 pcspk_io_write(uint16_t addr, uint8_t val) "[0x%"PRIx16"] <- 0x%"PRIx8
 
+# ac97.c
+ac97_open_voice(int index, int freq) "voice %d freq %d"
+ac97_nam_write(uint64_t addr, unsigned size, uint64_t val) "mixer 0x%02"PRIx64"/%u <- 0x%"PRIx64
+ac97_fetch_bd(int civ, uint32_t addr, uint32_t ctl_len) "bd %d addr 0x%08x ctl_len 0x%08x"
+ac97_transfer(int index, int elapsed, int civ, int lvi, int picb) "voice %d bytes %d civ %d lvi %d picb %d"
+
 #via-ac97.c
 via_ac97_codec_write(uint8_t addr, uint16_t val) "0x%x <- 0x%x"
 via_ac97_sgd_fetch(uint32_t curr, uint32_t addr, char stop, char eol, char flag, uint32_t len) "curr=0x%x addr=0x%x %c%c%c len=%d"
