@@ -1157,6 +1157,13 @@ static void whpx_bump_rip(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
     whpx_set_reg(cpu, WHvX64RegisterRip, reg);
 }
 
+static WHPXPioInHook whpx_pio_in_hook;
+
+void whpx_set_pio_in_hook(WHPXPioInHook hook)
+{
+    whpx_pio_in_hook = hook;
+}
+
 static int whpx_handle_portio(CPUState *cpu,
                               WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
 {
@@ -1171,6 +1178,12 @@ static int whpx_handle_portio(CPUState *cpu,
 
         whpx_get_reg(cpu, WHvX64RegisterRax, &reg);
         handle_io(cpu, ctx->PortNumber, &val, 0, ctx->AccessInfo.AccessSize, 1);
+        if (whpx_pio_in_hook) {
+            val = whpx_pio_in_hook(cpu, ctx->PortNumber,
+                                   ctx->AccessInfo.AccessSize, val,
+                                   exit_ctx->VpContext.Cs.Base +
+                                   exit_ctx->VpContext.Rip);
+        }
         if (ctx->AccessInfo.AccessSize == 1) {
             reg.Reg8 = val;
         } else if (ctx->AccessInfo.AccessSize == 2) {
@@ -2011,6 +2024,21 @@ static void whpx_vcpu_pre_run(CPUState *cpu)
     WHV_REGISTER_VALUE reg_values[3];
     WHV_REGISTER_NAME reg_names[3];
     int irr = apic_get_highest_priority_irr(x86_cpu->apic_state);
+
+    /*
+     * Nothing to inject, no TPR to sync: don't take the BQL. This runs on
+     * every exit, and an I/O-polling guest exits every few microseconds;
+     * taking the lock each time starves the main loop (the lock isn't fair
+     * on Windows), whose timers (the PIT) then fire late and lose ticks.
+     */
+    if (!cpu_test_interrupt(cpu, CPU_INTERRUPT_NMI | CPU_INTERRUPT_SMI |
+                                 CPU_INTERRUPT_INIT | CPU_INTERRUPT_TPR |
+                                 CPU_INTERRUPT_HARD) &&
+        (whpx_irqchip_in_kernel() ||
+         cpu_get_apic_tpr(x86_cpu->apic_state) == vcpu->tpr)) {
+        vcpu->ready_for_pic_interrupt = false;
+        return;
+    }
 
     memset(&new_int, 0, sizeof(new_int));
     memset(reg_values, 0, sizeof(reg_values));

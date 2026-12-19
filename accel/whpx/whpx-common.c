@@ -288,7 +288,9 @@ static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
 {
     struct whpx_state *whpx = &whpx_global;
     MemoryRegion *area = section->mr;
-    bool writable = !area->readonly && !area->rom_device;
+    /* a read-only alias of RAM (a ROM shadow, a chipset PAM) is RAM too */
+    bool writable = !section->readonly && !area->readonly &&
+                    !area->rom_device;
     WHV_MAP_GPA_RANGE_FLAGS flags;
     uint64_t page_size = qemu_real_host_page_size();
     uint64_t gva = section->offset_within_address_space;
