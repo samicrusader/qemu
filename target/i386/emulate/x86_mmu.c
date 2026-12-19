@@ -287,9 +287,13 @@ static MMUTranslateResult x86_write_mem_ex(CPUState *cpu, void *data, target_ulo
         mem_tx_res = address_space_write(&address_space_memory, gpa,
                             MEMTXATTRS_UNSPECIFIED, data, copy);
 
-        if (mem_tx_res == MEMTX_DECODE_ERROR) {
-            return MMU_TRANSLATE_GPA_UNMAPPED;
-        } else if (mem_tx_res == MEMTX_ACCESS_ERROR) {
+        /*
+         * Nothing decodes at gpa: the write goes nowhere, as on a PC (a
+         * master abort), and the instruction completes. Failing it here
+         * left string instructions (a RAM-sizing MOVS past the end of
+         * memory) re-executed forever.
+         */
+        if (mem_tx_res == MEMTX_ACCESS_ERROR) {
             return MMU_TRANSLATE_GPA_NO_WRITE_ACCESS;
         }
 
@@ -341,7 +345,8 @@ static MMUTranslateResult x86_read_mem_ex(CPUState *cpu, void *data, target_ulon
                            data, copy);
 
         if (mem_tx_res == MEMTX_DECODE_ERROR) {
-            return MMU_TRANSLATE_GPA_UNMAPPED;
+            /* nothing decodes at gpa: a PC reads all ones (master abort) */
+            memset(data, 0xff, copy);
         } else if (mem_tx_res == MEMTX_ACCESS_ERROR) {
             return MMU_TRANSLATE_GPA_NO_READ_ACCESS;
         }
