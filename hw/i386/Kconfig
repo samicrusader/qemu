@@ -84,6 +84,7 @@ config I440FX
     select PCI_I440FX
     select BITBANG_I2C  # ap500 system ASIC
     select AT24C        # ap500 serial-number/config EEPROM
+    select LSI_SCSI_PCI # ap500 embedded Symbios 53C875
     select PIIX
     select DIMM
     select SP_MEM

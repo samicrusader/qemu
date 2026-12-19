@@ -43,6 +43,7 @@
 #include "hw/core/irq.h"
 #include "system/kvm.h"
 #include "system/system.h"
+#include "system/blockdev.h"
 #include "monitor/qdev.h"
 #include "hw/i386/kvm/clock.h"
 #include "hw/core/sysbus.h"
@@ -771,6 +772,22 @@ static void pc_ap500_init(MachineState *machine)
         qdev_set_id(DEVICE(agp), g_strdup("agp"), &error_fatal);
         pci_realize_and_unref(agp, bus, &error_fatal);
 
+        /*
+         * The embedded Wide-Ultra SCSI controller every AP500 has (QuickSpecs:
+         * "integrated Wide-Ultra SCSI and integrated EIDE on all models"):
+         * a Symbios 53C875 at 00:0b, whose option ROM is in the System ROM.
+         * It is the machine's if=scsi bus.  Made with QEMU's defaults, or
+         * when there are if=scsi drives; with -nodefaults and no such
+         * drive the slot is left for an explicit -device (the hollywood
+         * profiles add it themselves as scsi0 at addr=0x0b).
+         */
+        if (defaults_enabled() || drive_get_max_bus(IF_SCSI) >= 0) {
+            PCIDevice *scsi = pci_new(PCI_DEVFN(11, 0), "lsi53c875");
+            qdev_set_id(DEVICE(scsi), g_strdup("scsi0"), &error_fatal);
+            pci_realize_and_unref(scsi, bus, &error_fatal);
+            lsi53c8xx_handle_legacy_cmdline(DEVICE(scsi));
+        }
+
         qemu_add_machine_init_done_notifier(&ap500_machine_done_notifier);
     }
 
@@ -1116,6 +1133,24 @@ static void pc_ap500_machine_options(MachineClass *m)
     static GlobalProperty ap500_props[] = {
         { TYPE_PIIX4_PM, "x-glb-regs", "on" },
         { TYPE_ISA_FDC, "x-cmd01", "on" },
+        /*
+         * The drives of the TV Guide units (ref/ap500.md, Setup/INSPECT of
+         * a field unit): one 3.5" 1.44 MB diskette as A: with B: not
+         * installed, and an IDE COMPAQ CRD-8322B CD-ROM.  The defaults
+         * (floppy0, ide1-cd0) take these; a model= of one's own still wins.
+         * An empty drive takes the controller's fallback type, 2.88 MB unless
+         * set: 1.44 MB here, as on the unit.
+         * SCSI hard disks (the embedded controller, pc_ap500_init) identify
+         * as a field unit's drive, photographed 2026-12-19: the 9.1 GB
+         * 10,000 rpm Compaq BD00975CC6, firmware HPB8 (an HP spare fitted
+         * in service).  Per-drive vendor=/product=/ver= still win.
+         */
+        { TYPE_ISA_FDC, "fallback", "144" },
+        { TYPE_ISA_FDC, "fdtypeB", "none" },
+        { "ide-cd", "model", "COMPAQ CRD-8322B" },
+        { "scsi-hd", "vendor", "COMPAQ" },
+        { "scsi-hd", "product", "BD00975CC6" },
+        { "scsi-hd", "ver", "HPB8" },
         { "piix4-ide", "x-legacy-decode", "on" },
         { "ide-hd", "x-abort-dsc", "on" },
         { "lsi53c895a", "x-disc-priv", "on" },
