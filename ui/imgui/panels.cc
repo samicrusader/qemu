@@ -115,6 +115,10 @@ static bool menu(const char *label)
 {
     bool open;
 
+    if (mb_describing()) {
+        return mb_open(label);
+    }
+
     ImGui::PushStyleColor(ImGuiCol_Text, pink);
     ImGui::PushStyleColor(ImGuiCol_Header, bezel_hi);
     ImGui::PushStyleColor(ImGuiCol_HeaderHovered, bezel_hi);
@@ -126,6 +130,9 @@ static bool menu(const char *label)
 
 static bool submenu(const char *label)
 {
+    if (mb_describing()) {
+        return mb_open(label);
+    }
     own_window_popup();
     return ImGui::BeginMenu(label);
 }
@@ -172,21 +179,21 @@ static void send_macro(const char *label, const char *combo)
 
 static void keys_menu()
 {
-    if (ImGui::MenuItem("ctrl+alt+del")) {
+    if (mitem("ctrl+alt+del")) {
         send_macro("ctrl+alt+del", "ctrl-alt-delete");
     }
-    ImGui::Separator();
+    msep();
     for (const MacroGroup &g : key_groups) {
         if (submenu(g.label)) {
             std::string prefix = g.label;
             prefix = prefix.substr(0, prefix.find(' '));
             for (const Macro &m : g.keys) {
                 std::string full = g.label[0] == 'o' ? m.label : prefix + "+" + m.label;
-                if (ImGui::MenuItem(m.label)) {
+                if (mitem(m.label)) {
                     send_macro(full.c_str(), m.combo);
                 }
             }
-            ImGui::EndMenu();
+            mend();
         }
     }
     if (submenu("function keys")) {
@@ -196,27 +203,27 @@ static void keys_menu()
                     char label[32], combo[32];
                     snprintf(label, sizeof label, "%sf%d", g.label_prefix, i);
                     snprintf(combo, sizeof combo, "%sf%d", g.combo_prefix, i);
-                    if (ImGui::MenuItem(label)) {
+                    if (mitem(label)) {
                         send_macro(label, combo);
                     }
                 }
-                ImGui::EndMenu();
+                mend();
             }
         }
-        ImGui::EndMenu();
+        mend();
     }
-    ImGui::Separator();
+    msep();
     /* the clipboard's text, typed in a key at a time */
     int left = qimgui_type_pending();
     if (left > 0) {
         char buf[48];
         snprintf(buf, sizeof buf, "stop typing (%d to go)", left);
-        if (ImGui::MenuItem(buf)) {
+        if (mitem(buf)) {
             qimgui_type_stop();
         }
     } else {
         const char *clip = ImGui::GetClipboardText();
-        if (ImGui::MenuItem("type the clipboard", nullptr, false, clip && *clip)) {
+        if (mitem("type the clipboard", nullptr, false, clip && *clip)) {
             std::string text = clip;
             int skipped = qimgui_type_text(text.c_str(), st().set.type_delay);
             char buf[96];
@@ -253,7 +260,7 @@ static void plug_item(const char *label, int plug, int bus_kind,
         return;
     }
     if (on.size() == 1) {
-        if (ImGui::MenuItem(label)) {
+        if (mitem(label)) {
             open_plug_picker(plug, on[0]->name);
         }
         return;
@@ -262,11 +269,11 @@ static void plug_item(const char *label, int plug, int bus_kind,
     if (submenu(label)) {
         for (const QImguiBus *b : on) {
             std::string l = std::string(b->name) + "  (" + b->owner + ")";
-            if (ImGui::MenuItem(l.c_str())) {
+            if (mitem(l.c_str())) {
                 open_plug_picker(plug, b->name);
             }
         }
-        ImGui::EndMenu();
+        mend();
     }
 }
 
@@ -284,15 +291,13 @@ static void hotplug_menu()
               QIMGUI_BUS_SCSI, buses, nb);
     if (submenu("unplug")) {
         if (np == 0) {
-            ImGui::BeginDisabled();
-            ImGui::MenuItem("nothing that unplugs");
-            ImGui::EndDisabled();
+            mnote("nothing that unplugs");
         }
         for (int i = 0; i < np; i++) {
             std::string l = std::string(pl[i].label) + "  [" + pl[i].model +
                             (pl[i].file ? ", " + basename_of(pl[i].file) : "") +
                             "]##u" + std::to_string(i);
-            if (ImGui::MenuItem(l.c_str())) {
+            if (mitem(l.c_str())) {
                 char *e = qimgui_unplug(pl[i].path);
                 toast(e ? std::string("unplug failed: ") + e
                         : std::string(pl[i].label) + " is being unplugged", !e);
@@ -300,7 +305,7 @@ static void hotplug_menu()
                 media.refresh(true);
             }
         }
-        ImGui::EndMenu();
+        mend();
     }
     qimgui_buses_free(buses, nb);
     qimgui_plugged_free(pl, np);
@@ -333,7 +338,14 @@ static void snapshots_menu()
     int n = qimgui_snapshots(&list, &why);
     char *left_out = qimgui_snapshot_left_out();
 
-    if (left_out) {
+    if (left_out && mb_describing()) {
+        char buf[256];
+        snprintf(buf, sizeof buf, "heads up: %s %s left out of snapshots",
+                 left_out, strchr(left_out, ',') ? "are" : "is");
+        mnote(buf);
+        msep();
+        qimgui_free(left_out);
+    } else if (left_out) {
         ImGui::PushStyleColor(ImGuiCol_Text, error_ink);
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + S(300));
         {
@@ -345,16 +357,14 @@ static void snapshots_menu()
         }
         ImGui::PopTextWrapPos();
         ImGui::PopStyleColor();
-        ImGui::Separator();
+        msep();
         qimgui_free(left_out);
     }
 
     if (why) {
-        ImGui::BeginDisabled();
-        ImGui::MenuItem("save a snapshot...");
-        ImGui::EndDisabled();
+        mitem("save a snapshot...", nullptr, false, false);
         item_tip("%s", why);
-    } else if (ImGui::MenuItem("save a snapshot...")) {
+    } else if (mitem("save a snapshot...")) {
         time_t now = time(nullptr);
         struct tm tmv;
 #ifdef _WIN32
@@ -366,7 +376,7 @@ static void snapshots_menu()
         g_snap_name_open = true;
     }
     if (n) {
-        ImGui::Separator();
+        msep();
     }
     for (int i = 0; i < n; i++) {
         char when[32] = "";
@@ -381,18 +391,18 @@ static void snapshots_menu()
         std::string l = std::string(list[i].name) + "  [" + when + "]##s" + std::to_string(i);
         if (submenu(l.c_str())) {
             std::string name = list[i].name;
-            if (ImGui::MenuItem("go back to it")) {
+            if (mitem("go back to it")) {
                 snapshot_result(qimgui_snapshot_load(name.c_str()), "back at " + name);
             }
-            if (ImGui::MenuItem("delete it")) {
+            if (mitem("delete it")) {
                 snapshot_result(qimgui_snapshot_delete(name.c_str()), name + " is gone");
             }
-            ImGui::EndMenu();
+            mend();
         }
     }
     qimgui_free(why);
     qimgui_snapshots_free(list, n);
-    ImGui::EndMenu();
+    mend();
 }
 
 /* the name box for a new snapshot: a small dialog of its own */
@@ -447,11 +457,157 @@ static void snapshot_name_dialog()
 }
 static bool g_about_open, g_demo_open;
 
-float draw_menubar()
+/* every menu of the bar, for ImGui's bar or (menubar.cc) the macOS one */
+void menu_bodies()
 {
     State &s = st();
-    float h = 0;
     int ncon = qimgui_console_count();
+    char sc[32];
+
+    if (menu("machine")) {
+        bool running = qimgui_vm_running();
+        if (mitem(running ? "pause" : "resume")) {
+            qimgui_vm_set_paused(running);
+        }
+        if (mitem("reset")) {
+            qimgui_vm_reset();
+        }
+        if (mitem("power button")) {
+            qimgui_vm_powerdown();
+        }
+        msep();
+        snapshots_menu();
+        msep();
+        if (mitem("quit")) {
+            quit_popup = true;
+        }
+        mend();
+    }
+    if (menu("keys")) {
+        keys_menu();
+        mend();
+    }
+    if (menu("media")) {
+        media.refresh();
+        if (media.n == 0) {
+            mnote("no removable media");
+        }
+        for (int i = 0; i < media.n; i++) {
+            QImguiMedia &m = media.raw[i];
+            std::string lbl = std::string(m.label) + "  [" +
+                (m.inserted && m.file ? basename_of(m.file) : "empty") +
+                "]##m" + std::to_string(i);
+            bool sub_open = submenu(lbl.c_str());
+            if (m.inserted && m.file && mb_describing()) {
+                mtip(m.file);
+            } else if (m.inserted && m.file && ImGui::IsItemHovered() &&
+                       tip_begin()) {
+                path_text(m.file, ink);
+                tip_end();
+            }
+            if (sub_open) {
+                if (mitem(m.inserted ? "change image..." : "insert image...")) {
+                    open_file_picker(m.device, m.id, m.label, m.model);
+                }
+                recent_items(m.device, m.id, m.label, m.model);
+                if (mitem("eject", nullptr, false, m.inserted)) {
+                    media_eject(m.device, m.id, m.label);
+                }
+                if (m.locked) {
+                    mnote("tray locked by guest");
+                }
+                mend();
+            }
+        }
+        msep();
+        hotplug_menu();
+        mend();
+    }
+    if (menu("view")) {
+        for (int i = 0; i < ncon; i++) {
+            std::string lbl = std::to_string(i + 1) + "  " + console_label(i);
+            snprintf(sc, sizeof(sc), "%s+%d", grab_hint(), i + 1);
+            if (mitem(lbl.c_str(), i < 9 ? sc : nullptr,
+                      s.active == i && !s.views[i].detached)) {
+                set_active(i);
+            }
+        }
+        snprintf(sc, sizeof(sc), "%s+d", grab_hint());
+        {
+            bool det = s.views[s.active].detached;
+            std::string lbl = std::string(det ? "put back " : "detach ") +
+                              console_label(s.active);
+            if (mitem(lbl.c_str(), sc)) {
+                set_detached(s.active, !det);
+            }
+        }
+        if (submenu("own windows")) {
+            for (int i = 0; i < ncon; i++) {
+                bool det = s.views[i].detached;
+                if (mitem(console_label(i).c_str(), nullptr, det)) {
+                    set_detached(i, !det);
+                }
+            }
+            mend();
+        }
+        msep();
+        static const char *zooms[] = { "fit", "integer", "1:1", "stretch" };
+        for (int z = 0; z < 4; z++) {
+            if (mitem(zooms[z], nullptr, s.set.zoom == z)) {
+                s.set.zoom = z;
+                s.user_resized = false;
+                save_settings();
+            }
+        }
+        if (mitem("smooth scaling", nullptr, &s.set.smooth)) {
+            save_settings();
+        }
+        msep();
+        snprintf(sc, sizeof(sc), "%s+f", grab_hint());
+        if (mitem("full screen", sc, s.fullscreen)) {
+            set_fullscreen(!s.fullscreen);
+        }
+        snprintf(sc, sizeof(sc), "%s+m", grab_hint());
+        if (mitem("hide the interface", sc)) {
+            set_chrome(false);
+            toast(std::string(sc) + " brings it back");
+        }
+        if (mitem("buttons", nullptr, &s.set.toolbar)) {
+            s.user_resized = false;
+            save_settings();
+        }
+        msep();
+        mitem("settings", nullptr, &s.set.p_settings);
+        mend();
+    }
+    if (menu("tools")) {
+        mitem("monitor", nullptr, &s.set.p_monitor);
+        mitem("consoles", nullptr, &s.set.p_consoles);
+        msep();
+        if (mitem("save a screenshot...")) {
+            screenshot_save();
+        }
+        if (mitem("copy the screen")) {
+            screenshot_copy();
+        }
+        msep();
+        snprintf(sc, sizeof(sc), "%s+g", grab_hint());
+        if (mitem("grab the mouse", sc, s.grabbed,
+                  !qimgui_mouse_absolute(s.active) || s.grabbed)) {
+            set_grab(!s.grabbed, s.active);
+        }
+        mend();
+    }
+    if (menu("help")) {
+        mitem("about", nullptr, &g_about_open);
+        mitem("imgui demo", nullptr, &g_demo_open);
+        mend();
+    }
+}
+
+float draw_menubar()
+{
+    float h = 0;
 
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
                         ImVec2(std::round(S(10)), std::round(S(7))));
@@ -466,149 +622,9 @@ float draw_menubar()
     ImGui::PushStyleColor(ImGuiCol_MenuBarBg, chr);
     ImGui::PushStyleColor(ImGuiCol_Border, ricky_mode() ? edge : chr);
     if (ImGui::BeginMainMenuBar()) {
-        char sc[32];
-
-        if (menu("machine")) {
-            bool running = qimgui_vm_running();
-            if (ImGui::MenuItem(running ? "pause" : "resume")) {
-                qimgui_vm_set_paused(running);
-            }
-            if (ImGui::MenuItem("reset")) {
-                qimgui_vm_reset();
-            }
-            if (ImGui::MenuItem("power button")) {
-                qimgui_vm_powerdown();
-            }
-            ImGui::Separator();
-            snapshots_menu();
-            ImGui::Separator();
-            if (ImGui::MenuItem("quit")) {
-                quit_popup = true;
-            }
-            ImGui::EndMenu();
+        if (!native_menus_on()) {
+            menu_bodies();
         }
-        if (menu("keys")) {
-            keys_menu();
-            ImGui::EndMenu();
-        }
-        if (menu("media")) {
-            media.refresh();
-            if (media.n == 0) {
-                ImGui::BeginDisabled();
-                ImGui::MenuItem("no removable media");
-                ImGui::EndDisabled();
-            }
-            for (int i = 0; i < media.n; i++) {
-                QImguiMedia &m = media.raw[i];
-                std::string lbl = std::string(m.label) + "  [" +
-                    (m.inserted && m.file ? basename_of(m.file) : "empty") +
-                    "]##m" + std::to_string(i);
-                bool sub_open = submenu(lbl.c_str());
-                if (m.inserted && m.file && ImGui::IsItemHovered() && tip_begin()) {
-                    path_text(m.file, ink);
-                    tip_end();
-                }
-                if (sub_open) {
-                    if (ImGui::MenuItem(m.inserted ? "change image..." : "insert image...")) {
-                        open_file_picker(m.device, m.id, m.label, m.model);
-                    }
-                    recent_items(m.device, m.id, m.label, m.model);
-                    if (ImGui::MenuItem("eject", nullptr, false, m.inserted)) {
-                        media_eject(m.device, m.id, m.label);
-                    }
-                    if (m.locked) {
-                        ImGui::BeginDisabled();
-                        ImGui::MenuItem("tray locked by guest");
-                        ImGui::EndDisabled();
-                    }
-                    ImGui::EndMenu();
-                }
-            }
-            ImGui::Separator();
-            hotplug_menu();
-            ImGui::EndMenu();
-        }
-        if (menu("view")) {
-            for (int i = 0; i < ncon; i++) {
-                std::string lbl = std::to_string(i + 1) + "  " + console_label(i);
-                snprintf(sc, sizeof(sc), "%s+%d", grab_hint(), i + 1);
-                if (ImGui::MenuItem(lbl.c_str(), i < 9 ? sc : nullptr,
-                                    s.active == i && !s.views[i].detached)) {
-                    set_active(i);
-                }
-            }
-            snprintf(sc, sizeof(sc), "%s+d", grab_hint());
-            {
-                bool det = s.views[s.active].detached;
-                std::string lbl = std::string(det ? "put back " : "detach ") +
-                                  console_label(s.active);
-                if (ImGui::MenuItem(lbl.c_str(), sc)) {
-                    set_detached(s.active, !det);
-                }
-            }
-            if (submenu("own windows")) {
-                for (int i = 0; i < ncon; i++) {
-                    bool det = s.views[i].detached;
-                    if (ImGui::MenuItem(console_label(i).c_str(), nullptr, det)) {
-                        set_detached(i, !det);
-                    }
-                }
-                ImGui::EndMenu();
-            }
-            ImGui::Separator();
-            static const char *zooms[] = { "fit", "integer", "1:1", "stretch" };
-            for (int z = 0; z < 4; z++) {
-                if (ImGui::MenuItem(zooms[z], nullptr, s.set.zoom == z)) {
-                    s.set.zoom = z;
-                    s.user_resized = false;
-                    save_settings();
-                }
-            }
-            if (ImGui::MenuItem("smooth scaling", nullptr, &s.set.smooth)) {
-                save_settings();
-            }
-            ImGui::Separator();
-            snprintf(sc, sizeof(sc), "%s+f", grab_hint());
-            if (ImGui::MenuItem("full screen", sc, s.fullscreen)) {
-                set_fullscreen(!s.fullscreen);
-            }
-            snprintf(sc, sizeof(sc), "%s+m", grab_hint());
-            if (ImGui::MenuItem("hide the interface", sc)) {
-                set_chrome(false);
-                toast(std::string(sc) + " brings it back");
-            }
-            if (ImGui::MenuItem("buttons", nullptr, &s.set.toolbar)) {
-                s.user_resized = false;
-                save_settings();
-            }
-            ImGui::Separator();
-            ImGui::MenuItem("settings", nullptr, &s.set.p_settings);
-            ImGui::EndMenu();
-        }
-        if (menu("tools")) {
-            ImGui::MenuItem("monitor", nullptr, &s.set.p_monitor);
-            ImGui::MenuItem("consoles", nullptr, &s.set.p_consoles);
-            ImGui::Separator();
-            if (ImGui::MenuItem("save a screenshot...")) {
-                screenshot_save();
-            }
-            if (ImGui::MenuItem("copy the screen")) {
-                screenshot_copy();
-            }
-            ImGui::Separator();
-            snprintf(sc, sizeof(sc), "%s+g", grab_hint());
-            if (ImGui::MenuItem("grab the mouse", sc, s.grabbed,
-                                !qimgui_mouse_absolute(s.active) || s.grabbed)) {
-                set_grab(!s.grabbed, s.active);
-            }
-            ImGui::EndMenu();
-        }
-        if (menu("help")) {
-            ImGui::MenuItem("about", nullptr, &g_about_open);
-            ImGui::MenuItem("imgui demo", nullptr, &g_demo_open);
-            ImGui::EndMenu();
-        }
-
         menubar_indicators();
         h = ImGui::GetWindowHeight();
         ImGui::EndMainMenuBar();
@@ -1470,6 +1486,11 @@ static void panel_settings()
         }
         changed |= ImGui::Checkbox("smooth scaling", &s.set.smooth);
         changed |= ImGui::Checkbox("buttons under the menu bar", &s.set.toolbar);
+#ifdef __APPLE__
+        changed |= ImGui::Checkbox("menus in the mac menu bar", &s.set.native_menus);
+        item_tip("machine, keys, media and the rest at the top of the screen, "
+                 "with the other apps' menus; the window keeps the lamps");
+#endif
         changed |= ImGui::Checkbox("reduce motion", &s.set.reduce_motion);
         if (ImGui::Checkbox("ricky mode", &s.set.ricky)) {
             s.restyle = true;
@@ -1848,20 +1869,22 @@ void recent_items(const char *device, const char *id, const char *label,
         std::vector<std::string> copy = r;      /* picking reorders it */
         for (size_t i = 0; i < copy.size(); i++) {
             std::string l = basename_of(copy[i]) + "##r" + std::to_string(i);
-            if (ImGui::MenuItem(l.c_str())) {
+            if (mitem(l.c_str())) {
                 pick_now(t, copy[i], false);
             }
-            if (ImGui::IsItemHovered() && tip_begin()) {
+            if (mb_describing()) {
+                mtip(copy[i].c_str());
+            } else if (ImGui::IsItemHovered() && tip_begin()) {
                 path_text(copy[i].c_str(), ink);
                 tip_end();
             }
         }
-        ImGui::Separator();
-        if (ImGui::MenuItem("forget these")) {
+        msep();
+        if (mitem("forget these")) {
             st().set.recent[t.kind].clear();
             save_settings();
         }
-        ImGui::EndMenu();
+        mend();
     }
 }
 

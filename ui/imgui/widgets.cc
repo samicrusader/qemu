@@ -20,6 +20,13 @@
 #include <cstring>
 #include <string>
 
+/* menubar.cc: while the menus are read for the macOS menu bar, a tooltip
+ * goes on the item instead of up on the screen */
+namespace qimgui {
+bool mb_describing();
+void mtip(const char *text);
+}
+
 namespace ml {
 
 static constexpr float PI = 3.14159265358979f;
@@ -365,11 +372,20 @@ void tip_end()
 
 void item_tip(const char *fmt, ...)
 {
+    char buf[512];
+    va_list ap;
+
+    if (qimgui::mb_describing()) {
+        /* a menu being read for the macOS menu bar: the item's tooltip */
+        va_start(ap, fmt);
+        vsnprintf(buf, sizeof buf, fmt, ap);
+        va_end(ap);
+        qimgui::mtip(buf);
+        return;
+    }
     if (!ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip) || !tip_begin()) {
         return;
     }
-    char buf[512];
-    va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);

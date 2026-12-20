@@ -118,6 +118,7 @@ static void load_settings()
         else if (k == "detached") s.detached = v;
         else if (k == "panel.monitor") s.p_monitor = b;
         else if (k == "panel.consoles") s.p_consoles = b;
+        else if (k == "native_menus") s.native_menus = b;
     }
 }
 
@@ -148,7 +149,8 @@ void save_settings()
         << "last_dir=" << s.last_dir << "\n"
         << "detached=" << s.detached << "\n"
         << "panel.monitor=" << s.p_monitor << "\n"
-        << "panel.consoles=" << s.p_consoles << "\n";
+        << "panel.consoles=" << s.p_consoles << "\n"
+        << "native_menus=" << s.native_menus << "\n";
     for (int k = 0; k < 3; k++) {
         for (const std::string &r : s.recent[k]) {
             out << "recent." << k << "=" << r << "\n";
@@ -1750,6 +1752,7 @@ void qimgui_draw_frame()
     ImGui_ImplSDL2_NewFrame();
     ImGui::NewFrame();
 
+    native_menus_frame();
     s.hover = Target();
     if (s.chrome && !s.fullscreen) {
         draw_menubar();

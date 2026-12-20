@@ -53,6 +53,7 @@ struct Settings {
     std::string detached;           /* consoles in their own windows    */
     bool p_monitor = false;
     bool p_consoles = false;
+    bool native_menus = true;       /* macOS: menus in the menu bar     */
     /* not saved: dialogs (settings, about) start closed every run */
     bool p_settings = false;
 };
@@ -193,6 +194,23 @@ bool pinned_pos(const char *window_name, float x, float y, ImVec2 *pos);
 
 /* panels.cc */
 float draw_menubar();
+void menu_bodies();             /* every menu of the bar */
+
+/* menubar.cc: the menus are written once, through these.  Mostly they
+ * are ImGui's own calls; while menubar.cc reads the menus for the macOS
+ * menu bar (mb_describing) they describe instead of draw. */
+bool mb_describing();
+bool mb_open(const char *label);
+bool mitem(const char *label, const char *shortcut = nullptr,
+           bool selected = false, bool enabled = true);
+bool mitem(const char *label, const char *shortcut, bool *p_selected,
+           bool enabled = true);
+void mend();
+void msep();
+void mnote(const char *text);       /* a line that can't be picked */
+void mtip(const char *text);        /* for the item just made      */
+void native_menus_frame();          /* once a frame, with the BQL  */
+bool native_menus_on();
 void draw_panels();
 void open_file_picker(const char *device, const char *id, const char *label,
                       const char *model);

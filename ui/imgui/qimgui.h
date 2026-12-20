@@ -133,6 +133,8 @@ void qimgui_vm_set_paused(bool paused);
 void qimgui_vm_reset(void);
 void qimgui_vm_powerdown(void);
 bool qimgui_window_close_allowed(void);
+/* whether this thread holds the BQL, as it does in a frame */
+bool qimgui_have_lock(void);
 void qimgui_vm_quit(void);
 /* Total read and write requests across every block backend.          */
 void qimgui_block_ops(uint64_t *rd, uint64_t *wr);

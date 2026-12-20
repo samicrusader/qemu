@@ -539,6 +539,11 @@ void qimgui_vm_powerdown(void)
     qemu_system_powerdown_request();
 }
 
+bool qimgui_have_lock(void)
+{
+    return bql_locked();
+}
+
 bool qimgui_window_close_allowed(void)
 {
     return !(dopts && dopts->has_window_close && !dopts->window_close);
