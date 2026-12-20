@@ -28,6 +28,7 @@
 #include CONFIG_DEVICES
 
 #include "qemu/units.h"
+#include "qemu/option.h"
 #include "hw/char/parallel-isa.h"
 #include "hw/char/serial-isa.h"
 #include "chardev/char.h"
@@ -49,6 +50,7 @@
 #include "system/kvm.h"
 #include "system/system.h"
 #include "system/blockdev.h"
+#include "system/block-backend.h"
 #include "monitor/qdev.h"
 #include "hw/i386/kvm/clock.h"
 #include "hw/core/sysbus.h"
@@ -625,6 +627,11 @@ static char *ap500_dimm_type;
 /* -M ap500,eeprom=,cmos=: drive ids or block nodes for the board's NVRAM */
 static char *ap500_eeprom;
 static char *ap500_cmos;
+/* -M ap500,eeprom-file=,cmos-file=: the same, as raw image files */
+static char *ap500_eeprom_file;
+static char *ap500_cmos_file;
+/* -M ap500-tvguide: the board as a TV Guide unit (pc_ap500_tvguide_init) */
+static bool ap500_tvguide;
 
 enum { AP500_DIMM_REG_ECC, AP500_DIMM_ECC, AP500_DIMM_UNBUF };
 
@@ -714,20 +721,72 @@ static const MemoryRegionOps ap500_master_abort_ops = {
  * model=nc3161; any others become add-in cards in the free slots.  With
  * -nodefaults and no such -nic the slot is left for an explicit -device.
  */
+static void ap500_nic_new(PCIBus *bus, int devfn, NICInfo *nd,
+                          uint32_t ssid, uint8_t unit_mac)
+{
+    /* QEMU's own 52:54:00:12:34:xx, given to a -nic with no mac= */
+    static const uint8_t qemu_auto[5] = { 0x52, 0x54, 0x00, 0x12, 0x34 };
+    PCIDevice *nic;
+
+    /*
+     * A TV Guide unit's NICs carry the unit's Compaq addresses
+     * (00:08:C7:8F:08:64 embedded, :65 the NC3121, from the unit the
+     * Hollywood image came from); a mac= of one's own still wins.
+     */
+    if (ap500_tvguide &&
+        !memcmp(nd->macaddr.a, qemu_auto, sizeof(qemu_auto))) {
+        const uint8_t mac[6] = { 0x00, 0x08, 0xc7, 0x8f, 0x08, unit_mac };
+
+        memcpy(nd->macaddr.a, mac, sizeof(mac));
+    }
+    nic = pci_new(devfn, "i82558b");
+    qdev_set_nic_properties(DEVICE(nic), nd);
+    qdev_prop_set_uint32(DEVICE(nic), "x-ssvid", 0x0e11);
+    qdev_prop_set_uint32(DEVICE(nic), "x-ssid", ssid);
+    qdev_prop_set_string(DEVICE(nic), "romfile", "");
+    pci_realize_and_unref(nic, bus, &error_fatal);
+}
+
 static void ap500_nic_init(PCIBus *bus)
 {
     NICInfo *nd = qemu_find_nic_info("i82558b", true, "nc3161");
-    PCIDevice *nic;
 
-    if (!nd) {
-        return;
+    if (nd) {
+        ap500_nic_new(bus, PCI_DEVFN(12, 0), nd, 0xb0c6, 0x64);
     }
-    nic = pci_new(PCI_DEVFN(12, 0), "i82558b");
-    qdev_set_nic_properties(DEVICE(nic), nd);
-    qdev_prop_set_uint32(DEVICE(nic), "x-ssvid", 0x0e11);
-    qdev_prop_set_uint32(DEVICE(nic), "x-ssid", 0xb0c6);
-    qdev_prop_set_string(DEVICE(nic), "romfile", "");
-    pci_realize_and_unref(nic, bus, &error_fatal);
+}
+
+/*
+ * What a TV Guide unit added to the board (ref/ap500.md, lspci of a field
+ * unit): a Compaq NC3121 (82558, subsystem 0E11:B0D7) in slot 2 at 00:0e,
+ * fed by the second -nic, ahead of QEMU's own NICs ...
+ */
+static void ap500_tvguide_pci_init(PCIBus *bus)
+{
+    NICInfo *nd = qemu_find_nic_info("i82558b", true, "nc3121");
+
+    if (nd) {
+        ap500_nic_new(bus, PCI_DEVFN(14, 0), nd, 0xb0d7, 0x65);
+    }
+}
+
+/*
+ * ... and the STB Tulsa in slot 1 at 00:0f, made with QEMU's defaults on
+ * builds that have it (the tulsa branches); video-file= / video-listen=
+ * come from -global stb-tulsa.  It goes in after the board is up: its two
+ * Verites are graphic consoles, and made before the NV4 they would take
+ * consoles 0 and 1 from it.
+ */
+static void ap500_tvguide_tulsa_init(PCIBus *bus)
+{
+    if (defaults_enabled() && module_object_class_by_name("stb-tulsa")) {
+        /* multifunction: its ATU is 00:0f.1 (pci_new would clear the bit) */
+        PCIDevice *tulsa = pci_new_multifunction(PCI_DEVFN(15, 0),
+                                                 "stb-tulsa");
+
+        qdev_set_id(DEVICE(tulsa), g_strdup("tulsa"), &error_fatal);
+        pci_realize_and_unref(tulsa, bus, &error_fatal);
+    }
 }
 
 /*
@@ -773,6 +832,9 @@ static PCIBus *ap500_board_pci_init(PCIBus *bus)
         lsi53c8xx_handle_legacy_cmdline(DEVICE(scsi));
     }
     ap500_nic_init(bus);
+    if (ap500_tvguide) {
+        ap500_tvguide_pci_init(bus);
+    }
     return agp_bus;
 }
 
@@ -814,6 +876,34 @@ static void ap500_board_ports(void)
     if (!object_resolve_path_type("", "es1869", NULL)) {
         isa_create_simple(isa, "es1869");
     }
+    /* a TV Guide unit's Sealevel 3096 digital I/O card, at 300h */
+    if (ap500_tvguide && module_object_class_by_name("sealevel-3096")) {
+        ISADevice *d = isa_new("sealevel-3096");
+
+        qdev_set_id(DEVICE(d), g_strdup("dio"), &error_fatal);
+        qdev_prop_set_uint32(DEVICE(d), "iobase", 0x300);
+        isa_realize_and_unref(d, isa, &error_fatal);
+    }
+}
+
+/*
+ * eeprom-file= / cmos-file=: open the image as a raw drive named after the
+ * device, for the eeprom= / cmos= path to find.
+ */
+static char *ap500_nvram_drive(const char *what, const char *file,
+                               const char *given)
+{
+    g_autofree char *id = g_strdup_printf("ap500-%s", what);
+    QemuOpts *opts;
+
+    if (given) {
+        error_report("ap500: give %s= or %s-file=, not both", what, what);
+        exit(1);
+    }
+    opts = drive_add(IF_NONE, -1, file, "format=raw");
+    qemu_opts_set_id(opts, g_strdup(id));
+    drive_new(opts, IF_NONE, &error_fatal);
+    return g_steal_pointer(&id);
 }
 
 static void pc_ap500_init(MachineState *machine)
@@ -900,6 +990,13 @@ static void pc_ap500_init(MachineState *machine)
      * devices are made later, deep in the south bridge for the RTC, so
      * this goes the way -global would.
      */
+    if (ap500_eeprom_file) {
+        ap500_eeprom = ap500_nvram_drive("eeprom", ap500_eeprom_file,
+                                         ap500_eeprom);
+    }
+    if (ap500_cmos_file) {
+        ap500_cmos = ap500_nvram_drive("cmos", ap500_cmos_file, ap500_cmos);
+    }
     if (ap500_eeprom) {
         object_register_sugar_prop("ap500-asic", "eeprom", ap500_eeprom,
                                    false);
@@ -1291,6 +1388,28 @@ static void ap500_set_cmos(Object *obj, const char *val, Error **errp)
     ap500_cmos = *val ? g_strdup(val) : NULL;
 }
 
+static char *ap500_get_eeprom_file(Object *obj, Error **errp)
+{
+    return g_strdup(ap500_eeprom_file ? ap500_eeprom_file : "");
+}
+
+static void ap500_set_eeprom_file(Object *obj, const char *val, Error **errp)
+{
+    g_free(ap500_eeprom_file);
+    ap500_eeprom_file = *val ? g_strdup(val) : NULL;
+}
+
+static char *ap500_get_cmos_file(Object *obj, Error **errp)
+{
+    return g_strdup(ap500_cmos_file ? ap500_cmos_file : "");
+}
+
+static void ap500_set_cmos_file(Object *obj, const char *val, Error **errp)
+{
+    g_free(ap500_cmos_file);
+    ap500_cmos_file = *val ? g_strdup(val) : NULL;
+}
+
 static void pc_ap500_machine_options(MachineClass *m)
 {
     PCMachineClass *pcmc = PC_MACHINE_CLASS(m);
@@ -1390,9 +1509,100 @@ static void pc_ap500_machine_options(MachineClass *m)
         "drive id or block node holding the battery-backed CMOS (128 "
         "bytes, or 256 with the PIIX4's upper bank); none = defaults each "
         "run");
+    object_class_property_add_str(OBJECT_CLASS(m), "eeprom-file",
+                                  ap500_get_eeprom_file,
+                                  ap500_set_eeprom_file);
+    object_class_property_set_description(OBJECT_CLASS(m), "eeprom-file",
+        "raw image file of the system EEPROM, opened read-write (in place "
+        "of a -drive and eeprom=)");
+    object_class_property_add_str(OBJECT_CLASS(m), "cmos-file",
+                                  ap500_get_cmos_file, ap500_set_cmos_file);
+    object_class_property_set_description(OBJECT_CLASS(m), "cmos-file",
+        "raw image file of the CMOS, opened read-write (in place of a "
+        "-drive and cmos=)");
 }
 
 DEFINE_PC_MACHINE(ap500, "ap500", pc_ap500_init, pc_ap500_machine_options);
+
+/*
+ * -M ap500-tvguide (alias hollywood): the AP500 as TV Guide fitted it for
+ * the Hollywood headend software (ref/ap500.md), so a
+ * launch line only needs what differs between installs: disks
+ * (-drive if=scsi,index=0/1 = SCSI IDs 0 and 1), the two -nic, the Tulsa's
+ * video source (-global stb-tulsa.video-file= / video-listen=), the four
+ * -serial, -rtc and the NVRAM (eeprom-file= / cmos-file=).
+ *
+ * On top of the ap500's own hardware, with QEMU's defaults:
+ *  - 256 MB as two 128 MB DIMMs, the Pentium II 400 (Deschutes, 512 KB
+ *    L2: CPUID leaf 2 03020101/0C040843), no HPET
+ *  - the CD-ROM on the primary IDE master, where the unit has it
+ *  - NC3121 at 00:0e, STB Tulsa at 00:0f, Sealevel 3096 at 300h
+ *  - a USB tablet, so the pointer follows the host's
+ * The SCSI disks identify as the unit's SEAGATE ST336807LW 0C01.
+ * With -nodefaults only the NICs and those identities remain, so a full
+ * -nodefaults command line of explicit devices still works unchanged.
+ */
+static void pc_ap500_tvguide_init(MachineState *machine)
+{
+    DriveInfo *cd = drive_get_by_index(IF_IDE, 2);
+
+    ap500_tvguide = true;
+    if (!ap500_dimms && machine->ram_size == 256 * MiB) {
+        ap500_dimms = g_strdup("128:128");
+    }
+    /*
+     * QEMU's default or -cdrom drive is ide1-cd0; the unit's is ide0-cd0,
+     * and is called that (HMP: change ide0-cd0 <iso>).
+     */
+    if (cd && cd->media_cd && !drive_get(IF_IDE, 0, 0)) {
+        BlockBackend *blk = blk_by_legacy_dinfo(cd);
+
+        cd->bus = 0;
+        cd->unit = 0;
+        if (!strcmp(blk_name(blk), "ide1-cd0")) {
+            monitor_remove_blk(blk);
+            monitor_add_blk(blk, "ide0-cd0", &error_fatal);
+        }
+    }
+
+    pc_ap500_init(machine);
+    ap500_tvguide_tulsa_init(PC_MACHINE(machine)->pcibus);
+
+    if (defaults_enabled() && machine->usb &&
+        module_object_class_by_name("usb-tablet")) {
+        Object *usb = object_resolve_path_type("", TYPE_USB_BUS, NULL);
+
+        if (usb) {
+            DeviceState *tablet = qdev_new("usb-tablet");
+
+            qdev_set_id(tablet, g_strdup("aptablet"), &error_fatal);
+            usb_realize_and_unref(USB_DEVICE(tablet), USB_BUS(usb),
+                                  &error_fatal);
+        }
+    }
+}
+
+static void pc_ap500_tvguide_machine_options(MachineClass *m)
+{
+    static GlobalProperty tvguide_props[] = {
+        { X86_CPU_TYPE_NAME("pentium2"), "x-cpuid2-eax", "0x03020101" },
+        { X86_CPU_TYPE_NAME("pentium2"), "x-cpuid2-edx", "0x0c040843" },
+        { "scsi-hd", "vendor", "SEAGATE" },
+        { "scsi-hd", "product", "ST336807LW" },
+        { "scsi-hd", "ver", "0C01" },
+    };
+
+    pc_ap500_machine_options(m);
+    compat_props_add(m->compat_props, tvguide_props,
+                     G_N_ELEMENTS(tvguide_props));
+    m->desc = "Compaq AP500 as a TV Guide Channel Hollywood unit";
+    m->alias = "hollywood";
+    m->default_machine_opts = "firmware=AP500_686W5_071099.bin,hpet=off";
+    m->default_ram_size = 256 * MiB;
+}
+
+DEFINE_PC_MACHINE(ap500_tvguide, "ap500-tvguide", pc_ap500_tvguide_init,
+                  pc_ap500_tvguide_machine_options);
 
 #ifdef CONFIG_XEN
 static void xenfv_machine_4_2_options(MachineClass *m)
