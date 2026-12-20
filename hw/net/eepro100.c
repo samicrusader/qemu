@@ -1667,6 +1667,13 @@ static void eepro100_write1(EEPRO100State * s, uint32_t addr, uint8_t val)
     case SCBIntmask:
         TRACE(OTHER, logout("addr=%s val=0x%02x\n", regname(addr), val));
         if (val & BIT(1)) {
+            /*
+             * SI is a trigger, not a latch: it reads back 0 once the
+             * interrupt is raised. Drivers that claim an interrupt only
+             * when the whole command/mask byte reads 0 (Compaq's N100
+             * interrupt self-test) see a stuck SI as someone else's.
+             */
+            s->mem[SCBIntmask] &= ~BIT(1);
             eepro100_swi_interrupt(s);
         }
         eepro100_interrupt(s, 0);
