@@ -17,6 +17,7 @@ config TDX
 
 config PC
     bool
+    select POST_CARD
     imply APPLESMC
     imply HYPERV
     imply ISA_IPMI_KCS

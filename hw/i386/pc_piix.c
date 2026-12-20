@@ -1245,6 +1245,9 @@ static void pc_ap500_machine_options(MachineClass *m)
     static GlobalProperty ap500_props[] = {
         { TYPE_PIIX4_PM, "x-glb-regs", "on" },
         { TYPE_ISA_FDC, "x-cmd01", "on" },
+        /* POST codes go to 84h (F000:4A13 out 84h,B0h, first after reset);
+         * 80h only takes I/O delay writes carrying whatever is in AL */
+        { "post-card", "iobase", "0x84" },
         /*
          * The drives of the TV Guide units (ref/ap500.md, Setup/INSPECT of
          * a field unit): one 3.5" 1.44 MB diskette as A: with B: not
