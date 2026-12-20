@@ -81,6 +81,13 @@ enum {
 #define ES_FM_RING      16384   /* stereo frames, a power of two */
 #define ES_FM_IDLE_NS   (5 * NANOSECONDS_PER_SECOND)
 /*
+ * ESFM waveforms are lopsided (half and absolute sines...), so the raw
+ * chip output carries a DC level that jumps as notes start and stop. A
+ * card's analog output is AC-coupled; a one-pole high-pass at about 7 Hz
+ * stands in for the coupling capacitor (exp(-2 pi 7 / 49716)).
+ */
+#define ES_FM_HP_POLE   0.999116f
+/*
  * Not ESFM_REV_ES1869_ES19XX_ESSSOLO: at commit 5b2324e its overflow
  * emulation (ESFM_overflow_clip_sample) maps every in-range negative
  * sample to +32767, and the chip list in its comment does not name the
@@ -147,6 +154,7 @@ struct ES1869State {
     int16_t fm_ring[ES_FM_RING][2];
     uint32_t fm_rd, fm_fill, fm_phase;
     int16_t fm_prev[2], fm_cur[2];
+    float fm_hp_x[2], fm_hp_y[2];   /* output coupling high-pass */
     uint8_t fm_emu[0x200];      /* emulation-mode registers, for loadvm */
     uint8_t fm_native[0x800];   /* native-mode registers, filled at save */
     uint8_t fm_native_mode;
@@ -913,6 +921,7 @@ static void es_fm_wake(ES1869State *s)
         s->fm_rd = s->fm_fill = 0;
         s->fm_phase = 0x10000;  /* load a frame before the first output */
         s->fm_prev[0] = s->fm_prev[1] = s->fm_cur[0] = s->fm_cur[1] = 0;
+        s->fm_hp_x[0] = s->fm_hp_x[1] = s->fm_hp_y[0] = s->fm_hp_y[1] = 0;
         es_voice_active(s);
     }
 }
@@ -943,6 +952,14 @@ static void es_fm_catchup(ES1869State *s)
         int16_t f[2];
 
         ESFM_generate(s->fm, f);
+        s->fm_quiet = (f[0] | f[1]) ? 0 : s->fm_quiet + 1;
+        for (int ch = 0; ch < 2; ch++) {
+            float y = f[ch] - s->fm_hp_x[ch] + ES_FM_HP_POLE * s->fm_hp_y[ch];
+
+            s->fm_hp_x[ch] = f[ch];
+            s->fm_hp_y[ch] = y;
+            f[ch] = (int16_t)MAX(-32768.0f, MIN(32767.0f, y));
+        }
         if (s->fm_fill == ES_FM_RING) {
             s->fm_rd = (s->fm_rd + 1) & (ES_FM_RING - 1);
             s->fm_fill--;
@@ -951,7 +968,6 @@ static void es_fm_catchup(ES1869State *s)
         s->fm_ring[wr][0] = f[0];
         s->fm_ring[wr][1] = f[1];
         s->fm_fill++;
-        s->fm_quiet = (f[0] | f[1]) ? 0 : s->fm_quiet + 1;
     }
     if (s->fm_quiet > ES_FM_RATE && now - s->fm_last_io > ES_FM_IDLE_NS &&
         !s->fm->timer_enable[0] && !s->fm->timer_enable[1]) {
