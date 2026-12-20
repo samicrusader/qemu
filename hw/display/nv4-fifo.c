@@ -933,6 +933,28 @@ static void nv4_pattern_color(NV4Obj *o, uint32_t m, uint32_t v)
     }
 }
 
+/*
+ * GDI block B: CLIPPED_RECTANGLE pairs (0x600 + 8n POINT_0, 0x604 + 8n
+ * POINT_1, both x | y << 16, POINT_1 exclusive), clipped to CLIP_B
+ * (0x5F4/0x5F8) and filled with COLOR1_B (0x5FC).  The Windows 9x driver
+ * draws its solid fills this way; NT4's uses block A.
+ */
+static void nv4_gdi_rect_b(NV4State *s, NV4Obj *o, uint32_t p1)
+{
+    NV4Draw dw;
+    int x0 = (int16_t)(o->ra_point & 0xffff);
+    int y0 = (int16_t)(o->ra_point >> 16);
+    int x1 = (int16_t)(p1 & 0xffff), y1 = (int16_t)(p1 >> 16);
+
+    nv4_draw_setup(s, o, &dw, -1, 2, 3, 6);
+    dw.cx0 = MAX(dw.cx0, o->clip_l);
+    dw.cy0 = MAX(dw.cy0, o->clip_t);
+    dw.cx1 = MIN(dw.cx1, o->clip_r);
+    dw.cy1 = MIN(dw.cy1, o->clip_b);
+    nv4_fill(&dw, x0, y0, x1 - x0, y1 - y0, o->color1 & dw.mask);
+    nv4_draw_done(&dw);
+}
+
 static void nv4_gr_method(NV4State *s, int chid, NV4Obj *o, uint32_t m,
                           uint32_t v)
 {
@@ -1014,11 +1036,16 @@ static void nv4_gr_method(NV4State *s, int chid, NV4Obj *o, uint32_t m,
         case 0x3fc:
             o->color1 = v;                      /* COLOR1_A */
             return;
-        case 0x7ec: case 0xbe4: case 0xff4:     /* CLIP_x_POINT0 */
+        case 0x2fc: case 0x300: case 0x304:     /* operation, formats */
+            return;                             /* kept in R() */
+        case 0x5fc:                             /* COLOR1_B */
+            o->color1 = v;
+            return;
+        case 0x5f4: case 0x7ec: case 0xbe4: case 0xff4: /* CLIP_x_POINT0 */
             o->clip_l = (int16_t)(v & 0xffff);
             o->clip_t = (int16_t)(v >> 16);
             return;
-        case 0x7f0: case 0xbe8: case 0xff8:     /* CLIP_x_POINT1 */
+        case 0x5f8: case 0x7f0: case 0xbe8: case 0xff8: /* CLIP_x_POINT1 */
             o->clip_r = (int16_t)(v & 0xffff);
             o->clip_b = (int16_t)(v >> 16);
             return;
@@ -1050,6 +1077,14 @@ static void nv4_gr_method(NV4State *s, int chid, NV4Obj *o, uint32_t m,
             o->font = v;
             return;
         }
+        if (m >= 0x600 && m < 0x700) {          /* CLIPPED_RECTANGLE_B */
+            if (!(m & 4)) {
+                o->ra_point = v;                /* POINT_0: x | y << 16 */
+            } else {
+                nv4_gdi_rect_b(s, o, v);        /* POINT_1, exclusive */
+            }
+            return;
+        }
         if (m >= 0x800 && m < 0xa00) {          /* MONOCHROME_COLOR1_C */
             o->opaque = false;
             nv4_gdi_mono(s, o, v);
@@ -1065,6 +1100,8 @@ static void nv4_gr_method(NV4State *s, int chid, NV4Obj *o, uint32_t m,
             return;
         }
         s->gr_unknown++;
+        qemu_log_mask(LOG_UNIMP, "nv4: PGRAPH class 4a method %04x = %08x\n",
+                      m, v);
         return;
     }
     case 0x5c: case 0x1c:                       /* line */
@@ -1232,7 +1269,7 @@ static bool nv4_pull(NV4State *s, int chid, uint32_t subc, uint32_t m,
         NV4Obj *o = nv4_obj(s, c->subc_inst[subc]);
 
         trace_nv4_gr_method(chid, o->cls, o->inst, m, v);
-        if (o->cls == 0x4a && m >= 0x400 && m < 0x600) {
+        if (o->cls == 0x4a && m >= 0x400 && m < 0x500) {
             nv4_gdi_rect_a(s, o, m, v);
             s->gr_methods++;
         } else {
@@ -1259,10 +1296,20 @@ static void nv4_push_run(NV4State *s, int chid)
     pb = nv4_dma(s, nv4_chan_get(s, chid, 2) << 4);
     put = nv4_chan_get(s, chid, 0);
     get = nv4_chan_get(s, chid, 1);
+    trace_nv4_push_kick(chid, get, put, pb.limit);
 
     while (get != put && budget-- > 0) {
         uint32_t w;
 
+        if (!pb.ok || get + 3 > pb.limit) {
+            /* real hardware raises a DMA pusher error here; reading on
+             * would only see zeros, i.e. empty headers, for ever */
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "nv4: ch %d pushbuf GET %08x past limit %08x "
+                          "(PUT %08x); pusher stopped\n",
+                          chid, get, pb.limit, put);
+            break;
+        }
         nv4_dma_rw(s, &pb, get, &w, 4, false);
         w = le32_to_cpu(w);
         get += 4;
@@ -1277,18 +1324,27 @@ static void nv4_push_run(NV4State *s, int chid)
             continue;
         }
         if ((w & 0xe0000003) == 0x20000000) {   /* jump */
+            trace_nv4_push_jump(chid, get - 4, w & 0x1ffffffc);
             get = w & 0x1ffffffc;
             continue;
         }
         if (w & 0xe0000003) {
+            /*
+             * The hardware stops with a DMA pusher error on an invalid
+             * command; carrying on reads data words as headers, and a
+             * stray "jump" sends GET anywhere.  GET stays on the word.
+             */
             qemu_log_mask(LOG_GUEST_ERROR,
-                          "nv4: ch %d pushbuf %08x: unsupported command %08x\n",
-                          chid, get - 4, w);
-            continue;
+                          "nv4: ch %d pushbuf %08x: unsupported command %08x "
+                          "(PUT %08x); pusher stopped\n",
+                          chid, get - 4, w, put);
+            get -= 4;
+            break;
         }
         c->count = (w >> 18) & 0x7ff;
         c->subc = (w >> 13) & 7;
         c->mthd = w & 0x1ffc;
+        trace_nv4_push_cmd(chid, get - 4, w, c->subc, c->mthd, c->count);
     }
     nv4_chan_set(s, chid, 1, get);
     s->fifo_busy = false;
