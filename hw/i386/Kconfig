@@ -83,15 +83,20 @@ config I440FX
     select PC_PCI
     select PC_ACPI
     select PCI_I440FX
-    select BITBANG_I2C  # ap500 system ASIC
-    select AT24C        # ap500 serial-number/config EEPROM
-    select LSI_SCSI_PCI # ap500 embedded Symbios 53C875
     select PIIX
     select DIMM
     select SP_MEM
     select SMBIOS
     select SMBIOS_LEGACY
     select FW_CFG_DMA
+
+config AP500
+    bool
+    default y
+    depends on I440FX
+    select BITBANG_I2C  # system ASIC (EEPROM, power, strap pages)
+    select AT24C        # serial-number/config EEPROM
+    select LSI_SCSI_PCI # embedded Symbios 53C875
 
 config ISAPC
     bool
