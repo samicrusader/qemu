@@ -991,6 +991,11 @@ static const VGAInterfaceInfo vga_interfaces[VGA_TYPE_MAX] = {
         .name = "CG3 framebuffer",
         .class_names = { "cgthree" },
     },
+    [VGA_NV4] = {
+        .opt_name = "nv4",
+        .name = "NVIDIA RIVA TNT (nv4-vga.card= picks the board's VBIOS)",
+        .class_names = { "nv4-vga" },
+    },
 #ifdef CONFIG_XEN_BACKEND
     [VGA_XENFB] = {
         .opt_name = "xenfb",
