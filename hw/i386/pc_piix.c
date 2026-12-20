@@ -29,6 +29,9 @@
 
 #include "qemu/units.h"
 #include "hw/char/parallel-isa.h"
+#include "hw/char/serial-isa.h"
+#include "chardev/char.h"
+#include "hw/core/qdev-properties-system.h"
 #include "hw/i386/x86.h"
 #include "hw/i386/pc.h"
 #include "hw/i386/apic.h"
@@ -773,6 +776,42 @@ static PCIBus *ap500_board_pci_init(PCIBus *bus)
     return agp_bus;
 }
 
+/*
+ * The board's two serial ports and its parallel port (QuickSpecs: serial 2,
+ * parallel 1), which the ROM enables in the PC87307 and its PnP BIOS reports
+ * (COM1 3F8h/IRQ4, COM2 2F8h/IRQ3, LPT1 378h/IRQ7 as ECP). The ones no
+ * -serial / -parallel gave a backend for are made with a null one, so the
+ * guest finds the hardware the ROM tells it about; with -nodefaults they
+ * stay as given, as the embedded SCSI and NIC do.
+ */
+static void ap500_board_ports(void)
+{
+    ISABus *isa = ISA_BUS(object_resolve_path_type("", TYPE_ISA_BUS, NULL));
+
+    if (!defaults_enabled()) {
+        return;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (!serial_hd(i)) {
+            ISADevice *d = isa_new(TYPE_ISA_SERIAL);
+            g_autofree char *id = g_strdup_printf("ap500-com%d", i + 1);
+
+            qdev_prop_set_uint32(DEVICE(d), "index", i);
+            qdev_prop_set_chr(DEVICE(d), "chardev",
+                              qemu_chr_new(id, "null", NULL));
+            isa_realize_and_unref(d, isa, &error_fatal);
+        }
+    }
+    if (!parallel_hds[0]) {
+        ISADevice *d = isa_new(TYPE_ISA_PARALLEL);
+
+        qdev_prop_set_uint32(DEVICE(d), "index", 0);
+        qdev_prop_set_chr(DEVICE(d), "chardev",
+                          qemu_chr_new("ap500-lpt1", "null", NULL));
+        isa_realize_and_unref(d, isa, &error_fatal);
+    }
+}
+
 static void pc_ap500_init(MachineState *machine)
 {
     uint8_t spd[4 * AP500_SPD_SIZE];
@@ -865,9 +904,19 @@ static void pc_ap500_init(MachineState *machine)
         object_register_sugar_prop("mc146818rtc", "x-nvram", ap500_cmos,
                                    false);
     }
+    /*
+     * The PIIX4E's USB function (00:14.2, two ports on the rear panel,
+     * QuickSpecs) is on the board; usb=off still leaves it out.
+     */
+    if (!machine->usb_disabled) {
+        machine->usb = true;
+    }
+    /* the PC87307's parallel port is ECP-capable (BIOS PnP: *PNP0401) */
+    object_register_sugar_prop(TYPE_ISA_PARALLEL, "x-ecp", "on", false);
     pc_board_pci_init = ap500_board_pci_init;
     pc_init1(machine, TYPE_I440BX_PCI_DEVICE, AP500_SOUTH_BRIDGE_DEVFN,
              spd, nmod * AP500_SPD_SIZE);
+    ap500_board_ports();
     {
         PCIBus *bus = PC_MACHINE(machine)->pcibus;
 
