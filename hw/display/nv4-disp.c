@@ -184,8 +184,15 @@ static bool nv4_gfx_update(void *opaque)
         return true;
     }
     bpl = (bpp == 8 ? 1 : bpp == 32 ? 4 : 2) * w;
+    if (start >= s->vga.vram_size) {
+        return true;
+    }
+    /* every line's [a, a + bpl) is checked against this, so it runs to the
+     * end of the last line, not just h pitches, and stops at the end of
+     * VRAM like the loop below does */
     snap = memory_region_snapshot_and_clear_dirty(&s->vga.vram, start,
-                                                  (uint64_t)pitch * h,
+                                                  MIN((uint64_t)pitch * (h - 1) + bpl,
+                                                      s->vga.vram_size - start),
                                                   DIRTY_MEMORY_VGA);
     con = nv4_cursor(s, &cx, &cy, &caddr, &cvram);
 
@@ -207,9 +214,9 @@ static bool nv4_gfx_update(void *opaque)
             dirty = true;
         }
         if (!dirty && con && y >= cy && y < cy + 32) {
-            /* the cursor image may have changed; cheap enough to redo */
-            dirty = memory_region_snapshot_get_dirty(&s->vga.vram, snap,
-                                                     caddr, 2048) || true;
+            /* the cursor image may have changed, and it lives outside the
+             * scanout the snapshot covers; cheap enough to just redo */
+            dirty = true;
         }
         if (!dirty) {
             continue;
