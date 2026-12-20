@@ -15,6 +15,10 @@ config ISA_DEBUG
     bool
     depends on ISA_BUS
 
+config POST_CARD
+    bool
+    depends on ISA_BUS
+
 config ISA_TESTDEV
     bool
     default y if TEST_DEVICES
