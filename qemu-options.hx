@@ -2254,6 +2254,10 @@ DEF("display", HAS_ARG, QEMU_OPTION_display,
     "-display sdl[,gl=on|core|es|off][,grab-mod=<mod>][,show-cursor=on|off]\n"
     "            [,window-close=on|off]\n"
 #endif
+#if defined(CONFIG_IMGUI)
+    "-display imgui[,font-dir=<dir>][,scale=<factor>][,grab-mod=<mod>]\n"
+    "              [,show-menubar=on|off][,full-screen=on|off][,window-close=on|off]\n"
+#endif
 #if defined(CONFIG_GTK)
     "-display gtk[,clipboard=on|off][,full-screen=on|off][,gl=on|off]\n"
     "            [,grab-on-hover=on|off][,show-tabs=on|off][,show-cursor=on|off]\n"
@@ -2335,6 +2339,26 @@ SRST
         ``show-cursor=on|off`` :  Force showing the mouse cursor
 
         ``window-close=on|off`` : Allow to quit qemu with window close button
+
+    ``imgui``
+        Display video output in an SDL2/OpenGL window with a Dear ImGui
+        interface around it: menus for the machine, removable media and
+        the view, a monitor terminal, and status lamps. Valid parameters
+        are:
+
+        ``font-dir=<dir>`` : Directory with the interface's TrueType or
+        OpenType font files
+
+        ``scale=<factor>`` : Interface scale (default: window DPI / 96)
+
+        ``grab-mod=<mods>`` : Modifier keys for the hotkeys, as for ``sdl``
+
+        ``show-menubar=on|off`` : Draw the interface around the display
+
+        ``full-screen=on|off`` : Start in full screen
+
+        ``window-close=on|off`` : Allow to quit qemu with the window close
+        button
 
     ``gtk``
         Display video output in a GTK window. This interface provides

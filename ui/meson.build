@@ -175,6 +175,32 @@ if sdl.found()
   ui_modules += {'sdl' : sdl_ss}
 endif
 
+if imgui.found()
+  imgui_ss = ss.source_set()
+  imgui_ss.add(imgui, sdl, opengl, pixman, glib, files(
+    'imgui/qemu-bridge.c',
+    'imgui/imgui-backend-gl.cc',
+    'imgui/imgui-backend-sdl.cc',
+    'imgui/theme.cc',
+    'imgui/widgets.cc',
+    'imgui/frontend.cc',
+    'imgui/chrome.cc',
+    'imgui/panels.cc',
+    'imgui/filedialog.cc',
+    'imgui/screenshot.cc',
+  ))
+  imgui_ss.add(zlib)
+  if host_os == 'windows'
+    # IFileOpenDialog
+    imgui_ss.add(cc.find_library('ole32'), cc.find_library('uuid'),
+                 cc.find_library('shell32'), cc.find_library('dwmapi'))
+  elif gio.found()
+    # the xdg-desktop-portal file chooser
+    imgui_ss.add(gio)
+  endif
+  ui_modules += {'imgui' : imgui_ss}
+endif
+
 if spice.found()
   spice_core_ss = ss.source_set()
   spice_core_ss.add(spice, pixman, files(
