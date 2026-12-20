@@ -1416,6 +1416,12 @@ again:
             s->dsp += 4;
             s->ia = s->dsp - 12;
         }
+        /*
+         * An indirect or table indirect MOVE brings its data address into
+         * DSPS, from where DNAD is loaded; phase mismatch handlers (SDMS's
+         * among them) match DSPS against their scatter/gather lists.
+         */
+        s->dsps = addr;
         if ((s->sstat1 & PHASE_MASK) != ((insn >> 24) & 7)) {
             trace_lsi_execute_script_blockmove_badphase(
                     scsi_phase_name(s->sstat1),
@@ -2223,7 +2229,18 @@ static void lsi_reg_writeb_(LSIState *s, int offset, uint8_t val)
     case 0x14: /* ISTAT0 */
         s->istat0 = (s->istat0 & 0x0f) | (val & 0xf0);
         if (val & LSI_ISTAT0_SRST) {
+            /*
+             * SRST returns the operating registers to their defaults; the
+             * SCRATCH registers have none and only CPU writes, register
+             * moves and memory moves change them. The Compaq System ROM
+             * leaves a marker in SCRATCHB across its own SRST, which SDMS
+             * reads to keep its hands off the embedded controller.
+             */
+            uint32_t scratch[ARRAY_SIZE(s->scratch)];
+
+            memcpy(scratch, s->scratch, sizeof(scratch));
             device_cold_reset(DEVICE(s));
+            memcpy(s->scratch, scratch, sizeof(scratch));
             return;
         }
         if (val & LSI_ISTAT0_ABRT) {
