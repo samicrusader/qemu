@@ -2018,8 +2018,10 @@ static void fdctrl_handle_sense_drive_status(FDCtrl *fdctrl, int direction)
     cur_drv = get_cur_drv(fdctrl);
     cur_drv->head = (fdctrl->fifo[1] >> 2) & 1;
     /* 1 Byte status back */
+    /* a drive that isn't there never asserts TRK0 */
     fdctrl->fifo[0] = (cur_drv->ro << 6) |
-        (cur_drv->track == 0 ? 0x10 : 0x00) |
+        (cur_drv->drive != FLOPPY_DRIVE_TYPE_NONE &&
+         cur_drv->track == 0 ? 0x10 : 0x00) |
         (cur_drv->head << 2) |
         GET_CUR_DRV(fdctrl) |
         0x28;
@@ -2032,10 +2034,21 @@ static void fdctrl_handle_recalibrate(FDCtrl *fdctrl, int direction)
 
     SET_CUR_DRV(fdctrl, fdctrl->fifo[1] & FD_DOR_SELMASK);
     cur_drv = get_cur_drv(fdctrl);
-    fd_recalibrate(cur_drv);
     fdctrl_to_command_phase(fdctrl);
+    if (cur_drv->drive == FLOPPY_DRIVE_TYPE_NONE) {
+        /*
+         * No drive connected: TRK0 never comes, and the controller gives
+         * up with Equipment Check.  BIOSes that probe for their drives
+         * (Compaq's, for one) take a clean recalibrate as a drive there.
+         * (Not cur_drv->blk: get_cur_drv() gives every selected unit an
+         * empty BlockBackend, CVE-2021-20196.)
+         */
+        fdctrl->status0 |= FD_SR0_SEEK | FD_SR0_EQPMT | FD_SR0_ABNTERM;
+    } else {
+        fd_recalibrate(cur_drv);
+        fdctrl->status0 |= FD_SR0_SEEK;
+    }
     /* Raise Interrupt */
-    fdctrl->status0 |= FD_SR0_SEEK;
     fdctrl_raise_irq(fdctrl);
 }
 
