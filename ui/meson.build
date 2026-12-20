@@ -199,7 +199,10 @@ if imgui.found()
                             modules: ['AppKit', 'UniformTypeIdentifiers']))
   endif
   if host_os == 'windows'
-    # IFileOpenDialog
+    # IFileOpenDialog. The C++ files don't include qemu/osdep.h, so give them
+    # its Windows target too: below Vista, recent mingw-w64 headers hide the
+    # shell dialog interfaces and SPI_GETCLIENTAREAANIMATION.
+    imgui_ss.add(declare_dependency(compile_args: ['-D_WIN32_WINNT=0x0602']))
     imgui_ss.add(cc.find_library('ole32'), cc.find_library('uuid'),
                  cc.find_library('shell32'), cc.find_library('dwmapi'))
   elif gio.found()
