@@ -190,6 +190,12 @@ if imgui.found()
     'imgui/screenshot.cc',
   ))
   imgui_ss.add(zlib)
+  if host_os == 'darwin'
+    # NSOpenPanel / NSSavePanel
+    imgui_ss.add(files('imgui/filedialog-mac.m'),
+                 dependency('appleframeworks',
+                            modules: ['AppKit', 'UniformTypeIdentifiers']))
+  endif
   if host_os == 'windows'
     # IFileOpenDialog
     imgui_ss.add(cc.find_library('ole32'), cc.find_library('uuid'),

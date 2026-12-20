@@ -5,8 +5,10 @@
  * running while it is up, with a "read-only" check box added to it.
  * Linux and the BSDs: the xdg-desktop-portal FileChooser over D-Bus,
  * which GNOME (GTK) and KDE (Qt) desktops both answer and which takes a
- * "read-only" choice as well.  Elsewhere, or with no portal running, the
- * caller falls back to the picker drawn in ImGui.
+ * "read-only" choice as well.  macOS: NSOpenPanel and NSSavePanel as a
+ * sheet on the main window (filedialog-mac.m), with a "Read-only" box.
+ * Elsewhere, or with no portal running, the caller falls back to the
+ * picker drawn in ImGui.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -32,7 +34,9 @@
 #include <windows.h>
 #include <shobjidl.h>
 #include <thread>
-#elif !defined(__APPLE__) && defined(CONFIG_GIO)
+#elif defined(__APPLE__)
+#include "filedialog-mac.h"
+#elif defined(CONFIG_GIO)
 #include <gio/gio.h>
 #include <SDL_syswm.h>
 #define QIMGUI_PORTAL 1
@@ -573,7 +577,54 @@ static bool portal_call(const char *method, const std::string &title,
 }
 
 /* ------------------------------------------------------------------ */
-#else   /* macOS (NSOpenPanel is still to come), or no GIO */
+#elif defined(__APPLE__)
+
+/* on the main thread, from the panel's completion handler */
+static void mac_done(void *, int r, const char *path, bool ro, int filter)
+{
+    finish(r == QIMGUI_MAC_OK ? DIALOG_OK : DIALOG_CANCELLED,
+           path ? path : "", ro, filter);
+}
+
+static bool mac_panel(const std::string &title,
+                      const std::vector<DialogFilter> &filters,
+                      const std::string &dir, const char *name, bool ro)
+{
+    std::vector<const char *> names, patterns;
+    QImguiMacPanel p = {};
+
+    for (const DialogFilter &f : filters) {
+        names.push_back(f.name.c_str());
+        patterns.push_back(f.patterns.c_str());
+    }
+    p.window = ImGui::GetMainViewport()->PlatformHandleRaw;
+    p.title = title.c_str();
+    p.names = names.data();
+    p.patterns = patterns.data();
+    p.nfilters = (int)filters.size();
+    p.dir = dir.c_str();
+    p.name = name;
+    p.read_only = ro;
+    /* the panel copies all of this before it returns */
+    return qimgui_mac_file_panel(&p, mac_done, nullptr);
+}
+
+static bool start(const std::string &title,
+                  const std::vector<DialogFilter> &filters,
+                  const std::string &dir, bool ro)
+{
+    return mac_panel(title, filters, dir, nullptr, ro);
+}
+
+static bool start_save(const std::string &title,
+                       const std::vector<DialogFilter> &filters,
+                       const std::string &dir, const std::string &name)
+{
+    return mac_panel(title, filters, dir, name.c_str(), false);
+}
+
+/* ------------------------------------------------------------------ */
+#else   /* no GIO */
 
 static bool start(const std::string &, const std::vector<DialogFilter> &,
                   const std::string &, bool)
