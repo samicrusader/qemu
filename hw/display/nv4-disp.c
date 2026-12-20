@@ -16,6 +16,16 @@
  *           instance memory (PRAMIN offset: the 3.68 RM keeps it there,
  *           CR30 = 0, CR31 = 0xCD -> RAMIN 0x19800); enabled by CR31 bit 0,
  *           position PRAMDAC 0x680300 = x | y << 16
+ *   overlay PVIDEO, in the PRAMDAC block on NV4 (0x680100 INTR, 0x680200..):
+ *           two YUY2/UYVY buffers (START 0x68020C/+4, PITCH 0x680214/+4),
+ *           window START/SIZE 0x680230/4, STEP 0x680200 (source pixels per
+ *           screen pixel, 11 fraction bits), KEY 0x680240, OVERLAY 0x680244
+ *           (1 on, 0x10 colour key, 0x100 YUY2). The RM submits a buffer
+ *           by toggling SU_STATE bit 16/20; the hardware latches it at
+ *           vblank: queued while SU and OE agree in bit 16/20, done by
+ *           toggling OE bit 16/20 and 0/4 with a PVIDEO interrupt; the RM
+ *           acks in RM_STATE (3.90 nvcore.vxd C003C4CA) and picks the
+ *           buffer on screen with OE_STATE bit 24
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -134,6 +144,114 @@ static void nv4_cursor_line(NV4State *s, uint32_t *dst, int y, int w,
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* PVIDEO overlay                                                      */
+
+void nv4_overlay_vblank(NV4State *s)
+{
+    uint32_t su = nv4_rreg(s, NV_PVIDEO_SU_STATE);
+    uint32_t oe = nv4_rreg(s, NV_PVIDEO_OE_STATE);
+    int cur = (oe >> 24) & 1;
+
+    /*
+     * Buffer n is queued while SU and OE agree in bit 16 + 4n: the RM
+     * starts them apart (SU 110000h, OE 1000000h, 3.90 nvcore.vxd
+     * C003BE02) and toggles SU to hand a buffer over. Once it has been
+     * on screen the hardware toggles OE bit 16 + 4n back and the done
+     * bit 4n against RM_STATE, and interrupts; the RM acks, moves OE
+     * bit 24 to the other buffer and requeues (C003C4CA). The buffer
+     * shown is the one OE bit 24 names; one completes per vblank,
+     * that one first.
+     */
+    for (int i = 0; i < 2; i++) {
+        int n = cur ^ i;
+        uint32_t q = 0x10000u << (4 * n);
+
+        if (!((su ^ oe) & q)) {
+            nv4_wreg(s, NV_PVIDEO_OE_STATE, oe ^ (q | (1u << (4 * n))));
+            s->pvideo_intr |= 1;
+            break;
+        }
+    }
+}
+
+static bool nv4_overlay_on(NV4State *s, int *wx, int *wy, int *ww, int *wh)
+{
+    uint32_t st = nv4_rreg(s, NV_PVIDEO_WIN_START);
+    uint32_t sz = nv4_rreg(s, NV_PVIDEO_WIN_SIZE);
+
+    if (!(nv4_rreg(s, NV_PVIDEO_OVERLAY) & 1)) {
+        return false;
+    }
+    s->ov_cur = (nv4_rreg(s, NV_PVIDEO_OE_STATE) >> 24) & 1;
+    if (!(nv4_rreg(s, NV_PVIDEO_BUF_PITCH + 4 * s->ov_cur) & 0x7ff0)) {
+        return false;
+    }
+    *wx = (int16_t)(st & 0xffff);
+    *wy = (int16_t)(st >> 16);
+    *ww = sz & 0xffff;
+    *wh = sz >> 16;
+    return *ww > 0 && *wh > 0;
+}
+
+static inline uint8_t nv4_clamp8(int v)
+{
+    return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
+/* BT.601, studio range */
+static inline uint32_t nv4_yuv(int y, int u, int v)
+{
+    int c = 298 * (y - 16), d = u - 128, e = v - 128;
+
+    return rgb_to_pixel32(nv4_clamp8((c + 409 * e + 128) >> 8),
+                          nv4_clamp8((c - 100 * d - 208 * e + 128) >> 8),
+                          nv4_clamp8((c + 516 * d + 128) >> 8));
+}
+
+static void nv4_overlay_line(NV4State *s, uint32_t *dst, const uint8_t *fb,
+                             int y, int w, int bpp, int wx, int wy, int ww)
+{
+    uint32_t ctl = nv4_rreg(s, NV_PVIDEO_OVERLAY);
+    uint32_t step = nv4_rreg(s, NV_PVIDEO_STEP);
+    uint32_t key = nv4_rreg(s, NV_PVIDEO_KEY);
+    uint32_t base = nv4_rreg(s, NV_PVIDEO_BUF_START + 4 * s->ov_cur);
+    uint32_t pitch = nv4_rreg(s, NV_PVIDEO_BUF_PITCH + 4 * s->ov_cur) & 0x7ff0;
+    int bypp = bpp == 8 ? 1 : bpp == 32 ? 4 : 2;
+    uint32_t kmask = bpp == 8 ? 0xff : bpp == 32 ? 0xffffff : 0xffff;
+    bool yuy2 = ctl & 0x100, keyed = ctl & 0x10;
+    uint32_t sy = ((uint32_t)(y - wy) * (step >> 16)) >> 11;
+    uint64_t row = (uint64_t)base + (uint64_t)sy * pitch;
+
+    for (int x = MAX(wx, 0); x < MIN(wx + ww, w); x++) {
+        uint32_t sx = ((uint32_t)(x - wx) * (step & 0xffff)) >> 11;
+        uint64_t a = row + (sx & ~1u) * 2;
+        const uint8_t *p;
+        int yy;
+
+        if (keyed) {
+            uint32_t pix = bypp == 1 ? fb[x] :
+                           bypp == 2 ? lduw_le_p(fb + x * 2) :
+                           ldl_le_p(fb + x * 4);
+
+            if ((pix & kmask) != (key & kmask)) {
+                continue;
+            }
+        }
+        if (a + 4 > s->vga.vram_size) {
+            break;
+        }
+        p = s->vga.vram_ptr + a;
+        if (yuy2) {             /* Y0 U Y1 V */
+            yy = (sx & 1) ? p[2] : p[0];
+            dst[x] = nv4_yuv(yy, p[1], p[3]);
+        } else {                /* U Y0 V Y1 */
+            yy = (sx & 1) ? p[3] : p[1];
+            dst[x] = nv4_yuv(yy, p[0], p[2]);
+        }
+    }
+}
+
 static bool nv4_gfx_update(void *opaque)
 {
     NV4State *s = opaque;
@@ -144,7 +262,8 @@ static bool nv4_gfx_update(void *opaque)
     int cx = 0, cy = 0;
     uint32_t caddr = 0;
     bool cvram = false;
-    bool con, full;
+    bool con, full, ovl;
+    int ox = 0, oy = 0, ow = 0, oh = 0;
     int bpl;
 
     if (!(s->vga.cr[0x28] & 3)) {
@@ -195,6 +314,18 @@ static bool nv4_gfx_update(void *opaque)
                                                       s->vga.vram_size - start),
                                                   DIRTY_MEMORY_VGA);
     con = nv4_cursor(s, &cx, &cy, &caddr, &cvram);
+    ovl = nv4_overlay_on(s, &ox, &oy, &ow, &oh);
+    {
+        /* switched off, moved or resized: repaint what it covered */
+        uint64_t ost = ovl ? ((uint64_t)nv4_rreg(s, NV_PVIDEO_WIN_START) << 32 |
+                              nv4_rreg(s, NV_PVIDEO_WIN_SIZE)) : 0;
+
+        if (ovl != s->ov_drawn || ost != s->ov_win) {
+            full = true;
+            s->ov_drawn = ovl;
+            s->ov_win = ost;
+        }
+    }
 
     for (int y = 0; y < h; y++) {
         uint64_t a = start + (uint64_t)y * pitch;
@@ -213,6 +344,9 @@ static bool nv4_gfx_update(void *opaque)
                                con != s->cur_last_on)) {
             dirty = true;
         }
+        if (ovl && y >= oy && y < oy + oh) {
+            dirty = true;       /* video frames don't dirty the scanout */
+        }
         if (!dirty && con && y >= cy && y < cy + 32) {
             /* the cursor image may have changed, and it lives outside the
              * scanout the snapshot covers; cheap enough to just redo */
@@ -226,6 +360,10 @@ static bool nv4_gfx_update(void *opaque)
                                        y * surface_stride(surf));
 
             nv4_disp_line(s, d, s->vga.vram_ptr + a, w, bpp);
+            if (ovl && y >= oy && y < oy + oh) {
+                nv4_overlay_line(s, d, s->vga.vram_ptr + a, y, w, bpp,
+                                 ox, oy, ow);
+            }
             if (con) {
                 nv4_cursor_line(s, d, y, w, cx, cy, caddr, cvram);
             }

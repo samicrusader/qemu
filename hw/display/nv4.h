@@ -45,7 +45,18 @@ OBJECT_DECLARE_SIMPLE_TYPE(NV4State, NV4_VGA)
 #define NV_PFIFO_CACHE1_STATUS 0x003214
 /* PMEDIA / PVIDEO */
 #define NV_PMEDIA_INTR_0    0x004100
-#define NV_PVIDEO_INTR      0x008100
+/* NV4's PVIDEO sits in the PRAMDAC block (NV10+ moved it to 0x8000) */
+#define NV_PVIDEO_INTR      0x680100    /* bit 0 buffer done, W1C; +0x40 EN */
+#define NV_PVIDEO_STEP      0x680200    /* dy << 16 | dx, 11 fraction bits */
+#define NV_PVIDEO_BUF_START 0x68020c    /* +4 buffer 1; VRAM offset */
+#define NV_PVIDEO_BUF_PITCH 0x680214    /* +4 buffer 1; bytes, & 0x7ff0 */
+#define NV_PVIDEO_OE_STATE  0x680224    /* bits 0/4: buffer done toggles */
+#define NV_PVIDEO_SU_STATE  0x680228    /* bits 16/20: buffer submit toggles */
+#define NV_PVIDEO_RM_STATE  0x68022c    /* bits 0/4: the RM's acks */
+#define NV_PVIDEO_WIN_START 0x680230    /* y << 16 | x */
+#define NV_PVIDEO_WIN_SIZE  0x680234    /* h << 16 | w */
+#define NV_PVIDEO_KEY       0x680240    /* colour key, framebuffer format */
+#define NV_PVIDEO_OVERLAY   0x680244    /* 1 on, 0x10 colour key, 0x100 YUY2 */
 /* PTIMER */
 #define NV_PTIMER_INTR_0    0x009100
 #define NV_PTIMER_INTR_EN_0 0x009140
@@ -178,6 +189,10 @@ struct NV4State {
     int disp_w, disp_h, disp_bpp;
     uint32_t disp_start, disp_pitch;
     uint8_t disp_pal_raw[768];
+    /* PVIDEO overlay: buffer shown */
+    int ov_cur;
+    bool ov_drawn;              /* last frame had the overlay in it */
+    uint64_t ov_win;            /* and its WIN_START << 32 | WIN_SIZE */
     bool disp_dac8;
     bool disp_full;
     int cur_last_x, cur_last_y;
@@ -235,5 +250,6 @@ void nv4_fifo_reg_written(NV4State *s, hwaddr a4);
 
 /* nv4-disp.c */
 extern const GraphicHwOps nv4_hw_ops;
+void nv4_overlay_vblank(NV4State *s);
 
 #endif

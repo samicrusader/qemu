@@ -955,6 +955,62 @@ static void nv4_gdi_rect_b(NV4State *s, NV4Obj *o, uint32_t p1)
     nv4_draw_done(&dw);
 }
 
+/*
+ * NV04_DVD_SUBPICTURE (class 38h): scales a YUV 4:2:2 image into a YUV
+ * surface, the way the 9x driver feeds the video overlay (WMP uploads
+ * each decoded frame to VRAM and has this copy it into the next PVIDEO
+ * buffer). Methods, all latched until 0x33C:
+ *   300 POINT_OUT (y << 16 | x)   304 SIZE_OUT (h << 16 | w)
+ *   308 FORMAT_OUT (fmt << 16 | pitch)  30C OFFSET_OUT
+ *   310 DU_DX, 314 DV_DY (12.20)  318 SIZE_IN  31C FORMAT_IN
+ *   320 OFFSET_IN  324 POINT_IN (12.4)
+ *   328..33C the same for the subpicture, 33C (OVERLAY_POINT) launches
+ * Contexts: 184 subpicture, 188 image, 18C out (any VRAM one stands in
+ * for an unset one). In and out share the 4:2:2 layout, so macropixels
+ * are copied as they are, nearest-sampled. The subpicture blend is not
+ * done: WMP points it at the image itself.
+ */
+static void nv4_dvd_subpicture(NV4State *s, NV4Obj *o)
+{
+    uint32_t cin = o->ctx[2] ? o->ctx[2] : o->ctx[3];
+    uint32_t cout = o->ctx[3] ? o->ctx[3] : o->ctx[2];
+    NV4Dma din = nv4_dma(s, cin ? cin : o->ctx[1]);
+    NV4Dma dout = nv4_dma(s, cout ? cout : o->ctx[1]);
+    uint32_t pout = R(o, 0x300), sout = R(o, 0x304);
+    uint32_t sin = R(o, 0x318), pin = R(o, 0x324);
+    int ox = (int16_t)(pout & 0xffff) & ~1, oy = (int16_t)(pout >> 16);
+    int ow = sout & 0xffff, oh = sout >> 16;
+    int iw = sin & 0xffff, ih = sin >> 16;
+    uint32_t opitch = R(o, 0x308) & 0xffff, ipitch = R(o, 0x31c) & 0xffff;
+    uint32_t oout = R(o, 0x30c), oin = R(o, 0x320);
+    uint32_t dudx = R(o, 0x310), dvdy = R(o, 0x314);
+    uint64_t u0 = (uint64_t)(pin & 0xffff) << 16;
+    uint64_t v = (uint64_t)(pin >> 16) << 16;
+    g_autofree uint8_t *row = NULL, *line = NULL;
+
+    if (!ow || !oh || !iw || !ih || ow > 4096 || oh > 4096 || iw > 4096 ||
+        ih > 4096 || ox < 0 || oy < 0 || !din.ok || !dout.ok) {
+        return;
+    }
+    ow = (ow + 1) & ~1;
+    row = g_malloc(iw * 2 + 4);
+    line = g_malloc(ow * 2);
+    for (int y = 0; y < oh; y++, v += dvdy) {
+        uint64_t u = u0;
+        int sy = MIN((int)(v >> 20), ih - 1);
+
+        nv4_dma_rw(s, &din, oin + sy * ipitch, row, iw * 2, false);
+        for (int x = 0; x < ow; x += 2, u += 2 * (uint64_t)dudx) {
+            int sx = MIN((int)(u >> 20), iw - 1) & ~1;
+
+            memcpy(line + x * 2, row + sx * 2, 4);
+        }
+        nv4_dma_rw(s, &dout, oout + (oy + y) * opitch + ox * 2, line,
+                   ow * 2, true);
+    }
+    s->gr_ops++;
+}
+
 static void nv4_gr_method(NV4State *s, int chid, NV4Obj *o, uint32_t m,
                           uint32_t v)
 {
@@ -1143,6 +1199,41 @@ static void nv4_gr_method(NV4State *s, int chid, NV4Obj *o, uint32_t m,
             }
         }
         return;
+    case 0x5e:                                  /* solid rectangle */
+        /*
+         * NV04_RENDER_SOLID_RECTANGLE: contexts as the line class (clip 1,
+         * pattern 2, rop 3, surface 6), 0x2FC operation, 0x300 colour
+         * format, 0x304 COLOR, then 16 pairs at 0x400 + 8n: POINT
+         * (x << 16 | y) and SIZE (w << 16 | h), as GDI block A.
+         */
+        if (m >= 0x400 && m < 0x480) {
+            if (!(m & 4)) {
+                o->ra_point = v;
+            } else {
+                NV4Draw dw;
+                int x = (int16_t)(o->ra_point >> 16);
+                int y = (int16_t)(o->ra_point & 0xffff);
+
+                nv4_draw_setup(s, o, &dw, 1, 2, 3, 6);
+                nv4_fill(&dw, x, y, v >> 16, v & 0xffff,
+                         R(o, 0x304) & dw.mask);
+                nv4_draw_done(&dw);
+            }
+        }
+        return;
+    case 0x38:                                  /* DVD subpicture */
+        if (m == 0x33c) {
+            nv4_dvd_subpicture(s, o);
+        }
+        if (m >= 0x300 && m < 0x340) {
+            return;
+        }
+        break;
+    case 0x52: case 0x53:                       /* swizzled, 3D surfaces */
+        if (m >= 0x300 && m < 0x310) {
+            return;                             /* latched for D3D */
+        }
+        break;
     case 0x39:                                  /* M2MF */
         if (m == 0x328) {
             nv4_m2mf(s, o);

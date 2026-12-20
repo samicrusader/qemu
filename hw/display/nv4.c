@@ -171,6 +171,7 @@ static void nv4_vblank_cb(void *opaque)
     NV4State *s = opaque;
 
     s->pcrtc_intr |= NV_PCRTC_INTR_VBLANK;
+    nv4_overlay_vblank(s);
     nv4_update_irq(s);
     nv4_vblank_arm(s);
 }
@@ -720,6 +721,7 @@ static void nv4_reset(DeviceState *d)
     nv4_fifo_reset(s);
     s->disp_ext = false;
     s->disp_full = true;
+    s->ov_cur = -1;
     vga_common_reset(&s->vga);
     pci_set_irq(&s->parent_obj, 0);
 }
