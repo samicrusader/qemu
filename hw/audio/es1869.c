@@ -39,11 +39,15 @@
  *   receive buffer; its receive interrupt is mixer 64h bit 6 / config +6
  *   bit 3. Drivers' MPU-401 init waits for that FEh: the Windows Me ESS.SYS
  *   MPU miniport fails without it and disconnects the card's shared IRQ.
- *   MIDI output is discarded; there is no MIDI input yet.
+ *   In UART mode the data port is MIDI out and in on the "midi" chardev.
  * FM is ESFMu (hw/audio/esfmu, LGPL-2.1-or-later), clocked by the
  * virtual clock.
  *
- * Not yet: ESPCM/ADPCM, MIDI out, hardware volume.
+ * Recording reads the audiodev input, silence where it has none.
+ *
+ * Compatibility mode plays Creative ADPCM; ESPCM is not documented.
+ *
+ * Not yet: ESPCM, hardware volume.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -58,6 +62,7 @@
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
+#include "chardev/char-fe.h"
 #include "hw/audio/model.h"
 #include "qemu/audio.h"
 #include "migration/vmstate.h"
@@ -80,6 +85,7 @@ enum {
 #define ES_FM_RATE      49716   /* 14.31818 MHz / 288 */
 #define ES_FM_RING      16384   /* stereo frames, a power of two */
 #define ES_FM_IDLE_NS   (5 * NANOSECONDS_PER_SECOND)
+#define ES_CAP_RING     8192    /* captured stereo frames, a power of two */
 /*
  * ESFM waveforms are lopsided (half and absolute sines...), so the raw
  * chip output carries a DC level that jumps as notes start and stop. A
@@ -125,6 +131,11 @@ typedef struct ESChan {
     uint64_t x0;                /* bytes moved before t0 */
     uint64_t xfer;              /* bytes moved since the transfer began */
     int64_t paused_at;
+    /* compressed DMA (compatibility mode): 0 = PCM, else 2/3/4 bits */
+    uint8_t adpcm;
+    bool adpcm_ref;             /* the next DMA byte seeds the predictor */
+    uint8_t adpcm_sample;
+    uint8_t adpcm_step;
 } ESChan;
 
 struct ES1869State {
@@ -158,6 +169,16 @@ struct ES1869State {
     uint8_t fm_emu[0x200];      /* emulation-mode registers, for loadvm */
     uint8_t fm_native[0x800];   /* native-mode registers, filled at save */
     uint8_t fm_native_mode;
+
+    CharFrontend midi;          /* MPU-401 UART: MIDI out and in */
+
+    /* recording: host input at ES_OUT_RATE, resampled for the ADC channel */
+    SWVoiceIn *voice_in;
+    int16_t cap_ring[ES_CAP_RING][2];
+    uint32_t cap_rd, cap_fill, cap_phase;
+    int16_t cap_prev[2], cap_cur[2];
+    uint8_t cap_stage[4];       /* one frame in the channel's format */
+    uint8_t cap_stage_pos, cap_stage_len;
     qemu_irq irq;
     int irq_num;
     IsaDma *isa_dma[4];
@@ -433,6 +454,7 @@ static void es_chan_flush(ESChan *c)
 }
 
 static void es_voice_active(ES1869State *s);
+static void es_cap_active(ES1869State *s, bool on);
 
 /* bytes this channel may move now: the clock's position plus the FIFO */
 static uint32_t es_chan_allow(ESChan *c)
@@ -445,8 +467,15 @@ static uint32_t es_chan_allow(ESChan *c)
     }
     now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     el = MAX(0, now - c->t0);
-    due = c->x0 + muldiv64(el, (uint64_t)c->rate * es_frame_bytes(c),
-                           NANOSECONDS_PER_SECOND) + c->lead;
+    if (c->adpcm) {
+        /* DMA carries 4, 3 or 2 samples a byte (2, 2.6 or 4 bits) */
+        due = c->x0 + muldiv64(el, c->rate,
+                               NANOSECONDS_PER_SECOND * (8 / c->adpcm)) +
+              c->lead;
+    } else {
+        due = c->x0 + muldiv64(el, (uint64_t)c->rate * es_frame_bytes(c),
+                               NANOSECONDS_PER_SECOND) + c->lead;
+    }
     if (due <= c->xfer) {
         return 0;
     }
@@ -505,6 +534,9 @@ static void es_chan_start(ES1869State *s, ESChan *c, uint32_t block,
     c->lead = (c == &s->a1 && s->extended) ? ES_FIFO_SIZE : 64;
     trace_es1869_chan_start(c == &s->a1 ? 1 : 2, c->block, c->rate, autoinit,
                             adc, c->bits16, c->is_signed, c->stereo, c->dma);
+    if (adc) {
+        es_cap_active(s, true);
+    }
     es_voice_active(s);
     es_chan_kick(s, c);
 }
@@ -513,6 +545,9 @@ static void es_chan_stop(ES1869State *s, ESChan *c)
 {
     if (c->running) {
         trace_es1869_chan_stop(c == &s->a1 ? 1 : 2);
+        if (c->adc) {
+            es_cap_active(s, false);
+        }
     }
     c->running = false;
     es_chan_set_dreq(s, c, false);
@@ -555,6 +590,171 @@ static void es_block_done(ES1869State *s, ESChan *c)
     es_update_irq(s);
 }
 
+/* ---- recording -------------------------------------------------------- */
+
+static void es_capture_callback(void *opaque, int avail)
+{
+    ES1869State *s = opaque;
+    int16_t buf[2 * 256];
+
+    while (avail >= 4) {
+        size_t got = audio_be_read(s->audio_be, s->voice_in, buf,
+                                   MIN((size_t)avail, sizeof(buf)));
+        unsigned frames = got / 4;
+
+        if (!got) {
+            break;
+        }
+        avail -= got;
+        for (unsigned i = 0; i < frames; i++) {
+            uint32_t wr;
+
+            if (s->cap_fill == ES_CAP_RING) {
+                s->cap_rd = (s->cap_rd + 1) & (ES_CAP_RING - 1);
+                s->cap_fill--;
+            }
+            wr = (s->cap_rd + s->cap_fill) & (ES_CAP_RING - 1);
+            s->cap_ring[wr][0] = buf[2 * i];
+            s->cap_ring[wr][1] = buf[2 * i + 1];
+            s->cap_fill++;
+        }
+    }
+}
+
+static void es_cap_active(ES1869State *s, bool on)
+{
+    if (s->voice_in) {
+        audio_be_set_active_in(s->audio_be, s->voice_in, on);
+    }
+    if (on) {
+        s->cap_rd = s->cap_fill = 0;
+        s->cap_phase = 0x10000;
+        s->cap_prev[0] = s->cap_prev[1] = s->cap_cur[0] = s->cap_cur[1] = 0;
+        s->cap_stage_pos = s->cap_stage_len = 0;
+    }
+}
+
+/* the next byte of the ADC stream, in @c's rate and format */
+static uint8_t es_cap_byte(ES1869State *s, ESChan *c)
+{
+    if (s->cap_stage_pos == s->cap_stage_len) {
+        uint32_t step = c->rate ?
+            (uint32_t)(((uint64_t)ES_OUT_RATE << 16) / c->rate) : 0x10000;
+        uint32_t fr;
+        int32_t v[2];
+        unsigned n = 0;
+
+        while (s->cap_phase >= 0x10000) {
+            s->cap_prev[0] = s->cap_cur[0];
+            s->cap_prev[1] = s->cap_cur[1];
+            if (s->cap_fill) {  /* else hold the last frame */
+                s->cap_cur[0] = s->cap_ring[s->cap_rd][0];
+                s->cap_cur[1] = s->cap_ring[s->cap_rd][1];
+                s->cap_rd = (s->cap_rd + 1) & (ES_CAP_RING - 1);
+                s->cap_fill--;
+            }
+            s->cap_phase -= 0x10000;
+        }
+        fr = s->cap_phase;
+        for (int ch = 0; ch < 2; ch++) {
+            v[ch] = s->cap_prev[ch] +
+                    (((s->cap_cur[ch] - s->cap_prev[ch]) * (int32_t)fr) >> 16);
+        }
+        s->cap_phase += step;
+        if (!c->stereo) {
+            v[0] = (v[0] + v[1]) / 2;
+        }
+        for (int ch = 0; ch < (c->stereo ? 2 : 1); ch++) {
+            uint16_t u = (uint16_t)v[ch] ^ (c->is_signed ? 0 : 0x8000);
+
+            if (c->bits16) {
+                s->cap_stage[n++] = u;
+                s->cap_stage[n++] = u >> 8;
+            } else {
+                s->cap_stage[n++] = u >> 8;
+            }
+        }
+        s->cap_stage_pos = 0;
+        s->cap_stage_len = n;
+    }
+    return s->cap_stage[s->cap_stage_pos++];
+}
+
+/*
+ * Creative ADPCM, as the ES1869's compatibility mode decodes it: tables
+ * as in DOSBox Staging (src/hardware/audio/soundblaster.cpp).
+ */
+static uint8_t es_adpcm_step(ESChan *c, int code, const int8_t *scale,
+                             const uint8_t *adjust, int last)
+{
+    int i = MIN(MAX(code + c->adpcm_step, 0), last);
+
+    c->adpcm_step = (c->adpcm_step + adjust[i]) & 0xff;
+    c->adpcm_sample = MIN(MAX(c->adpcm_sample + scale[i], 0), 255);
+    return c->adpcm_sample;
+}
+
+/* decode one DMA byte into 8-bit unsigned samples; returns how many */
+static int es_adpcm_byte(ESChan *c, uint8_t b, uint8_t *out)
+{
+    static const int8_t s2[24] = {
+        0,  1,  0,  -1, 1,  3,  -1,  -3,
+        2,  6, -2,  -6, 4, 12,  -4, -12,
+        8, 24, -8, -24, 6, 48, -16, -48,
+    };
+    static const uint8_t a2[24] = {
+        0, 4, 0, 4, 252, 4, 252, 4, 252, 4, 252, 4,
+        252, 4, 252, 4, 252, 4, 252, 4, 252, 0, 252, 0,
+    };
+    static const int8_t s3[40] = {
+        0,  1,  2,  3,  0,  -1,  -2,  -3,
+        1,  3,  5,  7, -1,  -3,  -5,  -7,
+        2,  6, 10, 14, -2,  -6, -10, -14,
+        4, 12, 20, 28, -4, -12, -20, -28,
+        5, 15, 25, 35, -5, -15, -25, -35,
+    };
+    static const uint8_t a3[40] = {
+        0, 0, 0, 8, 0, 0, 0, 8, 248, 0, 0, 8, 248, 0, 0, 8,
+        248, 0, 0, 8, 248, 0, 0, 8, 248, 0, 0, 8, 248, 0, 0, 8,
+        248, 0, 0, 0, 248, 0, 0, 0,
+    };
+    static const int8_t s4[64] = {
+        0,  1,  2,  3,  4,  5,  6,  7,  0,  -1,  -2,  -3,  -4,  -5,  -6,  -7,
+        1,  3,  5,  7,  9, 11, 13, 15, -1,  -3,  -5,  -7,  -9, -11, -13, -15,
+        2,  6, 10, 14, 18, 22, 26, 30, -2,  -6, -10, -14, -18, -22, -26, -30,
+        4, 12, 20, 28, 36, 44, 52, 60, -4, -12, -20, -28, -36, -44, -52, -60,
+    };
+    static const uint8_t a4[64] = {
+        0, 0, 0, 0, 0, 16, 16, 16, 0, 0, 0, 0, 0, 16, 16, 16,
+        240, 0, 0, 0, 0, 16, 16, 16, 240, 0, 0, 0, 0, 16, 16, 16,
+        240, 0, 0, 0, 0, 16, 16, 16, 240, 0, 0, 0, 0, 16, 16, 16,
+        240, 0, 0, 0, 0, 0, 0, 0, 240, 0, 0, 0, 0, 0, 0, 0,
+    };
+
+    if (c->adpcm_ref) {
+        c->adpcm_ref = false;
+        c->adpcm_sample = b;
+        c->adpcm_step = 0;
+        return 0;
+    }
+    switch (c->adpcm) {
+    case 2:
+        for (int i = 0; i < 4; i++) {
+            out[i] = es_adpcm_step(c, (b >> (6 - 2 * i)) & 3, s2, a2, 23);
+        }
+        return 4;
+    case 3:
+        out[0] = es_adpcm_step(c, (b >> 5) & 7, s3, a3, 39);
+        out[1] = es_adpcm_step(c, (b >> 2) & 7, s3, a3, 39);
+        out[2] = es_adpcm_step(c, (b & 3) << 1, s3, a3, 39);
+        return 3;
+    default:
+        out[0] = es_adpcm_step(c, b >> 4, s4, a4, 63);
+        out[1] = es_adpcm_step(c, b & 15, s4, a4, 63);
+        return 2;
+    }
+}
+
 /* move @n bytes between the guest buffer at @pos and the channel */
 static uint32_t es_dma_move(ES1869State *s, ESChan *c, int nchan, int pos,
                             uint32_t n)
@@ -564,20 +764,42 @@ static uint32_t es_dma_move(ES1869State *s, ESChan *c, int nchan, int pos,
     uint32_t done = 0;
 
     if (c->adc) {
-        static const uint8_t zero[256];
-        uint8_t sil[256];
+        uint8_t buf[256];
 
-        if (!c->is_signed) {
-            for (unsigned i = 0; i < sizeof(sil); i++) {
-                sil[i] = (!c->bits16 || (i & 1)) ? 0x80 : 0x00;
-            }
-        }
         while (done < n) {
-            uint32_t chunk = MIN(n - done, 256u);
+            uint32_t chunk = MIN(n - done, (uint32_t)sizeof(buf));
 
-            k->write_memory(dma, nchan, c->is_signed ? (void *)zero : sil,
-                            pos + done, chunk);
+            for (uint32_t i = 0; i < chunk; i++) {
+                buf[i] = es_cap_byte(s, c);
+            }
+            k->write_memory(dma, nchan, buf, pos + done, chunk);
             done += chunk;
+        }
+        return done;
+    }
+    if (c->adpcm) {
+        uint8_t in[64], pcm[4];
+
+        while (done < n) {
+            uint32_t chunk = MIN(n - done, (uint32_t)sizeof(in));
+            int got = k->read_memory(dma, nchan, in, pos + done, chunk);
+
+            if (got <= 0) {
+                break;
+            }
+            for (int i = 0; i < got; i++) {
+                int m = es_adpcm_byte(c, in[i], pcm);
+
+                for (int j = 0; j < m; j++) {
+                    if (c->fill == ES_RING) {
+                        c->rd = (c->rd + 1) & (ES_RING - 1);
+                        c->fill--;
+                    }
+                    c->ring[(c->rd + c->fill) & (ES_RING - 1)] = pcm[j];
+                    c->fill++;
+                }
+            }
+            done += got;
         }
         return done;
     }
@@ -1024,8 +1246,13 @@ static void es_fm_render(ES1869State *s, int32_t *acc, unsigned frames)
         return;
     }
     if (!s->fm_primed) {
-        if (s->fm_fill < ES_FM_RATE * 3 / 100) {
-            return;             /* about 30 ms in hand first */
+        /*
+         * Generation is pinned to the virtual clock, so the ring only ever
+         * holds what has elapsed: keep about 60 ms in hand (as for PCM)
+         * or host backends that take large chunks drain it every time.
+         */
+        if (s->fm_fill < ES_FM_RATE * 6 / 100) {
+            return;
         }
         s->fm_primed = true;
     }
@@ -1034,6 +1261,7 @@ static void es_fm_render(ES1869State *s, int32_t *acc, unsigned frames)
 
         while (s->fm_phase >= 0x10000) {
             if (!s->fm_fill) {
+                trace_es1869_underrun(3, frames - i);
                 s->fm_primed = false;
                 return;
             }
@@ -1191,12 +1419,30 @@ static void es_dsp_soft_reset(ES1869State *s, bool fifo)
 static void es_compat_start(ES1869State *s, uint32_t bytes, bool autoinit,
                             bool bits16, bool adc)
 {
+    s->a1.adpcm = 0;
     s->a1.bits16 = bits16;
     s->a1.is_signed = false;
     s->a1.stereo = (s->mixer[0x0e] & 0x02) && !adc;
     s->a1.swap = s->a1.stereo && !bits16;
     es_a1_rate(s);
     es_chan_start(s, &s->a1, bytes, autoinit, adc);
+}
+
+/*
+ * ADPCM playback: mono 8-bit after decoding, @bytes of compressed data. A
+ * reference start seeds the predictor from the first byte; later blocks
+ * continue from where the last one ended.
+ */
+static void es_adpcm_start(ES1869State *s, uint32_t bytes, int bits, bool ref)
+{
+    s->a1.bits16 = s->a1.is_signed = false;
+    s->a1.stereo = s->a1.swap = false;
+    s->a1.adpcm = bits;
+    if (ref) {
+        s->a1.adpcm_ref = true;
+    }
+    es_a1_rate(s);
+    es_chan_start(s, &s->a1, bytes, false, false);
 }
 
 /* B8h written in extended mode */
@@ -1294,6 +1540,23 @@ static void es_dsp_command(ES1869State *s)
         break;
     case 0x91:
         es_compat_start(s, s->blksize + 1, false, false, false);
+        break;
+    case 0x74:                  /* ADPCM 4-bit (75h: reference byte) */
+    case 0x75:
+        es_adpcm_start(s, w + 1, 4, s->cmd & 1);
+        break;
+    case 0x76:                  /* ADPCM 2.6-bit (77h: reference byte) */
+    case 0x77:
+        es_adpcm_start(s, w + 1, 3, s->cmd & 1);
+        break;
+    case 0x7a:                  /* ADPCM 2-bit (7Bh: reference byte) */
+    case 0x7b:
+    case 0x16:                  /* Creative's numbers for the same */
+    case 0x17:
+        es_adpcm_start(s, w + 1, 2, s->cmd & 1);
+        break;
+    case 0x64 ... 0x6f:         /* ESPCM: undocumented format */
+        qemu_log_mask(LOG_UNIMP, "es1869: ESPCM command 0x%02x\n", s->cmd);
         break;
     case 0x20:                  /* direct ADC: silence */
         es_out(s, 0x80);
@@ -1642,6 +1905,11 @@ static uint64_t es_mpu_read(void *opaque, hwaddr a, unsigned size)
     ES1869State *s = opaque;
     bool rx = s->mpu_rx_pos < s->mpu_rx_len;
 
+    if (a || rx) {
+        trace_es1869_mpu(0, a, a ? (rx ? 0x3f : 0xbf) : s->mpu_rx[s->mpu_rx_pos],
+                         s->mpu_uart);
+    }
+
     if (a) {
         return rx ? 0x3f : 0xbf;
     }
@@ -1652,6 +1920,7 @@ static uint64_t es_mpu_read(void *opaque, hwaddr a, unsigned size)
         uint8_t v = s->mpu_rx[s->mpu_rx_pos++];
 
         es_update_irq(s);
+        qemu_chr_fe_accept_input(&s->midi);
         return v;
     }
 }
@@ -1660,8 +1929,16 @@ static void es_mpu_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
 {
     ES1869State *s = opaque;
 
+    trace_es1869_mpu(1, a, v, s->mpu_uart);
+
     if (!a) {
-        return;                 /* MIDI out: nowhere to send it yet */
+        uint8_t b = v;
+
+        /* UART mode passes data bytes straight to MIDI out */
+        if (s->mpu_uart && qemu_chr_fe_backend_connected(&s->midi)) {
+            qemu_chr_fe_write_all(&s->midi, &b, 1);
+        }
+        return;
     }
     switch (v) {
     case 0xff:                  /* reset: back to intelligent mode, ACK */
@@ -1673,6 +1950,7 @@ static void es_mpu_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
         if (!s->mpu_uart) {
             s->mpu_uart = true;
             es_mpu_put(s, 0xfe);
+            qemu_chr_fe_accept_input(&s->midi);
         }
         break;
     default:
@@ -1680,6 +1958,29 @@ static void es_mpu_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
         if (!s->mpu_uart) {
             es_mpu_put(s, 0xfe);
         }
+    }
+}
+
+/* MIDI in: only UART mode receives, into the 16-byte FIFO */
+static int es_midi_can_receive(void *opaque)
+{
+    ES1869State *s = opaque;
+
+    if (!s->mpu_uart) {
+        return 0;
+    }
+    if (s->mpu_rx_pos == s->mpu_rx_len) {
+        return sizeof(s->mpu_rx);
+    }
+    return sizeof(s->mpu_rx) - s->mpu_rx_len;
+}
+
+static void es_midi_receive(void *opaque, const uint8_t *buf, int size)
+{
+    ES1869State *s = opaque;
+
+    for (int i = 0; i < size; i++) {
+        es_mpu_put(s, buf[i]);
     }
 }
 
@@ -1934,6 +2235,19 @@ static int es1869_fm_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static const VMStateDescription vmstate_es1869_adpcm = {
+    .name = "es1869/adpcm",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(a1.adpcm, ES1869State),
+        VMSTATE_BOOL(a1.adpcm_ref, ES1869State),
+        VMSTATE_UINT8(a1.adpcm_sample, ES1869State),
+        VMSTATE_UINT8(a1.adpcm_step, ES1869State),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_es1869_fm = {
     .name = "es1869/fm",
     .version_id = 1,
@@ -1963,6 +2277,8 @@ static int es1869_post_load(void *opaque, int version_id)
         es_remap(s, ldn);
     }
     es_voice_active(s);
+    es_cap_active(s, (s->a1.running && s->a1.adc) ||
+                     (s->a2.running && s->a2.adc));
     es_chan_kick(s, &s->a1);
     es_chan_kick(s, &s->a2);
     return 0;
@@ -1989,10 +2305,15 @@ static void es1869_realize(DeviceState *dev, Error **errp)
     }
     s->voice = audio_be_open_out(s->audio_be, NULL, "es1869", s,
                                  es_audio_callback, &as);
+    /* recording is optional: some backends (wav, none) have no input */
+    s->voice_in = audio_be_open_in(s->audio_be, NULL, "es1869.in", s,
+                                   es_capture_callback, &as);
     s->silence_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, es_silence_timer, s);
     s->pace_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, es_pace_timer, s);
     s->fm = g_new0(esfm_chip, 1);
     es_fm_reset(s);
+    qemu_chr_fe_set_handlers(&s->midi, es_midi_can_receive, es_midi_receive,
+                             NULL, NULL, s, NULL, true);
     s->irq_num = 0;
     s->a1.dma = s->a2.dma = -1;
 
@@ -2094,12 +2415,14 @@ static const VMStateDescription vmstate_es1869 = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_es1869_fm,
+        &vmstate_es1869_adpcm,
         NULL
     }
 };
 
 static const Property es1869_properties[] = {
     DEFINE_AUDIO_PROPERTIES(ES1869State, audio_be),
+    DEFINE_PROP_CHR("midi", ES1869State, midi),
     DEFINE_PROP_UINT8("x-e7-version", ES1869State, e7_version, 0x0b),
 };
 
