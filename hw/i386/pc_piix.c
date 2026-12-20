@@ -810,6 +810,10 @@ static void ap500_board_ports(void)
                           qemu_chr_new("ap500-lpt1", "null", NULL));
         isa_realize_and_unref(d, isa, &error_fatal);
     }
+    /* integrated ESS ES1869 PnP AudioDrive, found by POST's isolation */
+    if (!object_resolve_path_type("", "es1869", NULL)) {
+        isa_create_simple(isa, "es1869");
+    }
 }
 
 static void pc_ap500_init(MachineState *machine)
