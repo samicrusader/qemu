@@ -222,6 +222,13 @@ static std::vector<std::string> search_dirs(const char *font_dir,
     }
     env = getenv("WINDIR");
     d.push_back(std::string(env ? env : "C:\\Windows") + "\\Fonts");
+#elif defined(__APPLE__)
+    /* where Font Book installs: per user, then for everyone */
+    env = getenv("HOME");
+    if (env) {
+        d.push_back(std::string(env) + "/Library/Fonts");
+    }
+    d.push_back("/Library/Fonts");
 #endif
     if (exe_dir && *exe_dir) {
         d.push_back(std::string(exe_dir) + "/imgui-fonts");
