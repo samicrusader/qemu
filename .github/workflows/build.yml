@@ -106,7 +106,7 @@ jobs:
           echo /opt/local/sbin >> "$GITHUB_PATH"
           echo /opt/local/bin >> "$GITHUB_PATH"
           sudo /opt/local/bin/port -N selfupdate
-          sudo /opt/local/bin/port -N install pkgconfig ninja glib2 pixman libsdl2 libepoxy libslirp zstd
+          sudo /opt/local/bin/port -N install pkgconfig ninja glib2 libpixman libsdl2 libepoxy libslirp zstd
       - name: configure
         # hvf stays auto: it accelerates x86 targets only on the Intel runner
         run: mkdir build && cd build && ../configure --target-list="$TARGETS" $COMMON --enable-cocoa
