@@ -19,6 +19,11 @@
 #include "hw/core/irq.h"
 #include "hw/pci/pci_device.h"
 #include "hw/scsi/scsi.h"
+#include "hw/i2c/i2c.h"
+#include "hw/i2c/bitbang_i2c.h"
+#include "hw/core/qdev-properties-system.h"
+#include "system/block-backend.h"
+#include "qapi/error.h"
 #include "migration/vmstate.h"
 #include "system/dma.h"
 #include "qemu/log.h"
@@ -230,6 +235,8 @@ struct LSIState {
     MemoryRegion io_io;
     AddressSpace pci_io_as;
     QEMUTimer *scripts_timer;
+    QEMUTimer *gen_timer;       /* STIME1 general purpose timer */
+    uint32_t sclk_mhz;          /* x-sclk-mhz: the SCLK input */
 
     int carry; /* ??? Should this be in a visible register somewhere?  */
     int status;
@@ -260,6 +267,23 @@ struct LSIState {
      * or its registers past 7Fh.
      */
     bool model_875;
+    /*
+     * Serial NVRAM (24C16, 2 KB) on GPIO0 = SDA, GPIO1 = SCL, as Symbios
+     * add-in boards carry for SDMS settings. Present with nvram= (a drive,
+     * kept) or x-nvram=on (volatile); boards without one, like the AP500's
+     * embedded 875, leave the pins pulled up.
+     */
+    BlockBackend *nvram_blk;
+    bool nvram_on;
+    uint8_t nvram[2048];
+    I2CBus *i2c;
+    bitbang_i2c_interface bbi2c;
+    uint8_t gpreg;              /* GPREG output latch */
+    uint8_t gpcntl;             /* GPCNTL: 1 = input */
+    uint8_t sda_in;             /* SDA as the EEPROM drives it */
+    uint8_t sodl[2];            /* SCSI output data latch */
+    uint8_t macntl;             /* MACNTL bits 3-0 */
+    bool negotiate;             /* targets answer SDTR/WDTR */
     /* x-ssvid/x-ssid: PCI subsystem IDs (0 = keep the class default) */
     uint32_t pci_ssvid;
     uint32_t pci_ssid;
@@ -313,6 +337,7 @@ struct LSIState {
     uint8_t stest3;
     uint8_t sidl;
     uint8_t stime0;
+    uint8_t stime1;
     uint8_t respid0;
     uint8_t respid1;
     uint32_t mmrs;
@@ -427,6 +452,14 @@ static void lsi_soft_reset(LSIState *s)
     s->stest3 = 0;
     s->sidl = 0;
     s->stime0 = 0;
+    s->stime1 = 0;
+    s->gpreg = 0;
+    s->gpcntl = 0x0f;           /* GPIO0-3 inputs, GPIO4 output */
+    s->sda_in = 1;
+    s->macntl = 0;
+    if (s->gen_timer) {
+        timer_del(s->gen_timer);
+    }
     s->respid0 = 0x80;
     s->respid1 = 0;
     s->mmrs = 0;
@@ -1025,6 +1058,58 @@ static void lsi_skip_msgbytes(LSIState *s, unsigned int n)
     s->dbc  -= n;
 }
 
+/*
+ * Answer SDTR/WDTR as a target would: echo the initiator's offer, held to
+ * what this chip can run, so that SDMS and the drivers see a negotiated
+ * rate and width rather than asynchronous narrow. The data itself moves
+ * by DMA whatever is agreed, so this only changes what software reports.
+ */
+static void lsi_answer_sdtr(LSIState *s)
+{
+    uint16_t dev = PCI_DEVICE_GET_CLASS(PCI_DEVICE(s))->device_id;
+    uint8_t period = lsi_get_msgbyte(s);
+    uint8_t offset = lsi_get_msgbyte(s);
+    uint8_t min_period, max_offset;
+
+    if (dev == PCI_DEVICE_ID_LSI_53C810) {
+        min_period = 25;            /* Fast-10, 100 ns */
+        max_offset = 8;
+    } else if (s->model_875) {
+        min_period = 12;            /* Fast-20, 50 ns */
+        max_offset = 16;
+    } else {
+        min_period = 10;            /* Fast-40, 25 ns */
+        max_offset = 31;
+    }
+    if (offset) {
+        period = MAX(period, min_period);
+        offset = MIN(offset, max_offset);
+    }
+    trace_lsi_do_msgout_sdtr(period, offset);
+    lsi_set_phase(s, PHASE_MI);
+    lsi_add_msg_byte(s, 0x01);
+    lsi_add_msg_byte(s, 0x03);
+    lsi_add_msg_byte(s, 0x01);
+    lsi_add_msg_byte(s, period);
+    lsi_add_msg_byte(s, offset);
+    s->msg_action = LSI_MSG_ACTION_COMMAND;
+}
+
+static void lsi_answer_wdtr(LSIState *s)
+{
+    uint16_t dev = PCI_DEVICE_GET_CLASS(PCI_DEVICE(s))->device_id;
+    uint8_t width = lsi_get_msgbyte(s);
+
+    width = dev == PCI_DEVICE_ID_LSI_53C810 ? 0 : MIN(width, 1);
+    trace_lsi_do_msgout_wdtr(width);
+    lsi_set_phase(s, PHASE_MI);
+    lsi_add_msg_byte(s, 0x01);
+    lsi_add_msg_byte(s, 0x02);
+    lsi_add_msg_byte(s, 0x03);
+    lsi_add_msg_byte(s, width);
+    s->msg_action = LSI_MSG_ACTION_COMMAND;
+}
+
 static void lsi_do_msgout(LSIState *s)
 {
     uint8_t msg;
@@ -1059,12 +1144,20 @@ static void lsi_do_msgout(LSIState *s)
             trace_lsi_do_msgout_extended(msg, len);
             switch (msg) {
             case 1:
-                trace_lsi_do_msgout_ignored("SDTR");
-                lsi_skip_msgbytes(s, 2);
+                if (!s->negotiate) {
+                    trace_lsi_do_msgout_ignored("SDTR");
+                    lsi_skip_msgbytes(s, 2);
+                    break;
+                }
+                lsi_answer_sdtr(s);
                 break;
             case 3:
-                trace_lsi_do_msgout_ignored("WDTR");
-                lsi_skip_msgbytes(s, 1);
+                if (!s->negotiate) {
+                    trace_lsi_do_msgout_ignored("WDTR");
+                    lsi_skip_msgbytes(s, 1);
+                    break;
+                }
+                lsi_answer_wdtr(s);
                 break;
             case 4:
                 trace_lsi_do_msgout_ignored("PPR");
@@ -1688,12 +1781,43 @@ again:
     object_unref(s);
 }
 
+static uint8_t lsi_gpio_levels(LSIState *s)
+{
+    uint8_t lv = (s->gpreg & ~s->gpcntl) | (s->gpcntl & 0x1f);
+
+    if (!s->sda_in) {
+        lv &= ~1;               /* the EEPROM pulls SDA low */
+    }
+    return lv & 0x1f;
+}
+
+static void lsi_gpio_update(LSIState *s)
+{
+    uint8_t lv = (s->gpreg & ~s->gpcntl) | (s->gpcntl & 0x1f);
+    int scl = (lv >> 1) & 1, sda = lv & 1;
+
+    if (!s->nvram_on) {
+        return;
+    }
+    /* change one line at a time: data while the clock is low */
+    if (!scl) {
+        bitbang_i2c_set(&s->bbi2c, BITBANG_I2C_SCL, 0);
+        s->sda_in = bitbang_i2c_set(&s->bbi2c, BITBANG_I2C_SDA, sda);
+    } else {
+        s->sda_in = bitbang_i2c_set(&s->bbi2c, BITBANG_I2C_SDA, sda);
+        s->sda_in = bitbang_i2c_set(&s->bbi2c, BITBANG_I2C_SCL, 1);
+    }
+}
+
 static uint8_t lsi_reg_readb_(LSIState *s, int offset);
 
 /* the 53C875's reserved register bytes read FFh, as 15h-17h do */
 static bool lsi_875_reserved(LSIState *s, int offset)
 {
-    return s->model_875 && ((offset >= 0x52 && offset <= 0x57) ||
+    /* the 875 has no STEST4/CCNTLx: 52-53h, 56-57h and 5A-5Bh are holes */
+    return s->model_875 && (offset == 0x52 || offset == 0x53 ||
+                            offset == 0x56 || offset == 0x57 ||
+                            offset == 0x5a || offset == 0x5b ||
                             offset >= 0x80);
 }
 
@@ -1742,8 +1866,8 @@ static uint8_t lsi_reg_readb_(LSIState *s, int offset)
     case 0x06: /* SDID */
         ret = s->sdid;
         break;
-    case 0x07: /* GPREG0 */
-        ret = 0x7f;
+    case 0x07: /* GPREG0: pin levels; inputs float high */
+        ret = 0x60 | lsi_gpio_levels(s);
         break;
     case 0x08: /* Revision ID */
         ret = 0x00;
@@ -1860,13 +1984,20 @@ static uint8_t lsi_reg_readb_(LSIState *s, int offset)
         lsi_update_irq(s);
         break;
     case 0x46: /* MACNTL */
-        ret = 0x0f;
+        /*
+         * Bits 7-4 are the chip type, 7 on the 875, which SDMS reads to
+         * tell a Wide Ultra part from an 810-class one; 3-0 are read/write.
+         */
+        ret = s->model_875 ? 0x70 | (s->macntl & 0x0f) : 0x0f;
         break;
     case 0x47: /* GPCNTL0 */
-        ret = 0x0f;
+        ret = s->gpcntl;
         break;
     case 0x48: /* STIME0 */
         ret = s->stime0;
+        break;
+    case 0x49: /* STIME1 */
+        ret = s->stime1;
         break;
     case 0x4a: /* RESPID0 */
         ret = s->respid0;
@@ -1890,6 +2021,10 @@ static uint8_t lsi_reg_readb_(LSIState *s, int offset)
         break;
     case 0x52: /* STEST4 */
         ret = 0xe0;
+        break;
+    case 0x54: /* SODL */
+    case 0x55: /* SODL high */
+        ret = s->sodl[offset & 1];
         break;
     case 0x56: /* CCNTL0 */
         ret = s->ccntl0;
@@ -1953,6 +2088,42 @@ static uint8_t lsi_reg_readb_(LSIState *s, int offset)
                        offset, ret);
 
     return ret;
+}
+
+/* GPIO pin levels, bits 0-4: outputs drive, inputs are pulled up */
+/*
+ * The SCSI core clock: SCLK (x-sclk-mhz), doubled on the 875 or quadrupled
+ * on the 895A when STEST1 enables and selects the multiplier, divided by
+ * SCNTL3's clock conversion factor.
+ */
+static uint64_t lsi_core_clock_hz(LSIState *s)
+{
+    static const uint8_t div2[8] = { 6, 2, 3, 4, 6, 8, 2, 2 };  /* x2 */
+    uint64_t hz = (uint64_t)(s->sclk_mhz ? s->sclk_mhz : 40) * 1000000;
+
+    if ((s->stest1 & 0x0c) == 0x0c &&
+        PCI_DEVICE_GET_CLASS(s)->device_id != PCI_DEVICE_ID_LSI_53C810) {
+        hz *= s->model_875 ? 2 : 4;
+    }
+    return hz * 2 / div2[s->scntl3 & 7];
+}
+
+/* STIME1 GEN period: 2500 core clocks for 0001, doubling per step, x16 GENSF */
+static int64_t lsi_gen_period_ns(LSIState *s, uint8_t stime1)
+{
+    uint64_t ticks = 2500ull << ((stime1 & 0xf) - 1);
+
+    if (stime1 & 0x20) {
+        ticks *= 16;
+    }
+    return muldiv64(ticks, NANOSECONDS_PER_SECOND, lsi_core_clock_hz(s));
+}
+
+static void lsi_gen_timer_cb(void *opaque)
+{
+    LSIState *s = opaque;
+
+    lsi_script_scsi_interrupt(s, 0, LSI_SIST1_GEN);
 }
 
 static void lsi_reg_writeb_(LSIState *s, int offset, uint8_t val);
@@ -2026,6 +2197,8 @@ static void lsi_reg_writeb_(LSIState *s, int offset, uint8_t val)
         s->sdid = val & 0xf;
         break;
     case 0x07: /* GPREG0 */
+        s->gpreg = val & 0x1f;
+        lsi_gpio_update(s);
         break;
     case 0x08: /* SFBR */
         /* The CPU is not allowed to write to this register.  However the
@@ -2150,18 +2323,25 @@ static void lsi_reg_writeb_(LSIState *s, int offset, uint8_t val)
         lsi_update_irq(s);
         break;
     case 0x47: /* GPCNTL0 */
+        s->gpcntl = val;
+        lsi_gpio_update(s);
         break;
     case 0x48: /* STIME0 */
         s->stime0 = val;
         break;
     case 0x49: /* STIME1 */
-        if (val & 0xf) {
-            qemu_log_mask(LOG_UNIMP,
-                          "lsi_scsi: General purpose timer not implemented\n");
-            /* ??? Raising the interrupt immediately seems to be sufficient
-               to keep the FreeBSD driver happy.  */
-            lsi_script_scsi_interrupt(s, 0, LSI_SIST1_GEN);
+        /*
+         * The general purpose timer measures from enabling (GEN 0 ->
+         * non-zero) and sets SIST1 GEN when the period passes; writing 0
+         * stops it. Drivers time it against the CPU to find SCLK.
+         */
+        if (!(val & 0xf)) {
+            timer_del(s->gen_timer);
+        } else if (!(s->stime1 & 0xf) || !timer_pending(s->gen_timer)) {
+            timer_mod(s->gen_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      lsi_gen_period_ns(s, val));
         }
+        s->stime1 = val;
         break;
     case 0x4a: /* RESPID0 */
         s->respid0 = val;
@@ -2185,6 +2365,13 @@ static void lsi_reg_writeb_(LSIState *s, int offset, uint8_t val)
                           "lsi_scsi: SCSI FIFO test mode not implemented\n");
         }
         s->stest3 = val;
+        break;
+    case 0x46: /* MACNTL */
+        s->macntl = val & 0x0f;
+        break;
+    case 0x54: /* SODL */
+    case 0x55: /* SODL high */
+        s->sodl[offset & 1] = val;
         break;
     case 0x56: /* CCNTL0 */
         s->ccntl0 = val;
@@ -2327,6 +2514,38 @@ static int lsi_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static bool lsi_nvram_needed(void *opaque)
+{
+    return ((LSIState *)opaque)->nvram_on;
+}
+
+static const VMStateDescription vmstate_lsi_nvram = {
+    .name = "lsiscsi/nvram",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = lsi_nvram_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BUFFER(nvram, LSIState),
+        VMSTATE_UINT8(gpreg, LSIState),
+        VMSTATE_UINT8(gpcntl, LSIState),
+        VMSTATE_UINT8(sda_in, LSIState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_lsi_gen_timer = {
+    .name = "lsiscsi/gen-timer",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(stime1, LSIState),
+        VMSTATE_TIMER_PTR(gen_timer, LSIState),
+        VMSTATE_UINT8(macntl, LSIState),
+        VMSTATE_UINT8_ARRAY(sodl, LSIState, 2),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_lsi_scsi = {
     .name = "lsiscsi",
     .version_id = 1,
@@ -2408,11 +2627,17 @@ static const VMStateDescription vmstate_lsi_scsi = {
 
         VMSTATE_BUFFER_UNSAFE(script_ram, LSIState, 0, 8192),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_lsi_gen_timer,
+        &vmstate_lsi_nvram,
+        NULL
     }
 };
 
 static const struct SCSIBusInfo lsi_scsi_info = {
     .tcq = true,
+    .wide = true,
     .max_target = LSI_MAX_DEVS_WIDE,
     .max_lun = 0,  /* LUN support is buggy */
 
@@ -2442,6 +2667,146 @@ static void scripts_timer_cb(void *opaque)
     lsi_execute_script(s);
 }
 
+/* ---- 24C16 serial NVRAM on the GPIO pins ---------------------------------- */
+
+#define TYPE_LSI_24C16 "lsi-24c16"
+OBJECT_DECLARE_SIMPLE_TYPE(LSI24C16State, LSI_24C16)
+
+struct LSI24C16State {
+    I2CSlave parent_obj;
+    LSIState *lsi;
+    uint8_t block;              /* A10-A8, from the device address */
+    uint16_t ptr;               /* 11-bit address counter */
+    bool have_word;             /* a write's word address has arrived */
+    bool dirty;
+};
+
+/* a 24C16 answers 50h-57h: the low three address bits select the block */
+static bool lsi_24c16_match(I2CSlave *candidate, uint8_t address,
+                            bool broadcast, I2CNodeList *current_devs)
+{
+    LSI24C16State *e = LSI_24C16(candidate);
+
+    if ((address & 0x78) != 0x50 && !broadcast) {
+        return false;
+    }
+    e->block = address & 7;
+    {
+        I2CNode *node = g_new(struct I2CNode, 1);
+
+        node->elt = candidate;
+        QLIST_INSERT_HEAD(current_devs, node, next);
+    }
+    return true;
+}
+
+static void lsi_24c16_flush(LSI24C16State *e)
+{
+    LSIState *s = e->lsi;
+
+    if (e->dirty && s->nvram_blk &&
+        blk_pwrite(s->nvram_blk, 0, sizeof(s->nvram), s->nvram, 0) < 0) {
+        qemu_log_mask(LOG_GUEST_ERROR, "lsi_scsi: NVRAM write failed\n");
+    }
+    e->dirty = false;
+}
+
+static int lsi_24c16_event(I2CSlave *i2c, enum i2c_event event)
+{
+    LSI24C16State *e = LSI_24C16(i2c);
+
+    switch (event) {
+    case I2C_START_SEND:
+        e->have_word = false;
+        break;
+    case I2C_START_RECV:
+        /* current-address read, within the addressed block */
+        e->ptr = (e->block << 8) | (e->ptr & 0xff);
+        break;
+    case I2C_FINISH:
+        lsi_24c16_flush(e);
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+static int lsi_24c16_send(I2CSlave *i2c, uint8_t data)
+{
+    LSI24C16State *e = LSI_24C16(i2c);
+
+    if (!e->have_word) {
+        e->ptr = (e->block << 8) | data;
+        e->have_word = true;
+    } else {
+        /* page write: the low four bits wrap within a 16-byte page */
+        e->lsi->nvram[e->ptr] = data;
+        e->ptr = (e->ptr & ~0xf) | ((e->ptr + 1) & 0xf);
+        e->dirty = true;
+    }
+    return 0;
+}
+
+static uint8_t lsi_24c16_recv(I2CSlave *i2c)
+{
+    LSI24C16State *e = LSI_24C16(i2c);
+    uint8_t v = e->lsi->nvram[e->ptr];
+
+    e->ptr = (e->ptr + 1) & 0x7ff;
+    return v;
+}
+
+static void lsi_24c16_class_init(ObjectClass *klass, const void *data)
+{
+    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
+
+    k->event = lsi_24c16_event;
+    k->send = lsi_24c16_send;
+    k->recv = lsi_24c16_recv;
+    k->match_and_add = lsi_24c16_match;
+}
+
+static const TypeInfo lsi_24c16_info = {
+    .name          = TYPE_LSI_24C16,
+    .parent        = TYPE_I2C_SLAVE,
+    .instance_size = sizeof(LSI24C16State),
+    .class_init    = lsi_24c16_class_init,
+};
+
+static bool lsi_nvram_init(LSIState *s, Error **errp)
+{
+    LSI24C16State *e;
+
+    if (s->nvram_blk) {
+        int64_t len = blk_getlength(s->nvram_blk);
+
+        if (blk_set_perm(s->nvram_blk, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
+                         BLK_PERM_ALL, errp) < 0) {
+            return false;
+        }
+        memset(s->nvram, 0xff, sizeof(s->nvram));
+        if (len > 0 && blk_pread(s->nvram_blk, 0,
+                                 MIN(len, (int64_t)sizeof(s->nvram)),
+                                 s->nvram, 0) < 0) {
+            error_setg(errp, "lsi: cannot read the NVRAM image");
+            return false;
+        }
+        s->nvram_on = true;
+    } else if (s->nvram_on) {
+        memset(s->nvram, 0xff, sizeof(s->nvram));      /* blank EEPROM */
+    }
+    if (!s->nvram_on) {
+        return true;
+    }
+    s->i2c = i2c_init_bus(DEVICE(s), "nvram-i2c");
+    bitbang_i2c_init(&s->bbi2c, s->i2c);
+    e = LSI_24C16(i2c_slave_new(TYPE_LSI_24C16, 0x50));
+    e->lsi = s;
+    i2c_slave_realize_and_unref(I2C_SLAVE(e), s->i2c, &error_abort);
+    return true;
+}
+
 static void lsi_scsi_realize(PCIDevice *dev, Error **errp)
 {
     LSIState *s = LSI53C895A(dev);
@@ -2467,6 +2832,7 @@ static void lsi_scsi_realize(PCIDevice *dev, Error **errp)
     memory_region_init_io(&s->io_io, OBJECT(s), &lsi_io_ops, s,
                           "lsi-io", 256);
     s->scripts_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, scripts_timer_cb, s);
+    s->gen_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, lsi_gen_timer_cb, s);
 
     /*
      * Since we use the address-space API to interact with ram_io, disable the
@@ -2486,6 +2852,9 @@ static void lsi_scsi_realize(PCIDevice *dev, Error **errp)
     scsi_bus_init(&s->bus, sizeof(s->bus), d,
                   PCI_DEVICE_GET_CLASS(dev)->device_id == PCI_DEVICE_ID_LSI_53C810 ?
                   &lsi_scsi_info_narrow : &lsi_scsi_info);
+
+    /* after the SCSI bus, so that one stays <id>.0 */
+    lsi_nvram_init(s, errp);
 }
 
 static void lsi_scsi_exit(PCIDevice *dev)
@@ -2494,12 +2863,19 @@ static void lsi_scsi_exit(PCIDevice *dev)
 
     address_space_destroy(&s->pci_io_as);
     timer_free(s->scripts_timer);
+    timer_free(s->gen_timer);
 }
 
 static const Property lsi_properties[] = {
     DEFINE_PROP_BOOL("x-disc-priv", LSIState, honor_disc_priv, false),
     DEFINE_PROP_UINT32("x-ssvid", LSIState, pci_ssvid, 0),
     DEFINE_PROP_UINT32("x-ssid", LSIState, pci_ssid, 0),
+    /* the SCLK crystal; the AP500's embedded 875 has 40.000 MHz */
+    DEFINE_PROP_UINT32("x-sclk-mhz", LSIState, sclk_mhz, 40),
+    /* serial NVRAM (24C16) for SDMS settings: a 2 KB image, or volatile */
+    DEFINE_PROP_DRIVE("nvram", LSIState, nvram_blk),
+    DEFINE_PROP_BOOL("x-nvram", LSIState, nvram_on, false),
+    DEFINE_PROP_BOOL("x-negotiate", LSIState, negotiate, true),
 };
 
 static void lsi_class_init(ObjectClass *klass, const void *data)
@@ -2612,6 +2988,7 @@ static void lsi53c895a_register_types(void)
     type_register_static(&lsi_info);
     type_register_static(&lsi53c810_info);
     type_register_static(&lsi53c875_info);
+    type_register_static(&lsi_24c16_info);
 }
 
 type_init(lsi53c895a_register_types)
