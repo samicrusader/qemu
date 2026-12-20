@@ -84,13 +84,29 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: arm64, runner: macos-26 }
-          - { arch: x86_64, runner: macos-26-intel }
+          - { arch: arm64, runner: macos-26, pkg: brew }
+          # Homebrew builds no Intel bottles any more (Tier 3 since Sept 2026),
+          # so brew would compile glib, SDL2... from source; MacPorts still
+          # ships x86_64 binary archives, and the Hackintosh uses it too.
+          - { arch: x86_64, runner: macos-26-intel, pkg: macports }
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
-      - name: dependencies
+      - name: dependencies (Homebrew)
+        if: matrix.pkg == 'brew'
         run: brew install ninja pkgconf glib pixman sdl2 libepoxy libslirp zstd
+      - name: dependencies (MacPorts)
+        if: matrix.pkg == 'macports'
+        env:
+          MACPORTS: 2.12.7
+        run: |
+          curl -fsSLO "https://github.com/macports/macports-base/releases/download/v$MACPORTS/MacPorts-$MACPORTS-26-Tahoe.pkg"
+          sudo installer -pkg "MacPorts-$MACPORTS-26-Tahoe.pkg" -target /
+          echo /opt/local/sbin >> "$GITHUB_PATH"
+          echo /opt/local/bin >> "$GITHUB_PATH"
+          sudo /opt/local/bin/port -N selfupdate
+          sudo /opt/local/bin/port -N install pkgconfig ninja glib2 pixman libsdl2 libepoxy libslirp zstd
       - name: configure
         # hvf stays auto: it accelerates x86 targets only on the Intel runner
         run: mkdir build && cd build && ../configure --target-list="$TARGETS" $COMMON --enable-cocoa
