@@ -579,6 +579,51 @@ static const MemoryRegionOps nv4_rma_ops = {
  */
 #define NV4_DEFAULT_CARD "stb-velocity4400-1.10"   /* the AP500's card */
 
+/*
+ * The vendor:device of an option ROM's PCI data structure, or -1 if @path
+ * is not an x86 option ROM. A TNT2 (10de:0028/0029/002d) or Vanta image
+ * POSTs other hardware than this model and fails in obscure ways, so say so.
+ */
+static int64_t nv4_rom_pci_id(const char *path)
+{
+    g_autofree char *buf = NULL;
+    gsize len;
+    size_t pcir;
+
+    if (!g_file_get_contents(path, &buf, &len, NULL) || len < 0x20 ||
+        (uint8_t)buf[0] != 0x55 || (uint8_t)buf[1] != 0xaa) {
+        return -1;
+    }
+    pcir = lduw_le_p(buf + 0x18);
+    if (pcir + 8 > len || memcmp(buf + pcir, "PCIR", 4)) {
+        return -1;
+    }
+    return ((uint32_t)lduw_le_p(buf + pcir + 4) << 16) |
+           lduw_le_p(buf + pcir + 6);
+}
+
+static bool nv4_check_vbios(const char *what, const char *path, Error **errp)
+{
+    int64_t id = nv4_rom_pci_id(path);
+
+    if (id == ((PCI_VENDOR_ID_NVIDIA << 16) | 0x0020)) {
+        return true;
+    }
+    if (id < 0) {
+        error_setg(errp, "nv4-vga: %s is not a VGA option ROM", what);
+    } else {
+        error_setg(errp, "nv4-vga: %s is a VBIOS for %04x:%04x, not the "
+                   "RIVA TNT (10de:0020)", what, (unsigned)(id >> 16),
+                   (unsigned)(id & 0xffff));
+        if ((id >> 16) == PCI_VENDOR_ID_NVIDIA) {
+            error_append_hint(errp, "TNT2/TNT2 Ultra/M64/Vanta images "
+                              "(10de:0028/0029/002d/002c) need an NV5 "
+                              "model, which there is not yet.\n");
+        }
+    }
+    return false;
+}
+
 static bool nv4_find_vbios(NV4State *s, Error **errp)
 {
     PCIDevice *pd = PCI_DEVICE(s);
@@ -603,6 +648,9 @@ static bool nv4_find_vbios(NV4State *s, Error **errp)
         error_append_hint(errp, "Put it in a firmware folder (-L) as %s, "
                           "or give romfile=<file> (romfile= for none).\n",
                           name);
+        return false;
+    }
+    if (!nv4_check_vbios(name, path, errp)) {
         return false;
     }
     pd->romfile = g_strdup(name);
