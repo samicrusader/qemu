@@ -19,7 +19,8 @@
  * are the datasheet's (standard PC-AT addresses, UARTs/parallel inactive),
  * and SIOC1 (21h) keeps its lockable scratch bits 7,6 - which the ROM uses
  * as its ROM-shadow state flags. No device behind it is modelled
- * (QEMU's fixed-address serial/parallel/floppy are separate).
+ * (QEMU's fixed-address serial/parallel/floppy are separate; x-decode
+ * makes them follow the logical devices' activate and base registers).
  * See PrevueWork hollywood_work/ref/ap500.md.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -39,6 +40,9 @@
 #include "qapi/error.h"
 #include "system/runstate.h"
 #include "hw/core/irq.h"
+#include "hw/block/fdc.h"
+#include "hw/char/serial-isa.h"
+#include "hw/char/parallel-isa.h"
 
 #define TYPE_AP500_SIO "ap500-sio"
 OBJECT_DECLARE_SIMPLE_TYPE(AP500SioState, AP500_SIO)
@@ -98,7 +102,84 @@ struct AP500SioState {
     uint8_t index;
     uint8_t global[AP500_SIO_GLOBALS];
     uint8_t ldn[AP500_SIO_NLDN][256 - AP500_SIO_GLOBALS];
+    bool decode;                /* x-decode: devices follow 30h/60h/61h */
 };
+
+/*
+ * x-decode: QEMU's fixed-address FDC, parallel port and UARTs decode where
+ * the PC87307 puts them, and only while their logical device is activated
+ * (30h bit 0), as on the real chip: LDN 3 FDC (base 60h/61h, register block
+ * at base & ~7), 4 parallel, 5 UART2 (QEMU serial index 1), 6 UART1
+ * (index 0). POST deactivates them all before its security setup probes
+ * 3F0h/3F8h/2F8h for an empty bus (F000:8D9A), and activates what the
+ * stored configuration enables; the PnP BIOS's Set Device Node does it for
+ * a PnP OS. Off (the default for now) leaves them always decoding.
+ */
+static ISADevice *ap500_sio_dev(const char *type, int index)
+{
+    Object *isa = object_resolve_path_type("", TYPE_ISA_BUS, NULL);
+    BusChild *kid;
+
+    if (!isa) {
+        return NULL;
+    }
+    QTAILQ_FOREACH(kid, &BUS(isa)->children, sibling) {
+        Object *o = OBJECT(kid->child);
+
+        if (object_dynamic_cast(o, type) &&
+            (index < 0 ||
+             object_property_get_uint(o, "index", NULL) == (uint64_t)index)) {
+            return ISA_DEVICE(o);
+        }
+    }
+    return NULL;
+}
+
+static void ap500_sio_apply(AP500SioState *s, int ldn)
+{
+    const uint8_t *r = s->ldn[ldn];
+    bool on = r[0x30 - AP500_SIO_GLOBALS] & 1;
+    uint16_t base = r[0x60 - AP500_SIO_GLOBALS] << 8 |
+                    r[0x61 - AP500_SIO_GLOBALS];
+    ISADevice *d;
+
+    switch (ldn) {
+    case 3:
+        if ((d = ap500_sio_dev(TYPE_ISA_FDC, -1))) {
+            if (on && base) {
+                isa_fdc_set_iobase(d, base & ~7);
+            }
+            isa_fdc_set_enabled(d, on && base);
+        }
+        break;
+    case 4:
+        if ((d = ap500_sio_dev(TYPE_ISA_PARALLEL, 0))) {
+            if (on && base) {
+                isa_parallel_set_iobase(d, base);
+            }
+            isa_parallel_set_enabled(d, on && base);
+        }
+        break;
+    case 5:
+    case 6:
+        if ((d = ap500_sio_dev(TYPE_ISA_SERIAL, ldn == 6 ? 0 : 1))) {
+            if (on && base) {
+                isa_serial_set_iobase(d, base);
+            }
+            isa_serial_set_enabled(d, on && base);
+        }
+        break;
+    }
+}
+
+static void ap500_sio_apply_all(AP500SioState *s)
+{
+    if (s->decode) {
+        for (int ldn = 3; ldn <= 6; ldn++) {
+            ap500_sio_apply(s, ldn);
+        }
+    }
+}
 
 static uint8_t *ap500_sio_reg(AP500SioState *s)
 {
@@ -152,6 +233,14 @@ static void ap500_sio_write(void *opaque, hwaddr addr, uint64_t val,
         return;
     }
     *ap500_sio_reg(s) = val;
+    if (s->decode && s->index >= AP500_SIO_GLOBALS &&
+        (s->index == 0x30 || s->index == 0x60 || s->index == 0x61)) {
+        uint8_t ldn = s->global[AP500_SIO_LDN_REG];
+
+        if (ldn >= 3 && ldn <= 6) {
+            ap500_sio_apply(s, ldn);
+        }
+    }
 }
 
 static const MemoryRegionOps ap500_sio_ops = {
@@ -179,6 +268,7 @@ static void ap500_sio_reset(DeviceState *d)
               [ap500_sio_defaults[i].reg - AP500_SIO_GLOBALS] =
             ap500_sio_defaults[i].val;
     }
+    ap500_sio_apply_all(s);
 }
 
 static void ap500_sio_realize(DeviceState *dev, Error **errp)
@@ -190,10 +280,21 @@ static void ap500_sio_realize(DeviceState *dev, Error **errp)
     isa_register_ioport(ISA_DEVICE(dev), &s->io, AP500_SIO_BASE);
 }
 
+static int ap500_sio_post_load(void *opaque, int version_id)
+{
+    ap500_sio_apply_all(opaque);
+    return 0;
+}
+
+static const Property ap500_sio_properties[] = {
+    DEFINE_PROP_BOOL("x-decode", AP500SioState, decode, false),
+};
+
 static const VMStateDescription vmstate_ap500_sio = {
     .name = TYPE_AP500_SIO,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = ap500_sio_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(index, AP500SioState),
         VMSTATE_UINT8_ARRAY(global, AP500SioState, AP500_SIO_GLOBALS),
@@ -211,6 +312,7 @@ static void ap500_sio_class_init(ObjectClass *klass, const void *data)
     dc->vmsd = &vmstate_ap500_sio;
     dc->desc = "Compaq AP500 I/O controller configuration (0x2E)";
     device_class_set_legacy_reset(dc, ap500_sio_reset);
+    device_class_set_props(dc, ap500_sio_properties);
 }
 
 static const TypeInfo ap500_sio_info = {
