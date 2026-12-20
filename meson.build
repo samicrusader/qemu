@@ -1281,7 +1281,12 @@ endif
 
 slirp = not_found
 if not get_option('slirp').auto() or have_system
-  slirp = dependency('slirp', required: get_option('slirp'),
+  # This fork wants -netdev user in every system emulator, so libslirp is
+  # required there unless -Dslirp=disabled says otherwise; a host without
+  # it gets subprojects/slirp.wrap built instead of silently losing it.
+  slirp = dependency('slirp',
+                     required: get_option('slirp').enabled() or
+                               (have_system and get_option('slirp').allowed()),
                      method: 'pkg-config')
   # slirp < 4.7 is incompatible with CFI support in QEMU.  This is because
   # it passes function pointers within libslirp as callbacks for timers.
