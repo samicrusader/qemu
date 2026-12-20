@@ -41,7 +41,9 @@ static const char *names[] = {
     "SBDL", "0x59", "0x5a", "0x5b", "SCRATCHB0", "SCRATCHB1", "SCRATCHB2", "SCRATCHB3",
 };
 
-#define LSI_MAX_DEVS 7
+/* highest target ID: the 810 is narrow, the 875/895A are Wide (0-15) */
+#define LSI_MAX_DEVS_NARROW 7
+#define LSI_MAX_DEVS_WIDE   15
 
 #define LSI_SCNTL0_TRG    0x01
 #define LSI_SCNTL0_AAP    0x02
@@ -2411,8 +2413,19 @@ static const VMStateDescription vmstate_lsi_scsi = {
 
 static const struct SCSIBusInfo lsi_scsi_info = {
     .tcq = true,
-    .max_target = LSI_MAX_DEVS,
+    .max_target = LSI_MAX_DEVS_WIDE,
     .max_lun = 0,  /* LUN support is buggy */
+
+    .transfer_data = lsi_transfer_data,
+    .complete = lsi_command_complete,
+    .cancel = lsi_request_cancelled,
+    .free_request = lsi_free_request,
+};
+
+static const struct SCSIBusInfo lsi_scsi_info_narrow = {
+    .tcq = true,
+    .max_target = LSI_MAX_DEVS_NARROW,
+    .max_lun = 0,
 
     .transfer_data = lsi_transfer_data,
     .complete = lsi_command_complete,
@@ -2470,7 +2483,9 @@ static void lsi_scsi_realize(PCIDevice *dev, Error **errp)
     pci_register_bar(dev, 2, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->ram_io);
     QTAILQ_INIT(&s->queue);
 
-    scsi_bus_init(&s->bus, sizeof(s->bus), d, &lsi_scsi_info);
+    scsi_bus_init(&s->bus, sizeof(s->bus), d,
+                  PCI_DEVICE_GET_CLASS(dev)->device_id == PCI_DEVICE_ID_LSI_53C810 ?
+                  &lsi_scsi_info_narrow : &lsi_scsi_info);
 }
 
 static void lsi_scsi_exit(PCIDevice *dev)
