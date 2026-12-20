@@ -408,15 +408,18 @@ void draw_pinned()
                                       ImGuiViewportFlags_NoFocusOnClick |
                                       ImGuiViewportFlags_NoInputs;
         ImGui::SetNextWindowClass(&wc);
-        ImGui::SetNextWindowPos(ImVec2(std::round(mv->Pos.x + off.x),
-                                       std::round(mv->Pos.y + off.y)), ImGuiCond_Always);
+        std::string name = "##pinned" + *it;
+        ImVec2 at;
+        if (!rides_main(name.c_str(), off, &at)) {
+            ImGui::SetNextWindowPos(ImVec2(std::round(at.x), std::round(at.y)),
+                                    ImGuiCond_Always);
+        }
         ImGui::PushStyleColor(ImGuiCol_WindowBg, tip_bg);
         ImGui::PushStyleColor(ImGuiCol_Border, tip_edge);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
                             ImVec2(std::round(S(10)), std::round(S(7))));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, ImGui::GetStyle().PopupRounding);
-        std::string name = "##pinned" + *it;
         if (ImGui::Begin(name.c_str(), nullptr,
                          ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                          ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |

@@ -181,6 +181,10 @@ bool main_frame(ImVec2 *a, ImVec2 *b);
 /* panels.cc: where a snapped tool window goes, for the main window's
  * current frame; false when it is not snapped */
 bool tool_snap_pos(const char *name, ImVec2 *pos);
+/* frontend.cc: for a window kept at rel from the main window's content
+ * origin: true when it is already there and needn't be moved (macOS: it
+ * is a child of the main window); else *abs is where to put it */
+bool rides_main(const char *name, ImVec2 rel, ImVec2 *abs);
 
 /* chrome.cc: the bars around the screen */
 float toolbar_height();

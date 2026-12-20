@@ -816,9 +816,12 @@ static void place_beside(const char *name, float w, float h, bool left)
     }
     sn.open = true;
     if (sn.snapped && !sn.moving) {
-        ImVec2 p = snap_pos(sn, fa, fb);
-        ImGui::SetNextWindowPos(ImVec2(std::round(p.x), std::round(p.y)),
-                                ImGuiCond_Always);
+        ImVec2 p = snap_pos(sn, fa, fb), mp = ImGui::GetMainViewport()->Pos, abs;
+        ImVec2 rel(std::round(p.x) - mp.x, std::round(p.y) - mp.y);
+        if (!rides_main(name, rel, &abs)) {
+            ImGui::SetNextWindowPos(ImVec2(std::round(abs.x), std::round(abs.y)),
+                                    ImGuiCond_Always);
+        }
     }
 }
 

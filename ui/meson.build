@@ -193,7 +193,8 @@ if imgui.found()
   imgui_ss.add(zlib)
   if host_os == 'darwin'
     # NSOpenPanel / NSSavePanel, and the menus in the menu bar
-    imgui_ss.add(files('imgui/filedialog-mac.m', 'imgui/menubar-mac.m'),
+    imgui_ss.add(files('imgui/filedialog-mac.m', 'imgui/menubar-mac.m',
+                       'imgui/macos.m'),
                  dependency('appleframeworks',
                             modules: ['AppKit', 'UniformTypeIdentifiers']))
   endif

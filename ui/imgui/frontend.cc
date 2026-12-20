@@ -49,6 +49,8 @@
 #endif
 #include <windows.h>
 #include <dwmapi.h>
+#elif defined(__APPLE__)
+#include "macos.h"
 #endif
 
 namespace fs = std::filesystem;
@@ -1299,6 +1301,11 @@ bool main_frame(ImVec2 *a, ImVec2 *b)
     SDL_GetWindowPosition(s.win, &x, &y);
     SDL_GetWindowSize(s.win, &w, &h2);
     SDL_GetWindowBordersSize(s.win, &t, &l, &bt, &rr);
+#ifdef __APPLE__
+    /* SDL has no border sizes here: the title bar is all there is */
+    t = (int)std::round(qimgui_mac_title_height(
+        ImGui::GetMainViewport()->PlatformHandleRaw));
+#endif
     *a = ImVec2((float)(x - l), (float)(y - t));
     *b = ImVec2((float)(x + w + rr), (float)(y + h2 + bt));
     return true;
@@ -1427,8 +1434,73 @@ static void raise_tool_windows()
 #endif
 }
 
+bool rides_main(const char *name, ImVec2 rel, ImVec2 *abs)
+{
+    ImGuiViewport *mv = ImGui::GetMainViewport();
+
+    *abs = ImVec2(mv->Pos.x + rel.x, mv->Pos.y + rel.y);
+#ifdef __APPLE__
+    void *main = mv->PlatformHandleRaw;
+    ImGuiWindow *w = ImGui::FindWindowByName(name);
+    float x, y, dx, dy;
+
+    /* from where the main window is now, not where SDL last heard it was */
+    if (qimgui_mac_content_origin(main, &x, &y)) {
+        *abs = ImVec2(x + rel.x, y + rel.y);
+    }
+    /* a child is moved with the main window by the window server; moving
+     * it again from here, a frame late, is what makes it jitter */
+    if (w && w->Viewport && w->Viewport != mv &&
+        qimgui_mac_child_offset(main, w->Viewport->PlatformHandleRaw, &dx, &dy) &&
+        std::fabs(dx - rel.x) < 0.5f && std::fabs(dy - rel.y) < 0.5f) {
+        return true;
+    }
+#endif
+    return false;
+}
+
+#ifdef __APPLE__
+static void (*g_destroy_window)(ImGuiViewport *);
+
+/* a child window is taken off its parent before SDL closes it */
+static void destroy_window_mac(ImGuiViewport *vp)
+{
+    qimgui_mac_set_child(ImGui::GetMainViewport()->PlatformHandleRaw,
+                         vp->PlatformHandleRaw, false);
+    g_destroy_window(vp);
+}
+#endif
+
 static void own_platform_windows()
 {
+#ifdef __APPLE__
+    /*
+     * Child windows of the main window stand in for Windows' owned windows
+     * and for its moving snapped tool windows from the move loop: panels,
+     * menus, tooltips and pinned popups are children, so they stay above
+     * it; a tool window is one while it is snapped, so it moves with it.
+     * The detached consoles are windows of their own.
+     */
+    void *main = ImGui::GetMainViewport()->PlatformHandleRaw;
+    for (ImGuiViewport *vp : ImGui::GetPlatformIO().Viewports) {
+        ImGuiViewportP *vpp = (ImGuiViewportP *)vp;
+        ImVec2 p;
+        bool child;
+
+        if (vp == ImGui::GetMainViewport() || !vp->PlatformHandleRaw ||
+            !vpp->Window) {
+            continue;
+        }
+        if (strstr(vpp->Window->Name, "###detached")) {
+            child = false;
+        } else if (strstr(vpp->Window->Name, "###tool-")) {
+            child = tool_snap_pos(vpp->Window->Name, &p);
+        } else {
+            child = true;
+        }
+        qimgui_mac_set_child(main, vp->PlatformHandleRaw, child);
+    }
+#endif
 #ifdef _WIN32
     ImGuiPlatformIO &pio = ImGui::GetPlatformIO();
     HWND owner = (HWND)ImGui::GetMainViewport()->PlatformHandleRaw;
@@ -1648,6 +1720,15 @@ extern "C" bool qimgui_ui_init(const QImguiOptions *o)
     apply_scale();
     ImGui_ImplSDL2_InitForOpenGL(s.win, s.gl);
     ImGui_ImplOpenGL3_Init(s.glsl.c_str());
+#ifdef __APPLE__
+    /* everything a frame needs is up now */
+    qimgui_mac_keep_drawing(::qimgui_draw_frame);
+    {
+        ImGuiPlatformIO &pio = ImGui::GetPlatformIO();
+        g_destroy_window = pio.Platform_DestroyWindow;
+        pio.Platform_DestroyWindow = destroy_window_mac;
+    }
+#endif
 
     if (!s.icon.empty()) {
         SDL_Surface *icon = SDL_LoadBMP(s.icon.c_str());
@@ -1686,7 +1767,8 @@ extern "C" bool qimgui_ui_init(const QImguiOptions *o)
  * drew, then build the interface, which calls into QEMU all over.  Without
  * it: draw and show what was built, which can wait on the GPU and vsync.
  * Runs from the UI's loop, and from inside the OS's own move/size loop
- * (main_proc), so the window keeps drawing while it is dragged.
+ * (main_proc), so the window keeps drawing while it is dragged; on macOS
+ * from a timer that runs while AppKit tracks a menu or a resize.
  */
 static bool g_in_frame;
 static int g_frame_ms = 16;
