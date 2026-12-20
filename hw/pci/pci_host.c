@@ -194,6 +194,15 @@ static void pci_host_data_write(void *opaque, hwaddr addr,
 {
     PCIHostState *s = opaque;
 
+    /*
+     * A misaligned access (e.g. "out dx,eax" with dx=0CFFh) is split by a
+     * real CPU: only the bytes inside 0CFCh-0CFFh reach the config space,
+     * the rest go to the next ports. The Compaq AP500 ROM sets the PIIX4's
+     * I/O APIC chip select (reg 4Fh bit 0) exactly this way.
+     */
+    if (len > 4 - (addr & 3)) {
+        len = 4 - (addr & 3);
+    }
     if (s->config_reg & (1u << 31))
         pci_data_write(s->bus, s->config_reg | (addr & 3), val, len);
 }
@@ -205,6 +214,12 @@ static uint64_t pci_host_data_read(void *opaque,
 
     if (!(s->config_reg & (1U << 31))) {
         return 0xffffffff;
+    }
+    if (len > 4 - (addr & 3)) {
+        /* misaligned: bytes past 0CFFh are not ours; float them high */
+        unsigned n = 4 - (addr & 3);
+        uint64_t v = pci_data_read(s->bus, s->config_reg | (addr & 3), n);
+        return v | (~0ULL << (n * 8));
     }
     return pci_data_read(s->bus, s->config_reg | (addr & 3), len);
 }
@@ -225,6 +240,8 @@ const MemoryRegionOps pci_host_data_le_ops = {
     .read = pci_host_data_read,
     .write = pci_host_data_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.unaligned = true,
+    .impl.unaligned = true,
 };
 
 static bool pci_host_needed(void *opaque)

@@ -117,6 +117,7 @@ typedef struct NetClientInfo {
 
 struct NetClientState {
     NetClientInfo *info;
+    uint64_t ui_packets;    /* delivered to this client: for UI indicators */
     int link_down;
     QTAILQ_ENTRY(NetClientState) next;
     NetClientState *peer;

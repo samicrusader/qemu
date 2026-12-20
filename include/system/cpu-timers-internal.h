@@ -51,6 +51,8 @@ typedef struct TimersState {
 
     int64_t vm_clock_warp_start;
     int64_t cpu_clock_offset;
+    /* cpu_clock_stall(): the clock does not go below this (not migrated) */
+    int64_t cpu_clock_floor;
 
     /* Only written by TCG thread */
     int64_t qemu_icount;

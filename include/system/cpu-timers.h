@@ -36,6 +36,14 @@ int64_t cpu_get_ticks(void);
  */
 int64_t cpu_get_clock(void);
 
+/*
+ * Hold the VIRTUAL clock back by @ns of host time (it stands still, it
+ * never goes backwards): for a device whose accesses take the accelerator
+ * longer to deliver than they take on the real machine. No effect under
+ * icount or while the VM is stopped.
+ */
+void cpu_clock_stall(int64_t ns);
+
 void qemu_timer_notify_cb(void *opaque, QEMUClockType type);
 
 /* get/set VIRTUAL clock and VM elapsed ticks via the cpus accel interface */

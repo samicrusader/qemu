@@ -27,6 +27,8 @@ struct ISAParallelState {
     uint32_t isairq;
     ParallelState state;
     PortioList portio_list;
+    bool ecp;                   /* x-ecp: ECR and config registers at +400h */
+    PortioList ecp_portio_list;
 };
 
 void isa_parallel_set_iobase(ISADevice *parallel, hwaddr iobase);

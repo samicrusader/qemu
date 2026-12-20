@@ -786,8 +786,27 @@ static void cmd_inquiry(IDEState *s, uint8_t *buf)
         buf[5] = 0;    /* reserved */
         buf[6] = 0;    /* reserved */
         buf[7] = 0;    /* reserved */
-        padstr8(buf + 8, 8, "QEMU");
-        padstr8(buf + 16, 16, "QEMU DVD-ROM");
+        {
+            /*
+             * A model= property ("COMPAQ CRD-8322B") also names the drive in
+             * INQUIRY: first word = vendor (8), rest = product (16), as real
+             * ATAPI drives report it. Default stays "QEMU"/"QEMU DVD-ROM".
+             */
+            const char *model = s->drive_model_str;
+            const char *sp = strchr(model, ' ');
+
+            if (strcmp(model, "QEMU DVD-ROM") && sp && sp - model <= 8) {
+                char vendor[9];
+
+                memcpy(vendor, model, sp - model);
+                vendor[sp - model] = 0;
+                padstr8(buf + 8, 8, vendor);
+                padstr8(buf + 16, 16, sp + 1);
+            } else {
+                padstr8(buf + 8, 8, "QEMU");
+                padstr8(buf + 16, 16, "QEMU DVD-ROM");
+            }
+        }
         padstr8(buf + 32, 4, s->version);
         idx = 36;
     }

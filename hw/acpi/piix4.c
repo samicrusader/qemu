@@ -77,6 +77,16 @@ static void apm_ctrl_changed(uint32_t val, void *arg)
         return;
     }
 
+    /*
+     * x-glb-regs: a write to APMC (0xB2) sets GLBSTS.APM_STS (bit 5), as on
+     * the real PIIX4. SMI handlers that classify the SMI by GLBSTS (the
+     * Compaq AP500 ROM: APM_STS -> APM request, else a generic cause) never
+     * see the APM request without it - APM 5307 "off" was ignored (TULSA 229).
+     */
+    if (s->glb_regs) {
+        s->glb[0x18 - 0x0c] |= 0x20;
+    }
+
     if (d->config[0x5b] & (1 << 1)) {
         if (s->smi_irq) {
             qemu_irq_raise(s->smi_irq);
@@ -263,11 +273,80 @@ static const VMStateDescription vmstate_acpi = {
     }
 };
 
+/*
+ * PMBASE+0Ch..3Fh when x-glb-regs is on. Plain storage except:
+ *  - GLBSTS (18h-19h) and DEVSTS (1Ch-1Fh) are status, write-1-to-clear. The
+ *    only source modelled is GLBSTS.APM_STS (bit 5), set by an APMC write
+ *    (apm_ctrl_changed); everything else reads 0.
+ *  - GLBCTL (28h-2Bh) EOS (bit 16): the SMI handler sets it and reads it back,
+ *    and goes round again while it reads 0 ("another SMI pending"). Nothing
+ *    here holds an SMI pending, so it keeps what was written.
+ * The Compaq AP500 ROM's SMI handler loops forever on an unbacked GLBCTL.
+ */
+#define PIIX4_GLB_BASE   0x0c
+#define PIIX4_GLBSTS     0x18
+#define PIIX4_DEVSTS     0x1c
+
+#define PIIX4_GPIREG     0x30
+#define PIIX4_GPOREG     0x34
+
+static uint64_t piix4_glb_read(void *opaque, hwaddr addr, unsigned size)
+{
+    PIIX4PMState *s = opaque;
+    hwaddr reg = addr + PIIX4_GLB_BASE;
+
+    if (s->gpi_pages && (reg == PIIX4_GPIREG + 1 || reg == PIIX4_GPIREG + 2)) {
+        uint8_t page = s->gpi_page_idx < 8 ?
+                       s->gpi_pages >> (8 * s->gpi_page_idx) : 0;
+        if (reg == PIIX4_GPIREG + 1) {
+            return (s->glb[addr] & 0x3f) | ((page & 3) << 6);
+        }
+        return (s->glb[addr] & 0xc0) | (page >> 2);
+    }
+    return s->glb[addr];
+}
+
+static void piix4_glb_write(void *opaque, hwaddr addr, uint64_t val,
+                            unsigned size)
+{
+    PIIX4PMState *s = opaque;
+    hwaddr reg = addr + PIIX4_GLB_BASE;
+
+    if ((reg >= PIIX4_GLBSTS && reg < PIIX4_GLBSTS + 2) ||
+        (reg >= PIIX4_DEVSTS && reg < PIIX4_DEVSTS + 4)) {
+        s->glb[addr] &= ~val;
+        return;
+    }
+    if (s->gpi_pages && reg == PIIX4_GPOREG + 3) {
+        uint8_t rise = val & ~s->glb[addr];
+        if (rise & 0x10) {              /* GPO28: load/reset the strap mux */
+            s->gpi_page_idx = 0;
+        }
+        if ((rise & 0x40) && s->gpi_page_idx < 0xff) {  /* GPO30: clock */
+            s->gpi_page_idx++;
+        }
+    }
+    s->glb[addr] = val;
+}
+
+static const MemoryRegionOps piix4_glb_ops = {
+    .read = piix4_glb_read,
+    .write = piix4_glb_write,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 1,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
 static void piix4_pm_reset(DeviceState *dev)
 {
     PIIX4PMState *s = PIIX4_PM(dev);
     PCIDevice *d = PCI_DEVICE(s);
     uint8_t *pci_conf = d->config;
+
+    memset(s->glb, 0, sizeof(s->glb));
+    s->gpi_page_idx = 0;
 
     pci_conf[0x58] = 0;
     pci_conf[0x59] = 0;
@@ -479,6 +558,11 @@ static void piix4_pm_realize(PCIDevice *dev, Error **errp)
     acpi_pm1_cnt_init(&s->ar, &s->io, s->disable_s3, s->disable_s4, s->s4_val,
                       !s->smm_compat && !s->smm_enabled);
     acpi_gpe_init(&s->ar, GPE_LEN);
+    if (s->glb_regs) {
+        memory_region_init_io(&s->io_glb, OBJECT(s), &piix4_glb_ops, s,
+                              "piix4-pm-glb", sizeof(s->glb));
+        memory_region_add_subregion(&s->io, PIIX4_GLB_BASE, &s->io_glb);
+    }
 
     s->powerdown_notifier.notify = piix4_pm_powerdown_req;
     qemu_register_powerdown_notifier(&s->powerdown_notifier);
@@ -494,9 +578,36 @@ static void piix4_pm_realize(PCIDevice *dev, Error **errp)
                                    pci_get_bus(dev), s);
 }
 
+/*
+ * "extsmi": the EXTSMI# pin (active high here). With x-glb-regs, its
+ * assertion sets GLBSTS.EXTSMI_STS (bit 10) and, when GLBEN.EXTSMI_EN
+ * (bit 10) and GLBCTL.SMI_EN (bit 0) are set, raises an SMI. The Compaq
+ * AP500 system ASIC drives it with its event register (power switch);
+ * the ROM sets GLBEN = 0500h (TULSA 229).
+ */
+#define PIIX4_GLBEN      0x20
+#define PIIX4_GLBCTL     0x28
+static void piix4_extsmi_set(void *opaque, int n, int level)
+{
+    PIIX4PMState *s = opaque;
+    bool rise = level && !s->extsmi_level;
+
+    s->extsmi_level = level;
+    if (!rise || !s->glb_regs) {
+        return;
+    }
+    s->glb[PIIX4_GLBSTS + 1 - PIIX4_GLB_BASE] |= 0x04;
+    if ((s->glb[PIIX4_GLBEN + 1 - PIIX4_GLB_BASE] & 0x04) &&
+        (s->glb[PIIX4_GLBCTL - PIIX4_GLB_BASE] & 0x01) && s->smi_irq) {
+        qemu_irq_raise(s->smi_irq);
+    }
+}
+
 static void piix4_pm_init(Object *obj)
 {
     PIIX4PMState *s = PIIX4_PM(obj);
+
+    qdev_init_gpio_in_named(DEVICE(obj), piix4_extsmi_set, "extsmi", 1);
 
     qdev_init_gpio_out(DEVICE(obj), &s->irq, 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->smi_irq, "smi-irq", 1);
@@ -583,6 +694,8 @@ static const Property piix4_pm_properties[] = {
                      acpi_memory_hotplug.is_enabled, true),
     DEFINE_PROP_BOOL("smm-compat", PIIX4PMState, smm_compat, false),
     DEFINE_PROP_BOOL("smm-enabled", PIIX4PMState, smm_enabled, false),
+    DEFINE_PROP_BOOL("x-glb-regs", PIIX4PMState, glb_regs, false),
+    DEFINE_PROP_UINT64("x-gpi-pages", PIIX4PMState, gpi_pages, 0),
     DEFINE_PROP_BOOL("x-not-migrate-acpi-index", PIIX4PMState,
                       not_migrate_acpi_index, false),
 };

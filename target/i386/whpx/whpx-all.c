@@ -154,6 +154,19 @@ static const WHV_REGISTER_NAME whpx_register_names_for_vmexit[] = {
     WHvX64RegisterR13,
     WHvX64RegisterR14,
     WHvX64RegisterR15,
+    /*
+     * The inputs of x86_update_hflags() that the emulator depends on (CPL from
+     * SS, CS32/SS32 operand and stack size, ADDSEG from the DS/ES/SS bases, PE
+     * and OSFXSR, LMA).  CS comes from the exit context.  Without them env kept
+     * whatever the last full sync left, and an MMIO access from another mode or
+     * privilege level was decoded against stale hflags.
+     */
+    WHvX64RegisterEs,
+    WHvX64RegisterSs,
+    WHvX64RegisterDs,
+    WHvX64RegisterCr0,
+    WHvX64RegisterCr4,
+    WHvX64RegisterEfer,
 };
 
 static const WHV_REGISTER_NAME whpx_register_names_legacy_fp[] = {
@@ -739,6 +752,20 @@ static void whpx_get_registers_for_vmexit(CPUState *cpu, WHPXStateLevel level)
     }
     idx = idx_next;
 
+    assert(whpx_register_names_for_vmexit[idx] == WHvX64RegisterEs);
+    env->segs[R_ES] = whpx_seg_h2q(&vcxt.values[idx++].Segment);
+    assert(whpx_register_names_for_vmexit[idx] == WHvX64RegisterSs);
+    env->segs[R_SS] = whpx_seg_h2q(&vcxt.values[idx++].Segment);
+    assert(whpx_register_names_for_vmexit[idx] == WHvX64RegisterDs);
+    env->segs[R_DS] = whpx_seg_h2q(&vcxt.values[idx++].Segment);
+    assert(whpx_register_names_for_vmexit[idx] == WHvX64RegisterCr0);
+    env->cr[0] = vcxt.values[idx++].Reg64;
+    assert(whpx_register_names_for_vmexit[idx] == WHvX64RegisterCr4);
+    env->cr[4] = vcxt.values[idx++].Reg64;
+    assert(whpx_register_names_for_vmexit[idx] == WHvX64RegisterEfer);
+    env->efer = vcxt.values[idx++].Reg64;
+    env->segs[R_CS] = whpx_seg_h2q(&vcpu->exit_ctx.VpContext.Cs);
+
     env->eip = vcpu->exit_ctx.VpContext.Rip;
     env->eflags = vcpu->exit_ctx.VpContext.Rflags;
     rflags_to_lflags(env);
@@ -1000,6 +1027,11 @@ static int emulate_instruction(CPUState *cpu, const uint8_t *insn_bytes, size_t 
     whpx_get_registers(cpu, WHPX_LEVEL_FAST_RUNTIME_STATE);
     decode_instruction_stream(env, &decode, &stream);
     exec_instruction(env, &decode);
+    if (env->exception_injected) {
+        trace_whpx_emulated_fault(cpu->cpu_index, env->eip, env->exception_nr,
+                                  env->error_code,
+                                  cpu->accel->exit_ctx.VpContext.ExecutionState.InterruptionPending);
+    }
     whpx_set_registers(cpu, WHPX_LEVEL_FAST_RUNTIME_STATE);
 
     return 0;
@@ -1125,6 +1157,13 @@ static void whpx_bump_rip(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
     whpx_set_reg(cpu, WHvX64RegisterRip, reg);
 }
 
+static WHPXPioInHook whpx_pio_in_hook;
+
+void whpx_set_pio_in_hook(WHPXPioInHook hook)
+{
+    whpx_pio_in_hook = hook;
+}
+
 static int whpx_handle_portio(CPUState *cpu,
                               WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
 {
@@ -1139,6 +1178,12 @@ static int whpx_handle_portio(CPUState *cpu,
 
         whpx_get_reg(cpu, WHvX64RegisterRax, &reg);
         handle_io(cpu, ctx->PortNumber, &val, 0, ctx->AccessInfo.AccessSize, 1);
+        if (whpx_pio_in_hook) {
+            val = whpx_pio_in_hook(cpu, ctx->PortNumber,
+                                   ctx->AccessInfo.AccessSize, val,
+                                   exit_ctx->VpContext.Cs.Base +
+                                   exit_ctx->VpContext.Rip);
+        }
         if (ctx->AccessInfo.AccessSize == 1) {
             reg.Reg8 = val;
         } else if (ctx->AccessInfo.AccessSize == 2) {
@@ -1980,6 +2025,21 @@ static void whpx_vcpu_pre_run(CPUState *cpu)
     WHV_REGISTER_NAME reg_names[3];
     int irr = apic_get_highest_priority_irr(x86_cpu->apic_state);
 
+    /*
+     * Nothing to inject, no TPR to sync: don't take the BQL. This runs on
+     * every exit, and an I/O-polling guest exits every few microseconds;
+     * taking the lock each time starves the main loop (the lock isn't fair
+     * on Windows), whose timers (the PIT) then fire late and lose ticks.
+     */
+    if (!cpu_test_interrupt(cpu, CPU_INTERRUPT_NMI | CPU_INTERRUPT_SMI |
+                                 CPU_INTERRUPT_INIT | CPU_INTERRUPT_TPR |
+                                 CPU_INTERRUPT_HARD) &&
+        (whpx_irqchip_in_kernel() ||
+         cpu_get_apic_tpr(x86_cpu->apic_state) == vcpu->tpr)) {
+        vcpu->ready_for_pic_interrupt = false;
+        return;
+    }
+
     memset(&new_int, 0, sizeof(new_int));
     memset(reg_values, 0, sizeof(reg_values));
 
@@ -2023,9 +2083,16 @@ static void whpx_vcpu_pre_run(CPUState *cpu)
         }
     }
 
-    /* Get pending hard interruption or replay one that was overwritten */
+    /*
+     * Get pending hard interruption or replay one that was overwritten.
+     * Not while the instruction emulator has an exception to deliver: that
+     * goes in WHvRegisterPendingEvent and wins, and an interrupt already
+     * acknowledged from the APIC for this entry would be lost with its ISR
+     * bit left set, blocking every lower vector on this CPU for good.  The
+     * interrupt stays pending and is taken on the next entry.
+     */
     if (!whpx_irqchip_in_kernel()) {
-        if (!vcpu->interruption_pending &&
+        if (!vcpu->interruption_pending && !env->exception_injected &&
             vcpu->interruptable && (env->eflags & IF_MASK)
             && (vcpu->tpr < irr || irr == 0)) {
             assert(!new_int.InterruptionPending);
@@ -2033,6 +2100,7 @@ static void whpx_vcpu_pre_run(CPUState *cpu)
                 cpu_reset_interrupt(cpu, CPU_INTERRUPT_HARD);
                 irq = cpu_get_pic_interrupt(env);
                 if (irq >= 0) {
+                    trace_whpx_inject_interrupt(cpu->cpu_index, irq);
                     new_int.InterruptionType = WHvX64PendingInterrupt;
                     new_int.InterruptionPending = 1;
                     new_int.InterruptionVector = irq;
@@ -2046,7 +2114,7 @@ static void whpx_vcpu_pre_run(CPUState *cpu)
             reg_names[reg_count] = WHvRegisterPendingInterruption;
             reg_count += 1;
         }
-    } else if (vcpu->ready_for_pic_interrupt &&
+    } else if (vcpu->ready_for_pic_interrupt && !env->exception_injected &&
                cpu_test_interrupt(cpu, CPU_INTERRUPT_HARD)) {
         cpu_reset_interrupt(cpu, CPU_INTERRUPT_HARD);
         irq = cpu_get_pic_interrupt(env);
@@ -2185,6 +2253,18 @@ static void whpx_inject_exceptions(CPUState* cpu)
 
     if (env->exception_injected) {
         env->exception_injected = 0;
+        trace_whpx_inject_exception(cpu->cpu_index, env->exception_nr,
+                                    env->error_code, env->exception_payload,
+                                    cpu->accel->interruption_pending);
+        if (cpu->accel->interruption_pending) {
+            /*
+             * An event is already pending delivery and an exception would
+             * displace it.  The emulator left the faulting instruction to
+             * be restarted, so drop the fault: it recurs, and is raised
+             * again, once the event has been delivered.
+             */
+            return;
+        }
         WHV_REGISTER_VALUE reg = {};
         reg.ExceptionEvent.EventPending = 1;
         reg.ExceptionEvent.EventType = WHvX64PendingEventException;

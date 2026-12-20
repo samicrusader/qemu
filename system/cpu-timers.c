@@ -78,9 +78,34 @@ int64_t cpu_get_clock_locked(void)
     time = timers_state.cpu_clock_offset;
     if (timers_state.cpu_ticks_enabled) {
         time += get_clock();
+        time = MAX(time, timers_state.cpu_clock_floor);
     }
 
     return time;
+}
+
+/*
+ * Hold the clock back by @ns of host time: from now it stands still for
+ * that long, then runs on from where it stood. It never goes backwards.
+ * For a device whose accesses cost the guest less time on the real
+ * machine than the accelerator takes to deliver them (a VM exit per port
+ * access), so code that times a burst of them sees the machine's timing.
+ * Nothing happens under icount (there time is instructions) or while the
+ * clock is stopped. Callable without the BQL.
+ */
+void cpu_clock_stall(int64_t ns)
+{
+    if (ns <= 0 || icount_enabled()) {
+        return;
+    }
+    seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                       &timers_state.vm_clock_lock);
+    if (timers_state.cpu_ticks_enabled) {
+        timers_state.cpu_clock_floor = cpu_get_clock_locked();
+        timers_state.cpu_clock_offset -= ns;
+    }
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                         &timers_state.vm_clock_lock);
 }
 
 /*

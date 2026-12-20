@@ -519,6 +519,13 @@ struct CPUState {
     MemoryRegion *memory;
 
     struct CPUJumpCache *tb_jmp_cache;
+    /*
+     * x-tcg-jmp-cache-flush (default on): empty tb_jmp_cache on every TLB
+     * flush, as upstream does.  Off: keep it; the first hit on an entry
+     * after a flush checks that the code TLB still maps the virtual pc to
+     * the TB's physical page (see tb_lookup()).
+     */
+    bool tcg_jc_flush;
 
     GArray *gdb_regs;
     int gdb_num_regs;

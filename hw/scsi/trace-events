@@ -269,6 +269,8 @@ lsi_do_msgout(uint32_t dbc) "MSG out len=%"PRId32
 lsi_do_msgout_disconnect(void) "MSG: Disconnect"
 lsi_do_msgout_noop(void) "MSG: No Operation"
 lsi_do_msgout_extended(uint8_t msg, uint8_t len) "Extended message 0x%x (len %d)"
+lsi_do_msgout_sdtr(int period, int offset) "SDTR answered: period %d offset %d"
+lsi_do_msgout_wdtr(int width) "WDTR answered: width exponent %d"
 lsi_do_msgout_ignored(const char *msg) "%s (ignored)"
 lsi_do_msgout_simplequeue(uint8_t select_tag) "SIMPLE queue tag=0x%x"
 lsi_do_msgout_abort(uint32_t tag) "MSG: ABORT TAG tag=0x%"PRIx32

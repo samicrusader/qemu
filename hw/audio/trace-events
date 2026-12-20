@@ -1,5 +1,21 @@
 # See docs/devel/tracing.rst for syntax documentation.
 
+# es1869.c
+es1869_dsp_cmd(uint8_t cmd, uint8_t a0, uint8_t a1) "cmd 0x%02x args 0x%02x 0x%02x"
+es1869_ctl_write(uint8_t reg, uint8_t val) "controller 0x%02x <- 0x%02x"
+es1869_mixer_write(uint8_t reg, uint8_t val) "mixer 0x%02x <- 0x%02x"
+es1869_chan_start(int chan, uint32_t block, uint32_t rate, int autoinit, int adc, int bits16, int is_signed, int stereo, int dma) "audio %d: block %u rate %u auto %d adc %d 16bit %d signed %d stereo %d dma %d"
+es1869_chan_stop(int chan) "audio %d stopped"
+es1869_block_done(int chan, int irq_status) "audio %d block done, irq status 0x%x"
+es1869_dma(int nchan, int pos, int len, uint32_t done) "dma %d pos %d len %d moved %u"
+es1869_dsp_reset(int fifo) "DSP reset (fifo %d)"
+es1869_overrun(int ch, unsigned bytes) "audio %d overrun, dropped %u bytes"
+es1869_underrun(int chan, unsigned frames) "audio %d underrun, %u output frames short (3 = FM)"
+es1869_io(const char *dev, uint64_t off, uint64_t val, int write) "%s +0x%"PRIx64" val 0x%02"PRIx64" write %d"
+es1869_fm_write(uint64_t sample, unsigned off, uint8_t val, unsigned latch, int native) "FM @%"PRIu64" port %u <- 0x%02x (address 0x%03x, native %d)"
+es1869_mpu(int write, uint64_t port, uint64_t val, int uart) "MPU-401 write %d +%"PRIu64" val 0x%02"PRIx64" uart %d"
+es1869_fm_state(int on) "FM synthesizer running %d"
+
 # cs4231.c
 cs4231_mem_readl_dreg(uint32_t reg, uint32_t ret) "read dreg %d: 0x%02x"
 cs4231_mem_readl_reg(uint32_t reg, uint32_t ret) "read reg %d: 0x%08x"
@@ -22,10 +38,19 @@ hda_audio_running(const char *stream, int nr, bool running) "st %s, nr %d, run %
 hda_audio_format(const char *stream, int chan, const char *fmt, int freq) "st %s, %d x %s @ %d Hz"
 hda_audio_adjust(const char *stream, int pos) "st %s, pos %d"
 hda_audio_overrun(const char *stream) "st %s"
+hda_audio_restart(const char *stream, int nr) "st %s, nr %d: reprogrammed while running, clock restarted"
+hda_audio_group_full(const char *leader, const char *member, int64_t want, int64_t room) "leader %s held by %s: want %" PRId64 " frames, room %" PRId64
+hda_audio_xfer_refused(const char *stream, int nr) "st %s, nr %d: controller refused DMA"
 
 # pcspk.c
 pcspk_io_read(uint16_t addr, uint8_t val) "[0x%"PRIx16"] -> 0x%"PRIx8
 pcspk_io_write(uint16_t addr, uint8_t val) "[0x%"PRIx16"] <- 0x%"PRIx8
+
+# ac97.c
+ac97_open_voice(int index, int freq) "voice %d freq %d"
+ac97_nam_write(uint64_t addr, unsigned size, uint64_t val) "mixer 0x%02"PRIx64"/%u <- 0x%"PRIx64
+ac97_fetch_bd(int civ, uint32_t addr, uint32_t ctl_len) "bd %d addr 0x%08x ctl_len 0x%08x"
+ac97_transfer(int index, int elapsed, int civ, int lvi, int picb) "voice %d bytes %d civ %d lvi %d picb %d"
 
 #via-ac97.c
 via_ac97_codec_write(uint8_t addr, uint16_t val) "0x%x <- 0x%x"

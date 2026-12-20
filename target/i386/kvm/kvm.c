@@ -5996,6 +5996,55 @@ static void kvm_rate_limit_on_bus_lock(void)
     }
 }
 
+/*
+ * Legacy FERR# -> IRQ13 under KVM.  VMX forces CR0.NE=1 in hardware, so a
+ * guest running with CR0.NE=0 (DOS diagnostics, the AP500 ROM) never sees
+ * FERR#/IRQ13; its next FWAIT takes #MF instead, which in real mode is
+ * INT 10h.  TCG models FERR via fpu_check_raise_ferr_irq(); emulate it here
+ * by sampling FSW.ES on VM exits (rate-limited).  Port F0h (cpu_set_ignne)
+ * lowers the line as on TCG; IGNNE is released once ES clears.
+ */
+static void kvm_ferr_poll(X86CPU *x86_cpu)
+{
+    CPUX86State *env = &x86_cpu->env;
+    struct kvm_sregs sregs;
+    struct kvm_fpu fpu;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    int st;
+
+    if (now - x86_cpu->kvm_ferr_last_ns < 100000) {
+        return;
+    }
+    x86_cpu->kvm_ferr_last_ns = now;
+    if (kvm_vcpu_ioctl(CPU(x86_cpu), KVM_GET_SREGS, &sregs) < 0 ||
+        kvm_vcpu_ioctl(CPU(x86_cpu), KVM_GET_FPU, &fpu) < 0) {
+        return;
+    }
+    if (!(fpu.fsw & 0x80)) {
+        /* ES clear: FERR# deasserts; release IGNNE as fnclex does on TCG */
+        st = 0;
+        if (x86_cpu->kvm_ferr_state) {
+            fpu_lower_ferr_irq();
+        }
+        if (env->hflags2 & HF2_IGNNE_MASK) {
+            cpu_clear_ignne();
+        }
+    } else if (sregs.cr0 & CR0_NE_MASK) {
+        st = 1;                         /* native #MF reporting */
+    } else if (env->hflags2 & HF2_IGNNE_MASK) {
+        st = 2;                         /* blocked by IGNNE (F0h written) */
+    } else {
+        st = 3;
+        fpu_check_raise_ferr_irq(env);
+    }
+    if (st != x86_cpu->kvm_ferr_state) {
+        fprintf(stderr, "kvm-ferr: %d->%d fsw=%04x fcw=%04x cr0=%llx\n",
+                x86_cpu->kvm_ferr_state, st, fpu.fsw, fpu.fcw,
+                (unsigned long long)sregs.cr0);
+        x86_cpu->kvm_ferr_state = st;
+    }
+}
+
 MemTxAttrs kvm_arch_post_run(CPUState *cpu, struct kvm_run *run)
 {
     X86CPU *x86_cpu = X86_CPU(cpu);
@@ -6037,6 +6086,9 @@ MemTxAttrs kvm_arch_post_run(CPUState *cpu, struct kvm_run *run)
     cpu_set_apic_base(x86_cpu->apic_state, run->apic_base);
     if (!kvm_irqchip_in_kernel()) {
         bql_unlock();
+    }
+    if (x86_cpu->kvm_ferr_poll) {
+        kvm_ferr_poll(x86_cpu);
     }
     return cpu_get_mem_attrs(env);
 }

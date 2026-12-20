@@ -111,8 +111,16 @@ static void rr_wait_io_event(void)
     CPUState *cpu;
 
     while (all_cpu_threads_idle()) {
+        int64_t t0 = get_clock();
+        int n = 0;
+
         rr_stop_kick_timer();
         qemu_cond_wait_bql(first_cpu->halt_cond);
+        CPU_FOREACH(cpu) {
+            n++;
+        }
+        /* one thread for all: every vCPU was idle meanwhile */
+        cpus_account_idle((get_clock() - t0) * n);
     }
 
     rr_start_kick_timer();

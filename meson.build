@@ -82,7 +82,8 @@ python = import('python').find_installation()
 
 cc = meson.get_compiler('c')
 all_languages = ['c']
-enable_cpp = host_os == 'windows' or get_option('plugins')
+enable_cpp = host_os == 'windows' or get_option('plugins') or \
+             not get_option('imgui').disabled()
 if enable_cpp and add_languages('cpp', required: false, native: false)
   all_languages += ['cpp']
   cxx = meson.get_compiler('cpp')
@@ -1281,7 +1282,12 @@ endif
 
 slirp = not_found
 if not get_option('slirp').auto() or have_system
-  slirp = dependency('slirp', required: get_option('slirp'),
+  # This fork wants -netdev user in every system emulator, so libslirp is
+  # required there unless -Dslirp=disabled says otherwise; a host without
+  # it gets subprojects/slirp.wrap built instead of silently losing it.
+  slirp = dependency('slirp',
+                     required: get_option('slirp').enabled() or
+                               (have_system and get_option('slirp').allowed()),
                      method: 'pkg-config')
   # slirp < 4.7 is incompatible with CFI support in QEMU.  This is because
   # it passes function pointers within libslirp as callbacks for timers.
@@ -1786,6 +1792,39 @@ if (have_system or have_tools) and (virgl.found() or opengl.found())
   gbm = dependency('gbm', method: 'pkg-config', required: false)
 endif
 have_vhost_user_gpu = have_vhost_user_gpu and virgl.found() and opengl.found() and gbm.found()
+
+# Dear ImGui frontend (-display imgui): SDL2 for the window and input,
+# epoxy for OpenGL, and a C++ compiler for ImGui itself.  ImGui comes in
+# as a wrap subproject (subprojects/imgui.wrap); nothing is vendored.
+imgui = not_found
+if not get_option('imgui').disabled() and have_system
+  imgui_reasons = []
+  if not sdl.found()
+    imgui_reasons += 'SDL'
+  endif
+  # desktop GL through epoxy only; ImGui never touches EGL, which QEMU's
+  # 'opengl' dependency insists on and macOS doesn't have
+  if not epoxy.found()
+    imgui_reasons += 'OpenGL (epoxy)'
+  endif
+  if 'cpp' not in all_languages
+    imgui_reasons += 'a C++ compiler'
+  endif
+  if imgui_reasons.length() == 0
+    imgui = dependency('imgui', required: get_option('imgui'),
+                       fallback: ['imgui', 'imgui_dep'],
+                       default_options: ['default_library=static'])
+  elif get_option('imgui').enabled()
+    error('-display imgui needs ' + ', '.join(imgui_reasons))
+  endif
+  if imgui.found() and host_os == 'windows'
+    # The emulator is C++ now.  Git for Windows (and other programs) put
+    # their own libstdc++-6.dll on PATH, and the loader would take that
+    # one and fail on a missing entry point, so link ours in statically.
+    imgui = declare_dependency(dependencies: imgui,
+                               link_args: ['-static-libstdc++'])
+  endif
+endif
 
 libcbor = not_found
 if not get_option('libcbor').auto() or have_system
@@ -2488,6 +2527,7 @@ config_host_data.set('CONFIG_RDMA', rdma.found())
 config_host_data.set('CONFIG_RELOCATABLE', get_option('relocatable'))
 config_host_data.set('CONFIG_SAFESTACK', get_option('safe_stack'))
 config_host_data.set('CONFIG_SDL', sdl.found())
+config_host_data.set('CONFIG_IMGUI', imgui.found())
 config_host_data.set('CONFIG_SDL_IMAGE', sdl_image.found())
 config_host_data.set('CONFIG_SECCOMP', seccomp.found())
 if seccomp.found()
@@ -4124,6 +4164,13 @@ libsystem = static_library('system',
                            c_args: ['-DCONFIG_SOFTMMU',
                                     '-DCOMPILING_SYSTEM_VS_USER'],
                            dependencies: system_ss.all_dependencies(),
+                           # no -I. -I..: on a case-insensitive filesystem
+                           # (macOS) C++'s <version> would find VERSION.
+                           # That also drops the generated-header dirs, which
+                           # bare #include "qapi-types-char.h" etc. rely on.
+                           implicit_include_directories: false,
+                           include_directories: include_directories(
+                             'qapi', 'trace', 'ui', 'ui/shader'),
                            build_by_default: false)
 
 # Note that this library is never used directly (only through extract_objects)
@@ -4918,6 +4965,7 @@ endif
 summary_info += {'D-Bus display':     dbus_display}
 summary_info += {'SDL support':       sdl}
 summary_info += {'SDL image support': sdl_image}
+summary_info += {'Dear ImGui UI':     imgui}
 summary_info += {'GTK support':       gtk}
 summary_info += {'pixman':            pixman}
 summary_info += {'VTE support':       vte}

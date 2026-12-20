@@ -44,6 +44,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
+#include "qemu/log.h"
 #include "hw/pci/pci_device.h"
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
@@ -55,7 +56,11 @@
 #include "system/reset.h"
 #include "qemu/bitops.h"
 #include "qemu/module.h"
+#include "qemu/main-loop.h"
+#include "qemu/timer.h"
+#include "hw/core/cpu.h"
 #include "qapi/error.h"
+#include "trace.h"
 
 /* QEMU sends frames smaller than 60 bytes to ethernet nics.
  * Such frames are rejected by real nics and their emulations.
@@ -74,7 +79,22 @@
 #ifdef DEBUG_EEPRO100
 #define logout(fmt, ...) fprintf(stderr, "EE100\t%-24s" fmt, __func__, ## __VA_ARGS__)
 #else
-#define logout(fmt, ...) ((void)0)
+/* the debug lines as one trace event, formatted only while it is on */
+static void G_GNUC_PRINTF(2, 3) eepro100_logout(const char *func,
+                                                const char *fmt, ...)
+{
+    va_list ap;
+    g_autofree char *msg = NULL;
+
+    va_start(ap, fmt);
+    msg = g_strdup_vprintf(fmt, ap);
+    va_end(ap);
+    trace_eepro100_log(func, g_strchomp(msg));
+}
+
+#define logout(fmt, ...)                                        \
+    (trace_event_get_state_backends(TRACE_EEPRO100_LOG) ?       \
+     eepro100_logout(__func__, fmt, ## __VA_ARGS__) : (void)0)
 #endif
 
 /* Set flags to 0 to disable debug output. */
@@ -86,7 +106,7 @@
 
 #define TRACE(flag, command) ((flag) ? (command) : (void)0)
 
-#define missing(text) fprintf(stderr, "eepro100: feature is missing in this emulation: " text "\n")
+#define missing(text) qemu_log_mask(LOG_UNIMP, "eepro100: feature is missing in this emulation: " text "\n")
 
 #define MAX_ETH_FRAME_SIZE 1514
 
@@ -118,6 +138,7 @@
 #define  CU_NOP         0x0000  /* No operation. */
 #define  CU_START       0x0010  /* CU start. */
 #define  CU_RESUME      0x0020  /* CU resume. */
+#define  CU_HPQ_START   0x0030  /* CU high priority queue start (82559+). */
 #define  CU_STATSADDR   0x0040  /* Load dump counters address. */
 #define  CU_SHOWSTATS   0x0050  /* Dump statistical counters. */
 #define  CU_CMD_BASE    0x0060  /* Load CU base address. */
@@ -281,6 +302,42 @@ typedef struct {
     /* Quasi static device properties (no need to save them). */
     uint16_t stats_size;
     bool has_extended_tcb_support;
+
+    /*
+     * Dynamic TBD mode (82558+, configure byte 7 bit 7): the driver may
+     * issue the CU command before it fills the TBD array. A TBD whose
+     * buffer address is 0 is "not ready yet": the CU stays active on that
+     * TxCB and re-reads it. Compaq's N100NT.SYS works this way. We park
+     * the walk and retry it on the next register access, and from vCPU
+     * work queued with async_run_on_cpu (runs between TBs, so the guest
+     * keeps executing and no lock is fought over; NT's HAL changes IRQL
+     * through the local APIC, so main-loop polling starved the driver),
+     * with a 1 ms timer as a backstop.
+     */
+    bool cu_parked;
+    bool cu_in_hpq;             /* walking the high priority queue */
+    bool cu_work_queued;
+    bool cu_in_work;
+    QEMUBH *cu_bh;
+    QEMUTimer *cu_timer;
+    /*
+     * x-rx-flow: hold received frames in the net layer while the RU is not
+     * ready, instead of dropping them with an RNR. Under TCG a burst from
+     * the host (IP fragments) outruns the guest's RFD refills.
+     */
+    bool rx_flow;
+    /* x-ssvid/x-ssid: PCI subsystem IDs (the real chip loads them from its
+     * serial EEPROM; a board vendor's ID, e.g. Compaq 0E11:B0C6 NC3161) */
+    uint32_t ssvid;
+    uint32_t ssid;
+    /*
+     * x-eeprom-words: board-specific serial EEPROM words, each entry
+     * (word index << 16) | value, applied over the defaults (MAC, ID, PHY)
+     * before the checksum word is computed. A board's own data goes here,
+     * e.g. MSN TV 2's hardware-entropy words 16-21.
+     */
+    uint32_t eeprom_words_len;
+    uint32_t *eeprom_words;
 } EEPRO100State;
 
 /* Word indices in EEPROM. */
@@ -360,7 +417,6 @@ static void e100_write_reg4(EEPRO100State *s, E100RegisterOffset addr,
     stl_le_p(&s->mem[addr], val);
 }
 
-#if defined(DEBUG_EEPRO100)
 static const char *nic_dump(const uint8_t * buf, unsigned size)
 {
     static char dump[3 * 16 + 1];
@@ -373,7 +429,6 @@ static const char *nic_dump(const uint8_t * buf, unsigned size)
     }
     return dump;
 }
-#endif                          /* DEBUG_EEPRO100 */
 
 enum scb_stat_ack {
     stat_ack_not_ours = 0x00,
@@ -476,6 +531,29 @@ static void eepro100_fcp_interrupt(EEPRO100State * s)
 }
 #endif
 
+/*
+ * Size of the statistical counters dump, from configuration byte 6:
+ * bit 5 set alone gives the 82557 compatible 16 counters, bit 5 clear the
+ * 82558 19 counters, and bits 5 and 2 set the 82559 TCO counters (80
+ * bytes); bit 2 alone is reserved.  The dump completion word follows the
+ * block and drivers poll for it there, so this follows every Configure.
+ */
+static void eepro100_update_stats_size(EEPRO100State *s)
+{
+    E100PCIDeviceInfo *info = eepro100_get_class(s);
+    uint8_t byte6 = s->configuration[6];
+
+    if (!(byte6 & BIT(5)) && info->stats_size >= 76) {
+        s->stats_size = 76;
+    } else if ((byte6 & BIT(5)) && (byte6 & BIT(2)) &&
+               info->stats_size >= 80) {
+        s->stats_size = 80;
+    } else {
+        s->stats_size = 64;
+    }
+    assert(s->stats_size <= sizeof(s->statistics));
+}
+
 static void e100_pci_reset(EEPRO100State *s, Error **errp)
 {
     E100PCIDeviceInfo *info = eepro100_get_class(s);
@@ -498,7 +576,6 @@ static void e100_pci_reset(EEPRO100State *s, Error **errp)
     /* Maximum Latency */
     pci_set_byte(pci_conf + PCI_MAX_LAT, 0x18);
 
-    s->stats_size = info->stats_size;
     s->has_extended_tcb_support = info->has_extended_tcb_support;
 
     switch (device) {
@@ -526,27 +603,16 @@ static void e100_pci_reset(EEPRO100State *s, Error **errp)
     /* Standard statistical counters. */
     s->configuration[6] |= BIT(5);
 
-    if (s->stats_size == 80) {
-        /* TODO: check TCO Statistical Counters bit. Documentation not clear. */
-        if (s->configuration[6] & BIT(2)) {
-            /* TCO statistical counters. */
-            assert(s->configuration[6] & BIT(5));
-        } else {
-            if (s->configuration[6] & BIT(5)) {
-                /* No extended statistical counters, i82557 compatible. */
-                s->stats_size = 64;
-            } else {
-                /* i82558 compatible. */
-                s->stats_size = 76;
-            }
-        }
-    } else {
-        if (s->configuration[6] & BIT(5)) {
-            /* No extended statistical counters. */
-            s->stats_size = 64;
-        }
+    if (device == i82801) {
+        /*
+         * The ICH integrated LAN comes up with the TCO counters on: Intel's
+         * E100CE5 (MSN TV 2) dumps and resets the counters before its first
+         * Configure and polls for completion at offset 80.
+         */
+        s->configuration[6] |= BIT(2);
     }
-    assert(s->stats_size > 0 && s->stats_size <= sizeof(s->statistics));
+
+    eepro100_update_stats_size(s);
 
     if (info->power_management) {
         /* Power Management Capabilities */
@@ -594,6 +660,13 @@ static void nic_selective_reset(EEPRO100State * s)
     if (s->device == i82557B || s->device == i82557C)
         eeprom_contents[5] = 0x0100;
     eeprom_contents[EEPROM_PHY_ID] = 1;
+    for (i = 0; i < s->eeprom_words_len; i++) {
+        unsigned index = s->eeprom_words[i] >> 16;
+
+        if (index < EEPROM_SIZE - 1) {
+            eeprom_contents[index] = s->eeprom_words[i];
+        }
+    }
     uint16_t sum = 0;
     for (i = 0; i < EEPROM_SIZE - 1; i++) {
         sum += eeprom_contents[i];
@@ -612,12 +685,16 @@ static void nic_reset(void *opaque)
 {
     EEPRO100State *s = opaque;
     TRACE(OTHER, logout("%p\n", s));
+    if (s->cu_timer) {
+        timer_del(s->cu_timer);
+        qemu_bh_cancel(s->cu_bh);
+    }
+    s->cu_parked = false;
     /* TODO: Clearing of hash register for selective reset, too? */
     memset(&s->mult[0], 0, sizeof(s->mult));
     nic_selective_reset(s);
 }
 
-#if defined(DEBUG_EEPRO100)
 static const char * const e100_reg[PCI_IO_SIZE / 4] = {
     "Command/Status",
     "General Pointer",
@@ -644,7 +721,6 @@ static char *regname(uint32_t addr)
     }
     return buf;
 }
-#endif                          /* DEBUG_EEPRO100 */
 
 /*****************************************************************************
  *
@@ -735,7 +811,7 @@ static void read_cb(EEPRO100State *s)
     s->tx.tcb_bytes = le16_to_cpu(s->tx.tcb_bytes);
 }
 
-static void tx_command(EEPRO100State *s)
+static bool tx_command(EEPRO100State *s)
 {
     const MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
     uint32_t tbd_array = s->tx.tbd_array_addr;
@@ -745,8 +821,8 @@ static void tx_command(EEPRO100State *s)
     uint16_t size = 0;
     uint32_t tbd_address = s->cb_address + 0x10;
     TRACE(RXTX, logout
-        ("transmit, TBD array address 0x%08x, TCB byte count 0x%04x, TBD count %u\n",
-         tbd_array, tcb_bytes, s->tx.tbd_count));
+        ("transmit @0x%08x cmd 0x%04x, TBD array address 0x%08x, TCB byte count 0x%04x, TBD count %u\n",
+         s->cb_address, s->tx.command, tbd_array, tcb_bytes, s->tx.tbd_count));
 
     if (tcb_bytes > 2600) {
         logout("TCB byte count too large, using 2600\n");
@@ -757,29 +833,47 @@ static void tx_command(EEPRO100State *s)
             ("illegal values of TBD array address and TCB byte count!\n");
     }
     assert(tcb_bytes <= sizeof(buf));
-    while (size < tcb_bytes) {
+    /* The SF bit, not the TBD array address, selects the mode (8255x SDM).
+     * A TBD array address of 0xffffffff in flexible mode only means "no
+     * external TBD array": with an extended TCB (82558+, configure byte 6
+     * bit 4 clear) the TBDs live in the TCB at offset 0x10. N100NT sends
+     * every frame that way, which the old test sent as a 0-byte frame. */
+    bool sf = (s->tx.command & COMMAND_SF) != 0;
+    bool ext_tcb = s->has_extended_tcb_support &&
+                   !(s->configuration[6] & BIT(4));
+    bool ext = sf && ext_tcb;
+    if (!sf || tcb_bytes) {
+        /* Simplified mode, or flexible mode with data in the TCB. Either
+         * way an extended TCB is 8 dwords long and the data follows it
+         * (in flexible mode the two inline TBDs take that space; E100CE5
+         * sends simplified mode frames from an extended TCB). */
+        uint32_t data_address = tbd_address + (ext_tcb ? 0x10 : 0);
         TRACE(RXTX, logout
-            ("TBD (simplified mode): buffer address 0x%08x, size 0x%04x\n",
-             tbd_address, tcb_bytes));
-        pci_dma_read(&s->dev, tbd_address, &buf[size], tcb_bytes);
-        size += tcb_bytes;
+            ("TBD (TCB data): buffer address 0x%08x, size 0x%04x\n",
+             data_address, tcb_bytes));
+        pci_dma_read(&s->dev, data_address, &buf[0], tcb_bytes);
+        size = tcb_bytes;
     }
-    if (tbd_array == 0xffffffff) {
-        /* Simplified mode. Was already handled by code above. */
-    } else {
+    if (sf) {
         /* Flexible mode. */
         uint8_t tbd_count = 0;
         uint32_t tx_buffer_address;
         uint16_t tx_buffer_size;
-        uint16_t tx_buffer_el;
+        bool el = false;
 
-        if (s->has_extended_tcb_support && !(s->configuration[6] & BIT(4))) {
+        bool dynamic = (s->configuration[7] & BIT(7)) != 0;
+
+        if (ext) {
             /* Extended Flexible TCB. */
-            for (; tbd_count < 2; tbd_count++) {
+            for (; tbd_count < 2 && tbd_count < s->tx.tbd_count; tbd_count++) {
                 ldl_le_pci_dma(&s->dev, tbd_address, &tx_buffer_address, attrs);
+                if (dynamic && tx_buffer_address == 0) {
+                    return false;       /* TBD not written yet */
+                }
                 lduw_le_pci_dma(&s->dev, tbd_address + 4, &tx_buffer_size, attrs);
-                lduw_le_pci_dma(&s->dev, tbd_address + 6, &tx_buffer_el, attrs);
                 tbd_address += 8;
+                el = (tx_buffer_size & 0x8000) != 0;
+                tx_buffer_size &= 0x3fff;
                 TRACE(RXTX, logout
                     ("TBD (extended flexible mode): buffer address 0x%08x, size 0x%04x\n",
                      tx_buffer_address, tx_buffer_size));
@@ -787,17 +881,27 @@ static void tx_command(EEPRO100State *s)
                 pci_dma_read(&s->dev, tx_buffer_address,
                              &buf[size], tx_buffer_size);
                 size += tx_buffer_size;
-                if (tx_buffer_el & 1) {
+                if (el) {
+                    tbd_count++;
                     break;
                 }
             }
         }
         tbd_address = tbd_array;
-        for (; tbd_count < s->tx.tbd_count; tbd_count++) {
+        for (; !el && tbd_array != 0xffffffff && tbd_count < s->tx.tbd_count;
+             tbd_count++) {
             ldl_le_pci_dma(&s->dev, tbd_address, &tx_buffer_address, attrs);
+            if (dynamic && tx_buffer_address == 0) {
+                /* Not written yet: the driver writes the address last. */
+                return false;
+            }
             lduw_le_pci_dma(&s->dev, tbd_address + 4, &tx_buffer_size, attrs);
-            lduw_le_pci_dma(&s->dev, tbd_address + 6, &tx_buffer_el, attrs);
             tbd_address += 8;
+            /* Size is bits 13:0, EL is bit 15 (N100NT ends its TBD arrays
+             * with {ffffffffh, 8000h} and a TBD count of FFh). Bits 14 and
+             * 16 hold whatever the driver left there. */
+            bool tbd_el = (tx_buffer_size & 0x8000) != 0;
+            tx_buffer_size &= 0x3fff;
             TRACE(RXTX, logout
                 ("TBD (flexible mode): buffer address 0x%08x, size 0x%04x\n",
                  tx_buffer_address, tx_buffer_size));
@@ -805,7 +909,7 @@ static void tx_command(EEPRO100State *s)
             pci_dma_read(&s->dev, tx_buffer_address,
                          &buf[size], tx_buffer_size);
             size += tx_buffer_size;
-            if (tx_buffer_el & 1) {
+            if (tbd_el) {
                 break;
             }
         }
@@ -813,6 +917,7 @@ static void tx_command(EEPRO100State *s)
     TRACE(RXTX, logout("%p sending frame, len=%d,%s\n", s, size, nic_dump(buf, size)));
     qemu_send_packet(qemu_get_queue(s->nic), buf, size);
     s->statistics.tx_good_frames++;
+    return true;
     /* Transmit with bad status would raise an CX/TNO interrupt.
      * (82557 only). Emulation never has bad status. */
 #if 0
@@ -836,6 +941,8 @@ static void set_multicast_list(EEPRO100State *s)
         s->mult[mcast_idx >> 3] |= (1 << (mcast_idx & 7));
     }
 }
+
+static void eepro100_cu_schedule(EEPRO100State *s);
 
 static void action_command(EEPRO100State *s)
 {
@@ -889,6 +996,7 @@ static void action_command(EEPRO100State *s)
             if (s->configuration[20] & BIT(6)) {
                 TRACE(OTHER, logout("Multiple IA bit\n"));
             }
+            eepro100_update_stats_size(s);
             break;
         case CmdMulticastList:
             set_multicast_list(s);
@@ -899,7 +1007,18 @@ static void action_command(EEPRO100State *s)
                 ok_status = 0;
                 break;
             }
-            tx_command(s);
+            if (!tx_command(s)) {
+                if (s->cu_in_hpq) {
+                    qemu_log_mask(LOG_UNIMP, "eepro100: dynamic TBD on the "
+                                  "high priority queue\n");
+                    return;
+                }
+                /* Dynamic TBD not ready: stay active on this TxCB. */
+                s->cu_offset = s->cb_address - s->cu_base;
+                s->cu_parked = true;
+                eepro100_cu_schedule(s);
+                return;
+            }
             break;
         case CmdTDR:
             TRACE(OTHER, logout("load microcode\n"));
@@ -942,10 +1061,91 @@ static void action_command(EEPRO100State *s)
     /* List is empty. Now CU is idle or suspended. */
 }
 
+static void eepro100_cu_retry(EEPRO100State *s)
+{
+    if (!s->cu_parked) {
+        return;
+    }
+    s->cu_parked = false;
+    if (get_cu_state(s) == cu_active) {
+        action_command(s);
+    }
+}
+
+static void eepro100_cu_work(CPUState *cpu, run_on_cpu_data data)
+{
+    EEPRO100State *s = data.host_ptr;
+
+    s->cu_work_queued = false;
+    s->cu_in_work = true;
+    eepro100_cu_retry(s);       /* may re-park; see eepro100_cu_schedule */
+    s->cu_in_work = false;
+}
+
+static void eepro100_cu_queue(EEPRO100State *s)
+{
+    if (!s->cu_work_queued && s->cu_parked && first_cpu) {
+        s->cu_work_queued = true;
+        async_run_on_cpu(first_cpu, eepro100_cu_work, RUN_ON_CPU_HOST_PTR(s));
+    }
+}
+
+static void eepro100_cu_bh(void *opaque)
+{
+    eepro100_cu_queue(opaque);
+}
+
+static void eepro100_cu_schedule(EEPRO100State *s)
+{
+    if (s->cu_in_work) {
+        /*
+         * Re-queueing from inside the work item would be drained in the
+         * same pass and never let the guest run: hop through the main
+         * loop so the vCPU executes some guest code first.
+         */
+        qemu_bh_schedule(s->cu_bh);
+    } else {
+        eepro100_cu_queue(s);
+    }
+    timer_mod(s->cu_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
+}
+
+static void eepro100_cu_timer(void *opaque)
+{
+    eepro100_cu_retry(opaque);
+}
+
+/*
+ * CU HPQ Start: the 82559 has a second, high priority command block list
+ * (SCB status CUS 11 is "HQP active"), started at the General Pointer.
+ * The open SDM leaves the command out; Intel's E100CE5 uses it at init
+ * for a CB with S and I set and waits for its C bit.  The CU here runs a
+ * list to its end (or suspension) in one go, so the HPQ walk is done in
+ * place and the low priority queue's position and state put back after.
+ * HPQ resume is not modelled.
+ */
+static void eepro100_cu_hpq_start(EEPRO100State *s)
+{
+    cu_state_t lpq_state = get_cu_state(s);
+    uint32_t lpq_offset = s->cu_offset;
+    bool lpq_parked = s->cu_parked;
+
+    set_cu_state(s, cu_hqp_active);
+    s->cu_offset = e100_read_reg4(s, SCBPointer);
+    s->cu_parked = false;
+    s->cu_in_hpq = true;
+    action_command(s);
+    s->cu_in_hpq = false;
+    s->cu_offset = lpq_offset;
+    s->cu_parked = lpq_parked;
+    set_cu_state(s, lpq_state);
+}
+
 static void eepro100_cu_command(EEPRO100State * s, uint8_t val)
 {
     const MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
     cu_state_t cu_state;
+
     switch (val) {
     case CU_NOP:
         /* No operation. */
@@ -959,9 +1159,22 @@ static void eepro100_cu_command(EEPRO100State * s, uint8_t val)
         }
         set_cu_state(s, cu_active);
         s->cu_offset = e100_read_reg4(s, SCBPointer);
+        s->cu_parked = false;
         action_command(s);
         break;
+    case CU_HPQ_START:
+        eepro100_cu_hpq_start(s);
+        break;
+    case CU_SRESUME:
+        /* CU static resume (82558+): resume at the suspended CB's link
+         * without re-checking its S bit, which N100NT leaves set. This
+         * model already advanced cu_offset past it, so it is a resume. */
     case CU_RESUME:
+        if (s->cu_parked) {
+            /* Active on a dynamic-TBD TxCB: just look at it again. */
+            eepro100_cu_retry(s);
+            break;
+        }
         if (get_cu_state(s) != cu_suspended) {
             logout("bad CU resume from CU state %u\n", get_cu_state(s));
             /* Workaround for bad Linux eepro100 driver which resumes
@@ -1008,12 +1221,9 @@ static void eepro100_cu_command(EEPRO100State * s, uint8_t val)
         stl_le_pci_dma(&s->dev, s->statsaddr + s->stats_size, 0xa007, attrs);
         memset(&s->statistics, 0, sizeof(s->statistics));
         break;
-    case CU_SRESUME:
-        /* CU static resume. */
-        missing("CU static resume");
-        break;
     default:
-        missing("Undefined CU command");
+        qemu_log_mask(LOG_UNIMP, "eepro100: undefined CU command 0x%02x\n",
+                      val);
     }
 }
 
@@ -1046,6 +1256,7 @@ static void eepro100_ru_command(EEPRO100State * s, uint8_t val)
 #endif
         }
         set_ru_state(s, ru_ready);
+        qemu_flush_queued_packets(qemu_get_queue(s->nic));
         break;
     case RU_ABORT:
         /* RU abort. */
@@ -1120,7 +1331,6 @@ static void eepro100_write_eeprom(eeprom_t * eeprom, uint8_t val)
  *
  ****************************************************************************/
 
-#if defined(DEBUG_EEPRO100)
 static const char * const mdi_op_name[] = {
     "opcode 0",
     "write",
@@ -1149,19 +1359,17 @@ static const char *reg2name(uint8_t reg)
     }
     return p;
 }
-#endif                          /* DEBUG_EEPRO100 */
 
 static uint32_t eepro100_read_mdi(EEPRO100State * s)
 {
     uint32_t val = e100_read_reg4(s, SCBCtrlMDI);
 
-#ifdef DEBUG_EEPRO100
     uint8_t raiseint = (val & BIT(29)) >> 29;
     uint8_t opcode = (val & BITS(27, 26)) >> 26;
     uint8_t phy = (val & BITS(25, 21)) >> 21;
     uint8_t reg = (val & BITS(20, 16)) >> 16;
     uint16_t data = (val & BITS(15, 0));
-#endif
+
     /* Emulation takes no time to finish MDI transaction. */
     val |= BIT(28);
     TRACE(MDI, logout("val=0x%08x (int=%u, %s, phy=%u, %s, data=0x%04x\n",
@@ -1254,9 +1462,12 @@ static void eepro100_write_mdi(EEPRO100State *s)
             }
             data = s->mdimem[reg];
         }
-        /* Emulation takes no time to finish MDI transaction.
-         * Set MDI bit in SCB status register. */
-        s->mem[SCBAck] |= 0x08;
+        /* Emulation takes no time to finish MDI transaction: set Ready.
+         * The MDI bit in the SCB stat/ack byte is only set when the cycle
+         * asked for an interrupt (IE, bit 29). Setting it unconditionally
+         * left it pending forever under drivers that poll the PHY without
+         * IE and ack only F2h (N100NT): every later interrupt re-raised the
+         * level-triggered line with no claimable cause - an ISR storm. */
         val |= BIT(28);
         if (raiseint) {
             eepro100_mdi_interrupt(s);
@@ -1456,6 +1667,13 @@ static void eepro100_write1(EEPRO100State * s, uint32_t addr, uint8_t val)
     case SCBIntmask:
         TRACE(OTHER, logout("addr=%s val=0x%02x\n", regname(addr), val));
         if (val & BIT(1)) {
+            /*
+             * SI is a trigger, not a latch: it reads back 0 once the
+             * interrupt is raised. Drivers that claim an interrupt only
+             * when the whole command/mask byte reads 0 (Compaq's N100
+             * interrupt self-test) see a stuck SI as someone else's.
+             */
+            s->mem[SCBIntmask] &= ~BIT(1);
             eepro100_swi_interrupt(s);
         }
         eepro100_interrupt(s, 0);
@@ -1580,6 +1798,7 @@ static uint64_t eepro100_read(void *opaque, hwaddr addr,
 {
     EEPRO100State *s = opaque;
 
+    eepro100_cu_retry(s);
     switch (size) {
     case 1: return eepro100_read1(s, addr);
     case 2: return eepro100_read2(s, addr);
@@ -1593,6 +1812,7 @@ static void eepro100_write(void *opaque, hwaddr addr,
 {
     EEPRO100State *s = opaque;
 
+    eepro100_cu_retry(s);
     switch (size) {
     case 1:
         eepro100_write1(s, addr, data);
@@ -1613,6 +1833,13 @@ static const MemoryRegionOps eepro100_ops = {
     .write = eepro100_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
+
+static bool nic_can_receive(NetClientState *nc)
+{
+    EEPRO100State *s = qemu_get_nic_opaque(nc);
+
+    return !s->rx_flow || get_ru_state(s) == ru_ready;
+}
 
 static ssize_t nic_receive(NetClientState *nc, const uint8_t * buf, size_t size)
 {
@@ -1704,6 +1931,10 @@ static ssize_t nic_receive(NetClientState *nc, const uint8_t * buf, size_t size)
         return size;
     }
 
+    if (get_ru_state(s) != ru_ready && s->rx_flow) {
+        /* Keep the frame queued until the driver restarts the RU. */
+        return 0;
+    }
     if (get_ru_state(s) != ru_ready) {
         /* No resources available. */
         logout("no resources, state=%u\n", get_ru_state(s));
@@ -1827,12 +2058,15 @@ static void pci_nic_uninit(PCIDevice *pci_dev)
     vmstate_unregister(VMSTATE_IF(&pci_dev->qdev), s->vmstate, s);
     g_free(s->vmstate);
     eeprom93xx_free(&pci_dev->qdev, s->eeprom);
+    timer_free(s->cu_timer);
+    qemu_bh_delete(s->cu_bh);
     qemu_del_nic(s->nic);
 }
 
 static NetClientInfo net_eepro100_info = {
     .type = NET_CLIENT_DRIVER_NIC,
     .size = sizeof(NICState),
+    .can_receive = nic_can_receive,
     .receive = nic_receive,
 };
 
@@ -1845,6 +2079,11 @@ static void e100_nic_realize(PCIDevice *pci_dev, Error **errp)
     TRACE(OTHER, logout("\n"));
 
     s->device = info->device;
+
+    if (s->ssvid || s->ssid) {
+        pci_set_word(pci_dev->config + PCI_SUBSYSTEM_VENDOR_ID, s->ssvid);
+        pci_set_word(pci_dev->config + PCI_SUBSYSTEM_ID, s->ssid);
+    }
 
     e100_pci_reset(s, &local_err);
     if (local_err) {
@@ -1871,6 +2110,9 @@ static void e100_nic_realize(PCIDevice *pci_dev, Error **errp)
     qemu_macaddr_default_if_unset(&s->conf.macaddr);
     logout("macaddr: %s\n", nic_dump(&s->conf.macaddr.a[0], 6));
 
+    s->cu_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, eepro100_cu_timer, s);
+    s->cu_bh = qemu_bh_new_guarded(eepro100_cu_bh, s,
+                                   &DEVICE(s)->mem_reentrancy_guard);
     nic_reset(s);
 
     s->nic = qemu_new_nic(&net_eepro100_info, &s->conf,
@@ -2058,6 +2300,11 @@ static E100PCIDeviceInfo *eepro100_get_class(EEPRO100State *s)
 
 static const Property e100_properties[] = {
     DEFINE_NIC_PROPERTIES(EEPRO100State, conf),
+    DEFINE_PROP_BOOL("x-rx-flow", EEPRO100State, rx_flow, false),
+    DEFINE_PROP_UINT32("x-ssvid", EEPRO100State, ssvid, 0),
+    DEFINE_PROP_UINT32("x-ssid", EEPRO100State, ssid, 0),
+    DEFINE_PROP_ARRAY("x-eeprom-words", EEPRO100State, eeprom_words_len,
+                      eeprom_words, qdev_prop_uint32, uint32_t),
 };
 
 static void eepro100_class_init(ObjectClass *klass, const void *data)

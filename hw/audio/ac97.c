@@ -28,6 +28,7 @@
 #include "qom/object.h"
 #include "qemu/error-report.h"
 #include "ac97.h"
+#include "trace.h"
 
 #define SOFT_VOLUME
 #define SR_FIFOE 16             /* rwc */
@@ -192,9 +193,7 @@ static void fetch_bd(AC97LinkState *s, AC97BusMasterRegs *r)
     r->bd.addr = le32_to_cpu(*(uint32_t *) &b[0]) & ~3;
     r->bd.ctl_len = le32_to_cpu(*(uint32_t *) &b[4]);
     r->picb = r->bd.ctl_len & 0xffff;
-    dolog("bd %2d addr=0x%x ctl=0x%06x len=0x%x(%d bytes)",
-          r->civ, r->bd.addr, r->bd.ctl_len >> 16,
-          r->bd.ctl_len & 0xffff, (r->bd.ctl_len & 0xffff) << 1);
+    trace_ac97_fetch_bd(r->civ, r->bd.addr, r->bd.ctl_len);
 }
 
 static void update_sr(AC97LinkState *s, AC97BusMasterRegs *r, uint32_t new_sr)
@@ -315,6 +314,7 @@ static void open_voice(AC97LinkState *s, int index, int freq)
     as.fmt = AUDIO_FORMAT_S16;
     as.big_endian = false;
 
+    trace_ac97_open_voice(index, freq);
     if (freq > 0) {
         s->invalid_freq[index] = 0;
         switch (index) {
@@ -997,6 +997,7 @@ static void transfer_audio(AC97LinkState *s, int index, int elapsed)
 {
     AC97BusMasterRegs *r = &s->bm_regs[index];
     int stop = 0;
+    int empty = 0;
 
     if (s->invalid_freq[index]) {
         error_report("ac97: attempt to use voice %d with invalid frequency %d",
@@ -1015,6 +1016,7 @@ static void transfer_audio(AC97LinkState *s, int index, int elapsed)
         return;
     }
 
+    trace_ac97_transfer(index, elapsed, r->civ, r->lvi, r->picb);
     while ((elapsed >> 1) && !stop) {
         int temp;
 
@@ -1031,11 +1033,26 @@ static void transfer_audio(AC97LinkState *s, int index, int elapsed)
                 s->bup_flag = 0;
                 break;
             }
+            /*
+             * An empty buffer completes at once, with its interrupt if it
+             * asks for one, and the walk goes on to the next. MSN TV 2's
+             * CE driver keeps LVI at the end of the list and zeroes the
+             * length of each buffer it has played until it refills it, so
+             * after any underrun the engine runs over empty buffers; doing
+             * one per callback played at a third of the rate and the
+             * queued sound fell further and further behind.
+             */
+            if (r->bd.ctl_len & BD_IOC) {
+                update_sr(s, r, r->sr | SR_BCIS);
+            }
             r->sr &= ~SR_CELV;
             r->civ = r->piv;
             r->piv = (r->piv + 1) % 32;
             fetch_bd(s, r);
-            return;
+            if (++empty == 32) {
+                break;
+            }
+            continue;
         }
 
         switch (index) {
@@ -1178,6 +1195,7 @@ static uint64_t nam_read(void *opaque, hwaddr addr, unsigned size)
 static void nam_write(void *opaque, hwaddr addr, uint64_t val,
                       unsigned size)
 {
+    trace_ac97_nam_write(addr, size, val);
     if ((addr / size) > 256) {
         return;
     }

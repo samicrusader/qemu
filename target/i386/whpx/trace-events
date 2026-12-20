@@ -1,1 +1,4 @@
 whpx_unsupported_msr_access(uint32_t msr, int is_write) "WHPX: Unsupported MSR access (0x%x), IsWrite=%i"
+whpx_inject_interrupt(int cpu, int vector) "cpu %d vector %d"
+whpx_inject_exception(int cpu, int vector, uint32_t error, uint64_t param, int dropped) "cpu %d vector %d error 0x%x param 0x%"PRIx64" dropped %d"
+whpx_emulated_fault(int cpu, uint64_t rip, int vector, uint32_t error, int pending) "cpu %d rip 0x%"PRIx64" vector %d error 0x%x interruption pending %d"

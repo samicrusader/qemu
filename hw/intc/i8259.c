@@ -148,6 +148,19 @@ static void pic_set_irq(void *opaque, int irq, int level)
             s->last_irr |= mask;
         } else {
             s->last_irr &= ~mask;
+            /*
+             * x-edge-drop: the 8259A needs IR held high until the first INTA;
+             * a request that goes away first is not delivered (the real chip
+             * answers a spurious IR7). Without this QEMU keeps the latched
+             * request and delivers it later - the Compaq AP500 ROM reads 8042
+             * RAM (cmd 30h) under CLI, the response byte raises IRQ1, the ROM
+             * polls it away, and at POPF INT 9 re-reads port 60h and queues it
+             * as a keystroke ("8"), which cancels NTLDR's countdown (TULSA 229).
+             * Off by default: devices that pulse an edge line rely on the latch.
+             */
+            if (s->edge_drop && !(s->isr & mask)) {
+                s->irr &= ~mask;
+            }
         }
     }
     pic_update_irq(s);
@@ -357,6 +370,7 @@ static void elcr_ioport_write(void *opaque, hwaddr addr,
                               uint64_t val, unsigned size)
 {
     PICCommonState *s = opaque;
+    trace_pic_elcr_write(s->master, val);
     s->elcr = val & s->elcr_mask;
 }
 
@@ -380,6 +394,18 @@ static const MemoryRegionOps pic_elcr_ioport_ops = {
     .read = elcr_ioport_read,
     .write = elcr_ioport_write,
     .impl = {
+        .min_access_size = 1,
+        .max_access_size = 1,
+    },
+    /*
+     * 4D0h and 4D1h are two one-byte regions. A word access at 4D0h must
+     * reach the slave's region for its high byte; with only .impl limited,
+     * the core splits it into two calls on the master (addr 0, then addr 1),
+     * so the slave's byte lands in the master. The Compaq AP500 ROM's PCI IRQ
+     * routing does OUT DX,AX to 4D0h with AX=0800h (IRQ11 level) and so made
+     * IRQ3 level-triggered.
+     */
+    .valid = {
         .min_access_size = 1,
         .max_access_size = 1,
     },

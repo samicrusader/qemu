@@ -1220,6 +1220,10 @@ QemuConsole *qemu_console_lookup_by_device(DeviceState *dev, uint32_t head)
     uint32_t h;
 
     QTAILQ_FOREACH(con, &consoles, next) {
+        /* only graphic consoles carry a "device" link */
+        if (!QEMU_IS_GRAPHIC_CONSOLE(con)) {
+            continue;
+        }
         obj = object_property_get_link(OBJECT(con),
                                        "device", &error_abort);
         if (DEVICE(obj) != dev) {
@@ -1242,6 +1246,17 @@ QemuConsole *qemu_console_lookup_by_device_name(const char *device_id,
     QemuConsole *con;
 
     dev = qdev_find_recursive(sysbus_get_default(), device_id);
+    if (dev == NULL) {
+        /*
+         * Bus-less devices (e.g. display-crop) are not on any bus, but
+         * -device id=... still files them under /machine/peripheral.
+         */
+        g_autofree char *path = g_strdup_printf("/machine/peripheral/%s",
+                                                device_id);
+        Object *obj = object_resolve_path_type(path, TYPE_DEVICE, NULL);
+
+        dev = obj ? DEVICE(obj) : NULL;
+    }
     if (dev == NULL) {
         error_set(errp, ERROR_CLASS_DEVICE_NOT_FOUND,
                   "Device '%s' not found", device_id);
@@ -1396,6 +1411,9 @@ void qemu_display_register(QemuDisplay *ui)
 bool qemu_display_find_default(DisplayOptions *opts)
 {
     static DisplayType prio[] = {
+#if defined(CONFIG_IMGUI)
+        DISPLAY_TYPE_IMGUI,
+#endif
 #if defined(CONFIG_GTK)
         DISPLAY_TYPE_GTK,
 #endif

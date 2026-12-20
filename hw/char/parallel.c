@@ -428,6 +428,56 @@ static uint32_t parallel_ioport_ecp_read(void *opaque, uint32_t addr)
     return ret;
 }
 
+/*
+ * x-ecp on an emulated port: the ECP registers an ECP-capable Super I/O
+ * decodes at base + 400h, enough for drivers that identify the port by
+ * them (Windows 9x's ECP Printer Port driver fails to start without).
+ * ECR (+402h) keeps its mode, nErrIntrEn, dmaEn and serviceIntr bits and
+ * reads the FIFO as always empty; in configuration mode (111) +400h is
+ * cnfgA (10h: 8-bit implementation, nothing pending) and +401h cnfgB (0:
+ * no IRQ/DMA reported, as the PC87307 leaves those to its configuration
+ * registers). The FIFO itself is not modelled: transfers go through the
+ * compatibility-mode registers, which is what the port does in mode 000.
+ */
+#define PARA_ECR_EMPTY  0x01
+#define PARA_ECR_FULL   0x02
+#define PARA_ECR_MODE   0xe0
+#define PARA_ECR_CONFIG 0xe0
+
+static uint32_t parallel_ioport_ecp_read_sw(void *opaque, uint32_t addr)
+{
+    ParallelState *s = opaque;
+    bool config = (s->ecr & PARA_ECR_MODE) == PARA_ECR_CONFIG;
+    uint8_t ret;
+
+    switch (addr & 3) {
+    case 0:
+        ret = config ? 0x10 : 0xff;
+        break;
+    case 1:
+        ret = config ? 0x00 : 0xff;
+        break;
+    case 2:
+        ret = (s->ecr & ~(PARA_ECR_EMPTY | PARA_ECR_FULL)) | PARA_ECR_EMPTY;
+        break;
+    default:
+        ret = 0xff;
+    }
+    trace_parallel_ioport_read("ECP", addr & 7, ret);
+    return ret;
+}
+
+static void parallel_ioport_ecp_write_sw(void *opaque, uint32_t addr,
+                                         uint32_t val)
+{
+    ParallelState *s = opaque;
+
+    trace_parallel_ioport_write("ECP", addr & 7, val);
+    if ((addr & 3) == 2) {
+        s->ecr = val & ~(PARA_ECR_EMPTY | PARA_ECR_FULL);
+    }
+}
+
 static void parallel_reset(void *opaque)
 {
     ParallelState *s = opaque;
@@ -446,6 +496,7 @@ static void parallel_reset(void *opaque)
     s->hw_driver = 0;
     s->epp_timeout = 0;
     s->last_read_offset = ~0U;
+    s->ecr = 0x14;              /* mode 000, nErrIntrEn and serviceIntr */
 }
 
 static const int isa_parallel_io[MAX_PARALLEL_PORTS] = { 0x378, 0x278, 0x3bc };
@@ -473,6 +524,29 @@ static const MemoryRegionPortio isa_parallel_portio_sw_list[] = {
     PORTIO_END_OF_LIST(),
 };
 
+static const MemoryRegionPortio isa_parallel_portio_ecp_list[] = {
+    { 0, 8, 1,
+      .read = parallel_ioport_ecp_read_sw,
+      .write = parallel_ioport_ecp_write_sw },
+    PORTIO_END_OF_LIST(),
+};
+
+static bool parallel_ecp_needed(void *opaque)
+{
+    return ((ISAParallelState *)opaque)->ecp;
+}
+
+static const VMStateDescription vmstate_parallel_isa_ecp = {
+    .name = "parallel_isa/ecp",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = parallel_ecp_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(state.ecr, ISAParallelState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 
 static const VMStateDescription vmstate_parallel_isa = {
     .name = "parallel_isa",
@@ -486,6 +560,10 @@ static const VMStateDescription vmstate_parallel_isa = {
         VMSTATE_INT32(state.irq_pending, ISAParallelState),
         VMSTATE_INT32(state.epp_timeout, ISAParallelState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_parallel_isa_ecp,
+        NULL
     }
 };
 
@@ -537,6 +615,11 @@ static void parallel_isa_realizefn(DeviceState *dev, Error **errp)
                               ? &isa_parallel_portio_hw_list[0]
                               : &isa_parallel_portio_sw_list[0]),
                              s, "parallel");
+    if (isa->ecp && !s->hw_driver) {
+        isa_register_portio_list(isadev, &isa->ecp_portio_list, base + 0x400,
+                                 isa_parallel_portio_ecp_list, s,
+                                 "parallel-ecp");
+    }
 }
 
 static void parallel_isa_build_aml(AcpiDevAmlIf *adev, Aml *scope)
@@ -608,6 +691,7 @@ static const Property parallel_isa_properties[] = {
     DEFINE_PROP_UINT32("iobase", ISAParallelState, iobase,  -1),
     DEFINE_PROP_UINT32("irq",   ISAParallelState, isairq,  7),
     DEFINE_PROP_CHR("chardev",  ISAParallelState, state.chr),
+    DEFINE_PROP_BOOL("x-ecp",   ISAParallelState, ecp, false),
 };
 
 static void parallel_isa_class_initfn(ObjectClass *klass, const void *data)

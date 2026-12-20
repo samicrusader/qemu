@@ -2378,6 +2378,10 @@ struct ArchCPU {
     uint32_t hyperv_ver_id_sn;
 
     bool check_cpuid;
+    /* ap500: poll guest FSW.ES under KVM and raise FERR (IRQ13) when CR0.NE=0 */
+    bool kvm_ferr_poll;
+    int64_t kvm_ferr_last_ns;
+    int kvm_ferr_state;
     bool enforce_cpuid;
     /*
      * Force features to be enabled even if the host doesn't support them.
@@ -2451,6 +2455,14 @@ struct ArchCPU {
      * If true present the old cache topology information
      */
     bool legacy_cache;
+
+    /*
+     * x-cpuid2-eax/ebx/ecx/edx: return CPUID leaf 2 verbatim instead of
+     * encoding it from the cache model (eax 0 = off). For CPUs whose real
+     * descriptors QEMU's table can't express, e.g. a Deschutes Pentium II
+     * (eax 03020101h, edx 0C040843h: 16K+16K L1, 512K L2, TLBs).
+     */
+    uint32_t cpuid2_regs[4];
 
     /*
      * Compatibility bits for old machine types.
@@ -2615,6 +2627,7 @@ int cpu_get_pic_interrupt(CPUX86State *s);
 /* MS-DOS compatibility mode FPU exception support */
 void x86_register_ferr_irq(qemu_irq irq);
 void fpu_check_raise_ferr_irq(CPUX86State *s);
+void fpu_lower_ferr_irq(void);
 void cpu_set_ignne(void);
 void cpu_clear_ignne(void);
 #endif

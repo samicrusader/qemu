@@ -41,6 +41,9 @@
 #include "hw/rtc/mc146818rtc_regs.h"
 #include "migration/vmstate.h"
 #include "qapi/error.h"
+#include "qemu/error-report.h"
+#include "qemu/main-loop.h"
+#include "system/block-backend.h"
 #include "qapi/qapi-events-misc.h"
 #include "qapi/visitor.h"
 #include "trace.h"
@@ -71,10 +74,61 @@ static void rtc_set_cmos(MC146818RtcState *s, const struct tm *tm);
 static inline int rtc_from_bcd(MC146818RtcState *s, int a);
 static uint64_t get_next_alarm(MC146818RtcState *s);
 
+/*
+ * Seconds since 1970 -> broken-down UTC for any year, including before 1970.
+ * The host gmtime_r cannot be used: on Windows it fails for negative times
+ * and QEMU's wrapper then returns a zeroed tm (1900-01-00 00:00:00), which
+ * freezes the clock - e.g. after Compaq Diagnostics' CMOS RAM test leaves an
+ * out-of-range date in the time registers. A real MC146818 keeps counting.
+ */
+static void rtc_gmtime(int64_t t, struct tm *tm)
+{
+    int64_t days = t / 86400, rem = t % 86400;
+    int64_t z, era, doe, yoe, y, doy, mp, d, m;
+
+    if (rem < 0) {
+        rem += 86400;
+        days--;
+    }
+    memset(tm, 0, sizeof(*tm));
+    tm->tm_hour = rem / 3600;
+    tm->tm_min = (rem / 60) % 60;
+    tm->tm_sec = rem % 60;
+    tm->tm_wday = (int)(((days % 7) + 11) % 7);   /* 1970-01-01 = Thursday */
+
+    /* civil_from_days (H. Hinnant) */
+    z = days + 719468;
+    era = (z >= 0 ? z : z - 146096) / 146097;
+    doe = z - era * 146097;
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    y = yoe + era * 400;
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp = (5 * doy + 2) / 153;
+    d = doy - (153 * mp + 2) / 5 + 1;
+    m = mp < 10 ? mp + 3 : mp - 9;
+    y += (m <= 2);
+    tm->tm_mday = d;
+    tm->tm_mon = m - 1;
+    tm->tm_year = y - 1900;
+}
+
+/* divider/oscillator lets time advance (DV2-DV0; DV0 is a bank select) */
+static inline bool rtc_osc_on(MC146818RtcState *s)
+{
+    if (s->ds_banks) {
+        return (s->cmos_data[RTC_REG_A] & 0x60) <= 0x20;
+    }
+    return (s->cmos_data[RTC_REG_A] & 0x70) <= 0x20;
+}
+
+static inline bool rtc_bank1(MC146818RtcState *s)
+{
+    return s->ds_banks && (s->cmos_data[RTC_REG_A] & 0x10);
+}
+
 static inline bool rtc_running(MC146818RtcState *s)
 {
-    return (!(s->cmos_data[RTC_REG_B] & REG_B_SET) &&
-            (s->cmos_data[RTC_REG_A] & 0x70) <= 0x20);
+    return (!(s->cmos_data[RTC_REG_B] & REG_B_SET) && rtc_osc_on(s));
 }
 
 /*
@@ -111,14 +165,35 @@ static bool rtc_policy_slew_deliver_irq(MC146818RtcState *s)
     return kvm_get_irq_delivered();
 }
 
+/*
+ * Raise the periodic interrupt under LOST_TICK_POLICY_SLEW and say whether it
+ * reached the guest.  The default asks the interrupt controller, which only
+ * the KVM irqchips and the userspace LAPIC report; with a hypervisor's own
+ * APIC (WHPX kernel-irqchip) nothing reports and every tick would count as
+ * lost.  x-slew-by-ack decides from the RTC itself instead: the ISA line is
+ * edge-triggered and only drops when the guest reads register C, so a raise
+ * is lost exactly when the previous one has not been acknowledged yet.
+ * @line_was_low: register C's IRQF was clear before this tick set it.
+ */
+static bool rtc_slew_raise(MC146818RtcState *s, bool line_was_low)
+{
+    if (s->slew_by_ack) {
+        qemu_irq_raise(s->irq);
+        return line_was_low;
+    }
+    return rtc_policy_slew_deliver_irq(s);
+}
+
 static void rtc_coalesced_timer(void *opaque)
 {
     MC146818RtcState *s = opaque;
 
     if (s->irq_coalesced != 0) {
+        bool line_was_low = !(s->cmos_data[RTC_REG_C] & REG_C_IRQF);
+
         s->cmos_data[RTC_REG_C] |= 0xc0;
         DPRINTF_C("cmos: injecting from timer\n");
-        if (rtc_policy_slew_deliver_irq(s)) {
+        if (rtc_slew_raise(s, line_was_low)) {
             s->irq_coalesced--;
             DPRINTF_C("cmos: coalesced irqs decreased to %d\n",
                       s->irq_coalesced);
@@ -223,6 +298,7 @@ static void periodic_timer_update(MC146818RtcState *s, int64_t current_time,
 static void rtc_periodic_timer(void *opaque)
 {
     MC146818RtcState *s = opaque;
+    bool line_was_low = !(s->cmos_data[RTC_REG_C] & REG_C_IRQF);
 
     periodic_timer_update(s, s->next_periodic_time, s->period, false);
     s->cmos_data[RTC_REG_C] |= REG_C_PF;
@@ -231,7 +307,7 @@ static void rtc_periodic_timer(void *opaque)
         if (s->lost_tick_policy == LOST_TICK_POLICY_SLEW) {
             if (s->irq_reinject_on_ack_count >= RTC_REINJECT_ON_ACK_COUNT)
                 s->irq_reinject_on_ack_count = 0;
-            if (!rtc_policy_slew_deliver_irq(s)) {
+            if (!rtc_slew_raise(s, line_was_low)) {
                 s->irq_coalesced++;
                 rtc_coalesced_timer_update(s);
                 DPRINTF_C("cmos: coalesced irqs increased to %d\n",
@@ -435,6 +511,22 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
         s->cmos_index = data & 0x7f;
     } else {
         trace_mc146818_rtc_ioport_write(s->cmos_index, data);
+        if (rtc_bank1(s) && s->cmos_index >= 0x40) {
+            if (s->cmos_index == 0x48) {
+                s->century = data;
+                if (rtc_running(s)) {
+                    rtc_set_time(s);
+                    check_update_timer(s);
+                }
+            } else {
+                s->bank1[s->cmos_index - 0x40] = data;
+            }
+            return;
+        }
+        if (s->ds_banks && (s->cmos_index == RTC_CENTURY ||
+                            s->cmos_index == RTC_IBM_PS2_CENTURY_BYTE)) {
+            goto plain_ram;
+        }
         switch(s->cmos_index) {
         case RTC_SECONDS_ALARM:
         case RTC_MINUTES_ALARM:
@@ -510,7 +602,7 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
             } else {
                 /* if disabling set mode, update the time */
                 if ((s->cmos_data[RTC_REG_B] & REG_B_SET) &&
-                    (s->cmos_data[RTC_REG_A] & 0x70) <= 0x20) {
+                    rtc_osc_on(s)) {
                     s->offset = get_rtc_ns_since_last_update(s) % NANOSECONDS_PER_SECOND;
                     rtc_set_time(s);
                 }
@@ -538,7 +630,16 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
             /* cannot write to them */
             break;
         default:
+        plain_ram:
             s->cmos_data[s->cmos_index] = data;
+            if (s->nvram_blk && s->cmos_index >= RTC_NVRAM_FIRST) {
+                /* x-nvram: keep the battery-backed bytes in the file */
+                s->nvram[s->cmos_index] = data;
+                if (blk_pwrite(s->nvram_blk, s->cmos_index, 1,
+                               &s->nvram[s->cmos_index], 0) < 0) {
+                    error_report_once("mc146818rtc: x-nvram write failed");
+                }
+            }
             break;
         }
     }
@@ -581,7 +682,8 @@ static void rtc_get_time(MC146818RtcState *s, struct tm *tm)
     tm->tm_mon = rtc_from_bcd(s, s->cmos_data[RTC_MONTH]) - 1;
     tm->tm_year =
         rtc_from_bcd(s, s->cmos_data[RTC_YEAR]) + s->base_year +
-        rtc_from_bcd(s, s->cmos_data[RTC_CENTURY]) * 100 - 1900;
+        rtc_from_bcd(s, s->ds_banks ? s->century
+                                    : s->cmos_data[RTC_CENTURY]) * 100 - 1900;
 }
 
 static void rtc_set_time(MC146818RtcState *s)
@@ -592,6 +694,13 @@ static void rtc_set_time(MC146818RtcState *s)
     rtc_get_time(s, &tm);
     s->base_rtc = mktimegm(&tm);
     s->last_update = qemu_clock_get_ns(rtc_clock);
+
+    if (s->dow_counter) {
+        struct tm real;
+        rtc_gmtime(s->base_rtc, &real);
+        /* tm.tm_wday is the register minus 1 (from rtc_get_time) */
+        s->dow_offset = ((tm.tm_wday - real.tm_wday) % 7 + 7) % 7;
+    }
 
     qapi_event_send_rtc_change(qemu_timedate_diff(&tm), qom_path);
 }
@@ -612,21 +721,30 @@ static void rtc_set_cmos(MC146818RtcState *s, const struct tm *tm)
         if (tm->tm_hour >= 12)
             s->cmos_data[RTC_HOURS] |= 0x80;
     }
-    s->cmos_data[RTC_DAY_OF_WEEK] = rtc_to_bcd(s, tm->tm_wday + 1);
+    if (s->dow_counter) {
+        s->cmos_data[RTC_DAY_OF_WEEK] =
+            rtc_to_bcd(s, (tm->tm_wday + s->dow_offset) % 7 + 1);
+    } else {
+        s->cmos_data[RTC_DAY_OF_WEEK] = rtc_to_bcd(s, tm->tm_wday + 1);
+    }
     s->cmos_data[RTC_DAY_OF_MONTH] = rtc_to_bcd(s, tm->tm_mday);
     s->cmos_data[RTC_MONTH] = rtc_to_bcd(s, tm->tm_mon + 1);
     year = tm->tm_year + 1900 - s->base_year;
     s->cmos_data[RTC_YEAR] = rtc_to_bcd(s, year % 100);
-    s->cmos_data[RTC_CENTURY] = rtc_to_bcd(s, year / 100);
+    if (s->ds_banks) {
+        s->century = rtc_to_bcd(s, year / 100);
+    } else {
+        s->cmos_data[RTC_CENTURY] = rtc_to_bcd(s, year / 100);
+    }
 }
 
 static void rtc_update_time(MC146818RtcState *s)
 {
     struct tm ret;
-    time_t guest_sec;
+    int64_t guest_sec;
 
     guest_sec = s->base_rtc + get_rtc_ns_since_last_update(s) / NANOSECONDS_PER_SECOND;
-    gmtime_r(&guest_sec, &ret);
+    rtc_gmtime(guest_sec, &ret);
 
     /* Is SET flag of Register B disabled? */
     if ((s->cmos_data[RTC_REG_B] & REG_B_SET) == 0) {
@@ -667,6 +785,22 @@ static uint64_t cmos_ioport_read(void *opaque, hwaddr addr,
     int ret;
     if ((addr & 1) == 0) {
         return 0xff;
+    } else if (rtc_bank1(s) && s->cmos_index >= 0x40) {
+        if (s->cmos_index == 0x48) {
+            if (rtc_running(s)) {
+                rtc_update_time(s);
+            }
+            ret = s->century;
+        } else {
+            ret = s->bank1[s->cmos_index - 0x40];
+        }
+        trace_mc146818_rtc_ioport_read(s->cmos_index, ret);
+        return ret;
+    } else if (s->ds_banks && (s->cmos_index == RTC_CENTURY ||
+                               s->cmos_index == RTC_IBM_PS2_CENTURY_BYTE)) {
+        ret = s->cmos_data[s->cmos_index];
+        trace_mc146818_rtc_ioport_read(s->cmos_index, ret);
+        return ret;
     } else {
         switch(s->cmos_index) {
         case RTC_IBM_PS2_CENTURY_BYTE:
@@ -701,13 +835,22 @@ static uint64_t cmos_ioport_read(void *opaque, hwaddr addr,
                 check_update_timer(s);
             }
 
+            /*
+             * x-slew-by-ack: a guest that drains register C in a loop (NT 4.0's
+             * MP HAL reads it until it comes back 0) would swallow a tick
+             * re-armed on the read that acknowledged one, and count one tick for
+             * several.  Re-arm on the read that finds nothing pending - the end
+             * of the guest's handler - so the owed tick arrives as an interrupt
+             * of its own.
+             */
             if(s->irq_coalesced &&
+                    (!s->slew_by_ack || !(ret & REG_C_IRQF)) &&
                     (s->cmos_data[RTC_REG_B] & REG_B_PIE) &&
                     s->irq_reinject_on_ack_count < RTC_REINJECT_ON_ACK_COUNT) {
                 s->irq_reinject_on_ack_count++;
                 s->cmos_data[RTC_REG_C] |= REG_C_IRQF | REG_C_PF;
                 DPRINTF_C("cmos: injecting on ack\n");
-                if (rtc_policy_slew_deliver_irq(s)) {
+                if (rtc_slew_raise(s, true)) {     /* register C was just cleared */
                     s->irq_coalesced--;
                     DPRINTF_C("cmos: coalesced irqs decreased to %d\n",
                               s->irq_coalesced);
@@ -759,9 +902,60 @@ static int rtc_pre_save(void *opaque)
     return 0;
 }
 
+/*
+ * x-nvram after a snapshot or migration: the file takes the battery-backed
+ * bytes the guest had then, as a disk would revert, instead of keeping
+ * whatever was written since.  Not from post_load itself: loadvm has every
+ * drive drained (a write there never completes), and an incoming migration
+ * has them inactive until the VM starts.
+ */
+static void rtc_nvram_write_back(MC146818RtcState *s)
+{
+    if (!s->nvram_blk || !s->nvram_writeback) {
+        return;
+    }
+    s->nvram_writeback = false;
+    memcpy(&s->nvram[RTC_NVRAM_FIRST], &s->cmos_data[RTC_NVRAM_FIRST],
+           sizeof(s->nvram) - RTC_NVRAM_FIRST);
+    if (blk_pwrite(s->nvram_blk, RTC_NVRAM_FIRST,
+                   sizeof(s->nvram) - RTC_NVRAM_FIRST,
+                   &s->nvram[RTC_NVRAM_FIRST], 0) < 0) {
+        error_report_once("mc146818rtc: x-nvram write failed");
+    }
+    if (s->upper128 && blk_getlength(s->nvram_blk) >= 256 &&
+        blk_pwrite(s->nvram_blk, 0x80, sizeof(s->upper), s->upper, 0) < 0) {
+        error_report_once("mc146818rtc: x-nvram upper write failed");
+    }
+}
+
+static void rtc_nvram_write_back_bh(void *opaque)
+{
+    rtc_nvram_write_back(opaque);
+}
+
+static void rtc_nvram_vm_state(void *opaque, bool running, RunState state)
+{
+    if (running) {
+        rtc_nvram_write_back(opaque);
+    }
+}
+
 static int rtc_post_load(void *opaque, int version_id)
 {
     MC146818RtcState *s = opaque;
+
+    if (s->nvram_blk) {
+        s->nvram_writeback = true;
+        if (!runstate_check(RUN_STATE_INMIGRATE)) {
+            /*
+             * after loadvm's drained section ends: the iohandler context
+             * runs from the main loop only, never from the nested polls
+             * loadvm makes while it reads the state
+             */
+            aio_bh_schedule_oneshot(iohandler_get_aio_context(),
+                                    rtc_nvram_write_back_bh, s);
+        }
+    }
 
     if (version_id <= 2 || rtc_clock == QEMU_CLOCK_REALTIME) {
         rtc_set_time(s);
@@ -807,6 +1001,26 @@ static const VMStateDescription vmstate_rtc_irq_reinject_on_ack_count = {
     }
 };
 
+static bool rtc_upper128_needed(void *opaque)
+{
+    MC146818RtcState *s = opaque;
+
+    return s->upper128;
+}
+
+/* the PIIX4's extended bank (x-upper128), battery-backed like the rest */
+static const VMStateDescription vmstate_rtc_upper128 = {
+    .name = "mc146818rtc/upper128",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = rtc_upper128_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(upper_index, MC146818RtcState),
+        VMSTATE_BUFFER(upper, MC146818RtcState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_rtc = {
     .name = "mc146818rtc",
     .version_id = 3,
@@ -831,6 +1045,7 @@ static const VMStateDescription vmstate_rtc = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_rtc_irq_reinject_on_ack_count,
+        &vmstate_rtc_upper128,
         NULL
     }
 };
@@ -854,6 +1069,42 @@ static const MemoryRegionOps cmos_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
+static uint64_t rtc_upper_read(void *opaque, hwaddr addr, unsigned size)
+{
+    MC146818RtcState *s = opaque;
+
+    if (!(addr & 1)) {
+        return 0xff;
+    }
+    return s->upper[s->upper_index];
+}
+
+static void rtc_upper_write(void *opaque, hwaddr addr, uint64_t data,
+                            unsigned size)
+{
+    MC146818RtcState *s = opaque;
+
+    if (!(addr & 1)) {
+        s->upper_index = data & 0x7f;
+        return;
+    }
+    s->upper[s->upper_index] = data;
+    if (s->nvram_blk && blk_getlength(s->nvram_blk) >= 256) {
+        if (blk_pwrite(s->nvram_blk, 0x80 + s->upper_index, 1,
+                       &s->upper[s->upper_index], 0) < 0) {
+            error_report_once("mc146818rtc: x-nvram upper write failed");
+        }
+    }
+}
+
+static const MemoryRegionOps rtc_upper_ops = {
+    .read = rtc_upper_read,
+    .write = rtc_upper_write,
+    .impl = { .min_access_size = 1, .max_access_size = 1 },
+    .valid = { .min_access_size = 1, .max_access_size = 1 },
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
 static void rtc_get_date(Object *obj, struct tm *current_tm, Error **errp)
 {
     MC146818RtcState *s = MC146818_RTC(obj);
@@ -866,6 +1117,27 @@ static void rtc_realizefn(DeviceState *dev, Error **errp)
 {
     ISADevice *isadev = ISA_DEVICE(dev);
     MC146818RtcState *s = MC146818_RTC(dev);
+
+    if (s->nvram_blk) {
+        int64_t len = blk_getlength(s->nvram_blk);
+
+        if (len < (int64_t)sizeof(s->nvram)) {
+            error_setg(errp, "mc146818rtc: x-nvram backing must be at least "
+                       "%zu bytes", sizeof(s->nvram));
+            return;
+        }
+        if (blk_set_perm(s->nvram_blk,
+                         BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
+                         BLK_PERM_ALL, errp) < 0) {
+            return;
+        }
+        if (blk_pread(s->nvram_blk, 0, sizeof(s->nvram), s->nvram, 0) < 0) {
+            error_setg(errp, "mc146818rtc: x-nvram read failed");
+            return;
+        }
+        s->nvram_vmse = qemu_add_vm_change_state_handler(rtc_nvram_vm_state,
+                                                         s);
+    }
 
     s->cmos_data[RTC_REG_A] = 0x26;
     s->cmos_data[RTC_REG_B] = 0x02;
@@ -913,6 +1185,17 @@ static void rtc_realizefn(DeviceState *dev, Error **errp)
     memory_region_init_io(&s->io, OBJECT(s), &cmos_ops, s, "rtc", 2);
     isa_register_ioport(isadev, &s->io, s->io_base);
 
+    if (s->upper128) {
+        if (s->nvram_blk && blk_getlength(s->nvram_blk) >= 256 &&
+            blk_pread(s->nvram_blk, 0x80, sizeof(s->upper), s->upper, 0) < 0) {
+            error_setg(errp, "mc146818rtc: x-nvram upper read failed");
+            return;
+        }
+        memory_region_init_io(&s->upper_io, OBJECT(s), &rtc_upper_ops, s,
+                              "rtc-upper", 2);
+        isa_register_ioport(isadev, &s->upper_io, s->io_base + 2);
+    }
+
     /* register rtc 0x70 port for coalesced_pio */
     memory_region_set_flush_coalesced(&s->io);
     memory_region_init_io(&s->coalesced_io, OBJECT(s), &cmos_ops,
@@ -951,6 +1234,13 @@ static const Property mc146818rtc_properties[] = {
     DEFINE_PROP_INT32("base_year", MC146818RtcState, base_year, 1980),
     DEFINE_PROP_UINT16("iobase", MC146818RtcState, io_base, RTC_ISA_BASE),
     DEFINE_PROP_UINT8("irq", MC146818RtcState, isairq, RTC_ISA_IRQ),
+    /* slew without an irqchip that reports delivery (e.g. WHPX): see rtc_slew_raise */
+    DEFINE_PROP_BOOL("x-slew-by-ack", MC146818RtcState, slew_by_ack, false),
+    DEFINE_PROP_BOOL("x-dow-counter", MC146818RtcState, dow_counter, false),
+    DEFINE_PROP_BOOL("x-upper128", MC146818RtcState, upper128, false),
+    DEFINE_PROP_BOOL("x-ds-banks", MC146818RtcState, ds_banks, false),
+    /* x-nvram: a raw >= 128-byte drive holding CMOS 0Eh-7Fh across runs */
+    DEFINE_PROP_DRIVE("x-nvram", MC146818RtcState, nvram_blk),
     DEFINE_PROP_LOSTTICKPOLICY("lost_tick_policy", MC146818RtcState,
                                lost_tick_policy, LOST_TICK_POLICY_DISCARD),
 };
@@ -968,6 +1258,22 @@ static void rtc_reset_enter(Object *obj, ResetType type)
     s->cmos_data[RTC_REG_B] &= ~(REG_B_PIE | REG_B_AIE | REG_B_SQWE);
     s->cmos_data[RTC_REG_C] &= ~(REG_C_UF | REG_C_IRQF | REG_C_PF | REG_C_AF);
     check_update_timer(s);
+
+    /*
+     * x-nvram: the battery-backed bytes come back from the file on every
+     * reset, which is after the board's machine-done CMOS fill, so the
+     * firmware sees what it saved last time (checksums included).
+     */
+    if (s->nvram_blk) {
+        uint8_t century = s->cmos_data[RTC_CENTURY];
+
+        memcpy(&s->cmos_data[RTC_NVRAM_FIRST], &s->nvram[RTC_NVRAM_FIRST],
+               sizeof(s->nvram) - RTC_NVRAM_FIRST);
+        /* the century belongs to the clock (-rtc base), not to the file */
+        if (!s->ds_banks) {
+            s->cmos_data[RTC_CENTURY] = century;
+        }
+    }
 
 
     if (s->lost_tick_policy == LOST_TICK_POLICY_SLEW) {

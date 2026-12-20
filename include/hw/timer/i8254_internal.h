@@ -48,13 +48,32 @@ typedef struct PITChannelState {
     QEMUTimer *irq_timer;
     qemu_irq irq;
     uint32_t irq_disabled;
+    /*
+     * x-gate-hold: in modes 0 and 4 GATE low inhibits counting, as on a real
+     * 8254 (Compaq Diagnostics 110-08 loads ch2 with GATE2 low and expects
+     * the count to hold), and mode 4/5 OUT has the real polarity (high, low
+     * for one clock at terminal count). gate_low_time is when the count
+     * froze. Not migrated.
+     */
+    bool gate_hold;
+    int64_t gate_low_time;
 } PITChannelState;
+
+/* the clock a channel counts against: frozen while a held gate is low */
+static inline int64_t pit_eff_time(PITChannelState *s, int64_t now)
+{
+    if (s->gate_hold && !s->gate && (s->mode == 0 || s->mode == 4)) {
+        return s->gate_low_time;
+    }
+    return now;
+}
 
 struct PITCommonState {
     ISADevice dev;
     MemoryRegion ioports;
     uint32_t iobase;
     PITChannelState channels[3];
+    bool gate_hold;             /* x-gate-hold, copied to the channels */
 };
 
 struct PITCommonClass {

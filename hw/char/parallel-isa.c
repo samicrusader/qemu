@@ -49,9 +49,17 @@ void isa_parallel_set_iobase(ISADevice *parallel, hwaddr iobase)
     parallel->ioport_id = iobase;
     s->iobase = iobase;
     portio_list_set_address(&s->portio_list, s->iobase);
+    if (s->ecp && !s->state.hw_driver) {
+        portio_list_set_address(&s->ecp_portio_list, s->iobase + 0x400);
+    }
 }
 
 void isa_parallel_set_enabled(ISADevice *parallel, bool enabled)
 {
-    portio_list_set_enabled(&ISA_PARALLEL(parallel)->portio_list, enabled);
+    ISAParallelState *s = ISA_PARALLEL(parallel);
+
+    portio_list_set_enabled(&s->portio_list, enabled);
+    if (s->ecp && !s->state.hw_driver) {
+        portio_list_set_enabled(&s->ecp_portio_list, enabled);
+    }
 }

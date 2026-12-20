@@ -222,7 +222,7 @@ static uint64_t ioport80_read(void *opaque, hwaddr addr, unsigned size)
 static void ioportF0_write(void *opaque, hwaddr addr, uint64_t data,
                            unsigned size)
 {
-    if (tcg_enabled()) {
+    if (tcg_enabled() || kvm_enabled()) {   /* kvm: x-kvm-ferr-poll */
         cpu_set_ignne();
     }
 }

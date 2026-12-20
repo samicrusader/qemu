@@ -1391,6 +1391,9 @@ struct decode_tbl _2op_inst[] = {
 
     {0xc1, X86_DECODE_CMD_XADD, 0, true, decode_modrm_rm, decode_modrm_reg,
      NULL, NULL, NULL},
+    /* MOVNTI: a plain store as far as emulation is concerned */
+    {0xc3, X86_DECODE_CMD_MOV, 0, true, decode_modrm_rm, decode_modrm_reg,
+     NULL, NULL, NULL},
 
     {0xc7, X86_DECODE_CMD_CMPXCHG8B, 0, true, decode_modrm_rm,
      NULL, NULL, NULL, NULL},

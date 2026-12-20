@@ -32,6 +32,13 @@
 static const Property ide_props[] = {
     DEFINE_PROP_UINT32("unit", IDEDevice, unit, -1),
     DEFINE_PROP_BOOL("win2k-install-hack", IDEDevice, win2k_install_hack, false),
+    /*
+     * Keep DSC (seek complete) set in the status of an aborted command on a
+     * hard disk, as period drives do.  The Compaq AP500 ROM sends DEVICE
+     * RESET (08h) to every drive as an ATAPI probe, then waits for
+     * (status & 0x50) == 0x50 before IDENTIFY; without DSC it gives up.
+     */
+    DEFINE_PROP_BOOL("x-abort-dsc", IDEDevice, abort_keeps_dsc, false),
 };
 
 static void ide_qdev_realize(DeviceState *qdev, Error **errp)
