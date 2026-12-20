@@ -28,6 +28,7 @@
 #include "hw/i386/pc.h"
 #include "hw/pci/pci.h"
 #include "hw/pci/pci_host.h"
+#include "hw/pci/pci_bridge.h"
 #include "hw/pci-host/i440fx.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/sysbus.h"
@@ -412,9 +413,117 @@ static const TypeInfo i440fx_pcihost_info = {
     .class_init    = i440fx_pcihost_class_init,
 };
 
+/*
+ * 82443BX (ap500 machine). Same PAM (59h-5Fh) and SMRAM (72h) layout as the
+ * FX, so it inherits all of the i440FX model and changes only:
+ *  - device ID 8086:7190;
+ *  - ERRSTS (91h-92h): error status, write-1-to-clear, reads 0 because the
+ *    model never raises ECC/parity errors. The AP500 ROM writes 11h to clear
+ *    it after its first RAM test and fails POST (code 47) if it reads back
+ *    nonzero (PrevueWork TULSA.md 210).
+ * Revision is left at the FX's 02h until a real BX unit's value is known.
+ */
+#define PCI_DEVICE_ID_INTEL_82443BX_0 0x7190
+#define I440BX_ERRSTS 0x91
+
+static void i440bx_realize(PCIDevice *dev, Error **errp)
+{
+    int i;
+
+    i440fx_realize(dev, errp);
+    for (i = I440BX_ERRSTS; i < I440BX_ERRSTS + 2; i++) {
+        dev->config[i] = 0;
+        dev->wmask[i] = 0;
+        dev->w1cmask[i] = 0xff;
+    }
+}
+
+/*
+ * Hard reset puts PAM0-6 back to 0 (C0000-FFFFF read from the ROM/PCI, not
+ * shadow DRAM) and SMRAM to 02h. QEMU never did, which SeaBIOS tolerates,
+ * but the AP500 boot block enters protected mode, reads the E/F segments
+ * expecting ROM, gets the old shadow copy and triple-faults: every reset
+ * looped on POST codes B0/B1 forever (PrevueWork TULSA.md 221).
+ */
+static void i440bx_reset(DeviceState *dev)
+{
+    PCIDevice *pd = PCI_DEVICE(dev);
+    PCII440FXState *d = I440FX_PCI_DEVICE(dev);
+
+    memset(pd->config + I440FX_PAM, 0, I440FX_PAM_SIZE);
+    pd->config[I440FX_SMRAM] = 0x02;
+    i440fx_update_memory_mappings(d);
+}
+
+static void i440bx_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+
+    k->realize = i440bx_realize;
+    k->device_id = PCI_DEVICE_ID_INTEL_82443BX_0;
+    dc->desc = "Host bridge (82443BX)";
+    device_class_set_legacy_reset(dc, i440bx_reset);
+}
+
+static const TypeInfo i440bx_info = {
+    .name          = TYPE_I440BX_PCI_DEVICE,
+    .parent        = TYPE_I440FX_PCI_DEVICE,
+    .class_init    = i440bx_class_init,
+};
+
+/*
+ * 82443BX AGP bridge (00:01.0, 8086:7191 rev 03) for -M ap500: a plain
+ * PCI-to-PCI bridge whose secondary bus (1) carries the AGP card. AGP
+ * itself (GART, sideband) is not modelled.
+ */
+static void i440bx_agp_realize(PCIDevice *d, Error **errp)
+{
+    pci_bridge_initfn(d, TYPE_PCI_BUS);
+}
+
+static const VMStateDescription i440bx_agp_vmstate = {
+    .name = "i440bx-agp",
+    .priority = MIG_PRI_PCI_BUS,
+    .fields = (const VMStateField[]) {
+        VMSTATE_PCI_DEVICE(parent_obj, PCIBridge),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void i440bx_agp_class_init(ObjectClass *klass, const void *data)
+{
+    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    k->vendor_id = PCI_VENDOR_ID_INTEL;
+    k->device_id = 0x7191;
+    k->revision = 0x03;
+    k->realize = i440bx_agp_realize;
+    k->exit = pci_bridge_exitfn;
+    k->config_write = pci_bridge_write_config;
+    dc->vmsd = &i440bx_agp_vmstate;
+    dc->desc = "Intel 82443BX AGP bridge";
+    device_class_set_legacy_reset(dc, pci_bridge_reset);
+    set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
+}
+
+static const TypeInfo i440bx_agp_info = {
+    .name          = TYPE_I440BX_AGP_BRIDGE,
+    .parent        = TYPE_PCI_BRIDGE,
+    .instance_size = sizeof(PCIBridge),
+    .class_init    = i440bx_agp_class_init,
+    .interfaces = (const InterfaceInfo[]) {
+        { INTERFACE_CONVENTIONAL_PCI_DEVICE },
+        { },
+    },
+};
+
 static void i440fx_register_types(void)
 {
+    type_register_static(&i440bx_agp_info);
     type_register_static(&i440fx_info);
+    type_register_static(&i440bx_info);
     type_register_static(&i440fx_pcihost_info);
 }
 
