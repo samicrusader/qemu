@@ -402,17 +402,38 @@ void qemu_process_cpu_events_common(CPUState *cpu)
     process_queued_cpu_work(cpu);
 }
 
+/*
+ * Wall time vCPU threads spend idle (halted, stopped or with nothing to
+ * do), summed over vCPUs, for UIs that show how busy the guest CPU is.
+ */
+static int64_t vcpu_idle_ns;
+
+int64_t cpus_idle_ns(void)
+{
+    return qatomic_read(&vcpu_idle_ns);
+}
+
+void cpus_account_idle(int64_t ns)
+{
+    qatomic_add(&vcpu_idle_ns, ns);
+}
+
 void qemu_process_cpu_events(CPUState *cpu)
 {
     bool slept = false;
+    int64_t t0 = 0;
 
     qatomic_set(&cpu->exit_request, false);
     while (cpu_thread_is_idle(cpu)) {
         if (!slept) {
             slept = true;
+            t0 = get_clock();
             qemu_plugin_vcpu_idle_cb(cpu);
         }
         qemu_cond_wait(cpu->halt_cond, &bql);
+    }
+    if (slept) {
+        cpus_account_idle(get_clock() - t0);
     }
     if (slept) {
         qemu_plugin_vcpu_resume_cb(cpu);
