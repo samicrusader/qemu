@@ -177,7 +177,7 @@ endif
 
 if imgui.found()
   imgui_ss = ss.source_set()
-  imgui_ss.add(imgui, sdl, opengl, pixman, glib, files(
+  imgui_ss.add(imgui, sdl, epoxy, pixman, glib, files(
     'imgui/qemu-bridge.c',
     'imgui/imgui-backend-gl.cc',
     'imgui/imgui-backend-sdl.cc',

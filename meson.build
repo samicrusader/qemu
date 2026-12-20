@@ -1802,7 +1802,9 @@ if not get_option('imgui').disabled() and have_system
   if not sdl.found()
     imgui_reasons += 'SDL'
   endif
-  if not opengl.found()
+  # desktop GL through epoxy only; ImGui never touches EGL, which QEMU's
+  # 'opengl' dependency insists on and macOS doesn't have
+  if not epoxy.found()
     imgui_reasons += 'OpenGL (epoxy)'
   endif
   if 'cpp' not in all_languages
