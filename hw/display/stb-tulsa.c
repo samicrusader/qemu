@@ -12,10 +12,12 @@
 #include "qemu/sockets.h"
 #include "io/net-listener.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/pci/pci.h"
 #include "hw/core/cpu.h"
 #include "migration/vmstate.h"
+#include "migration/blocker.h"
 #include "trace.h"
 #include "stb-tulsa.h"
 
@@ -105,12 +107,34 @@ static const char *stb_v2200_handler_name(uint32_t addr)
  * ATU - i960RP Address Translation Unit, function 1
  * ================================================================== */
 
-static void stb_atu_update_irq(STBTulsaATU *s)
+/*
+ * INTA may change on the board thread or in a lockless MMIO handler,
+ * neither of which holds the BQL that pci_set_irq needs.  The level is
+ * computed by the caller (under the board lock when lle) and published in
+ * irq_want; with the BQL held it is applied at once, otherwise a oneshot
+ * BH applies the latest value.  The pending flag is cleared before the
+ * value is read, so a change racing with the BH schedules another.
+ */
+static void stb_atu_irq_bh(void *opaque)
+{
+    STBTulsaATU *s = opaque;
+
+    qatomic_set(&s->irq_bh_pending, 0);
+    smp_mb();
+    pci_set_irq(PCI_DEVICE(s), qatomic_read(&s->irq_want));
+}
+
+void stb_atu_update_irq(STBTulsaATU *s)
 {
     int level = (s->oisr & ~s->oimr) != 0;
 
     trace_stb_tulsa_irq(s->oisr, s->oimr, level);
-    pci_set_irq(PCI_DEVICE(s), level);
+    qatomic_set(&s->irq_want, level);
+    if (bql_locked()) {
+        pci_set_irq(PCI_DEVICE(s), level);
+    } else if (!qatomic_xchg(&s->irq_bh_pending, 1)) {
+        aio_bh_schedule_oneshot(qemu_get_aio_context(), stb_atu_irq_bh, s);
+    }
 }
 
 /*
@@ -215,6 +239,9 @@ static void stb_atu_field_start(STBTulsaATU *s, bool run)
 
 static void stb_atu_set_status(STBTulsaATU *s, STBBoardStatus st)
 {
+    if (s->lle) {
+        return;     /* the firmware publishes its own status under LLE */
+    }
     if (s->status == st) {
         return;
     }
@@ -613,7 +640,7 @@ static uint64_t stb_atu_mu_read(void *opaque, hwaddr addr, unsigned size)
         break;
 
     case STB_MU_IDR:  val = s->idr;  break;
-    case STB_MU_IISR: val = s->iisr; break;
+    case STB_MU_IISR: val = s->lle ? stb_atu_iisr(s) : s->iisr; break;
     case STB_MU_IIMR: val = s->iimr; break;
     case STB_MU_ODR:  val = s->odr;  break;
     case STB_MU_OISR: val = s->oisr; break;
@@ -635,6 +662,21 @@ static void stb_atu_mu_write(void *opaque, hwaddr addr, uint64_t val,
 
     switch (addr) {
     case STB_MU_IMR0:
+        if (s->fw_started && s->lle) {
+            /*
+             * LLE: the firmware's own MU HISR (0xa02e4e1c in the 1999
+             * build) reads IMR0 and decides - 1 is the mailbox, anything
+             * else a window base it loads into PIATVR and echoes in OMR1 -
+             * and then zeroes IMR0, which is what the host polls for.  So
+             * the host's store only lands in the register and raises
+             * inbound message 0 (IISR bit 0).
+             */
+            s->imr[0] = val;
+            s->iisr |= STB_IISR_IMR0;
+            trace_stb_tulsa_mu_write("IMR0 (lle)", val);
+            stb_board_mu_changed(&s->board);
+            break;
+        }
         if (s->fw_started) {
             /*
              * Once the firmware is running, IMR0 stops being the window
@@ -680,6 +722,17 @@ static void stb_atu_mu_write(void *opaque, hwaddr addr, uint64_t val,
          */
         trace_stb_tulsa_mu_write("IMR1", val);
         s->imr[1] = val;
+        if (val >= STB_I960_DRAM_BASE && s->lle) {
+            /*
+             * LLE: the guest has just downloaded the real STBT960.hex through
+             * the BAR, so start the core at the address it hands over - no
+             * ELF is loaded.  Starting again (InitBoard runs per service
+             * bounce) restarts the core from scratch.
+             */
+            s->fw_started = true;
+            stb_board_start(&s->board, val);
+            break;
+        }
         if (val >= STB_I960_DRAM_BASE) {
             s->fw_started = true;
             /*
@@ -702,6 +755,12 @@ static void stb_atu_mu_write(void *opaque, hwaddr addr, uint64_t val,
          * does.
          */
         trace_stb_tulsa_mu_write("IDR", val);
+        if (s->lle) {
+            /* Host sets doorbell bits; the firmware acknowledges them. */
+            s->idr |= val;              /* IISR bit 2 follows IDR */
+            stb_board_mu_changed(&s->board);
+            break;
+        }
         s->idr = val;
         if (val) {
             stb_atu_doorbell(s);
@@ -711,10 +770,16 @@ static void stb_atu_mu_write(void *opaque, hwaddr addr, uint64_t val,
     case STB_MU_IISR:
         trace_stb_tulsa_mu_write("IISR", val);
         s->iisr = val;
+        if (s->lle) {
+            stb_board_mu_changed(&s->board);
+        }
         break;
     case STB_MU_IIMR:
         trace_stb_tulsa_mu_write("IIMR", val);
         s->iimr = val;
+        if (s->lle) {
+            stb_board_mu_changed(&s->board);
+        }
         break;
 
     case STB_MU_ODR:
@@ -755,9 +820,61 @@ static void stb_atu_mu_write(void *opaque, hwaddr addr, uint64_t val,
     }
 }
 
+
+/* Timing shims for the ATU MMIO handlers (section 177). */
+#define STB_PROF_OPS(fn, T, field)                                          \
+static uint64_t fn##_read_p(void *opaque, hwaddr addr, unsigned size)     \
+{                                                                         \
+    T *s_ = opaque;                                                       \
+    int64_t t0_ = get_clock();                                            \
+    uint64_t v_ = fn##_read(opaque, addr, size);                          \
+    qatomic_add(&s_->field.n, 1);                                         \
+    qatomic_add(&s_->field.ns, get_clock() - t0_);                        \
+    return v_;                                                            \
+}                                                                         \
+static void fn##_write_p(void *opaque, hwaddr addr, uint64_t val,         \
+                         unsigned size)                                   \
+{                                                                         \
+    T *s_ = opaque;                                                       \
+    int64_t t0_ = get_clock();                                            \
+    fn##_write(opaque, addr, val, size);                                  \
+    qatomic_add(&s_->field.n, 1);                                         \
+    qatomic_add(&s_->field.ns, get_clock() - t0_);                        \
+}
+/* MU under lle: the board lock (the vCPU may not hold the BQL). */
+static uint64_t stb_atu_mu_l_read(void *opaque, hwaddr addr, unsigned size)
+{
+    STBTulsaATU *s = opaque;
+    uint64_t v;
+
+    if (!s->lle) {
+        return stb_atu_mu_read(opaque, addr, size);
+    }
+    qemu_mutex_lock(&s->board.lock);
+    v = stb_atu_mu_read(opaque, addr, size);
+    qemu_mutex_unlock(&s->board.lock);
+    return v;
+}
+
+static void stb_atu_mu_l_write(void *opaque, hwaddr addr, uint64_t val,
+                               unsigned size)
+{
+    STBTulsaATU *s = opaque;
+
+    if (!s->lle) {
+        stb_atu_mu_write(opaque, addr, val, size);
+        return;
+    }
+    qemu_mutex_lock(&s->board.lock);
+    stb_atu_mu_write(opaque, addr, val, size);
+    qemu_mutex_unlock(&s->board.lock);
+}
+
+STB_PROF_OPS(stb_atu_mu_l, STBTulsaATU, prof_mu)
+
 static const MemoryRegionOps stb_atu_mu_ops = {
-    .read = stb_atu_mu_read,
-    .write = stb_atu_mu_write,
+    .read = stb_atu_mu_l_read_p,
+    .write = stb_atu_mu_l_write_p,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 4, .max_access_size = 4 },
     .impl  = { .min_access_size = 4, .max_access_size = 4 },
@@ -770,7 +887,8 @@ static const MemoryRegionOps stb_atu_mu_ops = {
  * only way to find out which offsets the production driver actually polls.
  */
 /*
- * The BAR is a 4 MiB window onto board DRAM.  IMR0 selects which part of the
+ * The BAR is a 4 MiB window onto board DRAM (all of DRAM under lle; see
+ * stb_atu_realize).  IMR0 selects which part of the
  * i960's local address space it looks at (§34), so an access at BAR offset
  * `addr` reaches DRAM at `window - 0xa0000000 + addr`.
  *
@@ -827,8 +945,10 @@ static void stb_dump_guest_code(STBTulsaATU *s, uint64_t pc)
     char hex[sizeof(code) * 3 + 1];
     int i;
 
-    if (!cs || !pc || pc == s->last_code_pc) {
-        return;
+    if (!cs || !pc || pc == s->last_code_pc ||
+        !trace_event_get_state_backends(TRACE_STB_TULSA_GUEST_CODE) ||
+        !bql_locked()) {
+        return;     /* instrument only: costs a guest page walk per PC */
     }
     s->last_code_pc = pc;
 
@@ -841,10 +961,95 @@ static void stb_dump_guest_code(STBTulsaATU *s, uint64_t pc)
     trace_stb_tulsa_guest_code(pc - 8, hex);
 }
 
+/*
+ * lle=on: the BAR is a window into the i960's local map at the selected
+ * base, so it is routed through the board rather than folded into DRAM.  A
+ * base of 0xE0000000 (STBTCtl's sub_10001796 selects it) reaches the device
+ * window; with the HLE fold every such access landed on DRAM offset 0 and
+ * clobbered firmware-visible memory.  Unmapped local addresses are refused:
+ * logged, reads return 0, writes dropped.  No window selected yet means the
+ * DRAM base, as the fold assumes.
+ */
+static uint32_t stb_atu_lle_local(STBTulsaATU *s, hwaddr addr)
+{
+    /* the firmware moves the window under the board lock; see above */
+    uint32_t base = qatomic_read(&s->window_valid) ? qatomic_read(&s->window)
+                                                   : STB_I960_DRAM_BASE;
+
+    return base + (uint32_t)addr;
+}
+
+/*
+ * Host DRAM accesses through the window take no lock (section 177): DRAM
+ * is plain memory with no side effects, the real ATU gives the host the
+ * same unsynchronised view of i960 DRAM, and the two sides synchronise
+ * through the MU, whose handlers take the board lock (and so supply the
+ * barriers).  Aligned 1/2/4-byte loads and stores are single accesses on
+ * the hosts this runs on.  Everything else - the device window, which has
+ * read side effects - goes through the board under its lock.
+ */
+static bool stb_atu_lle_dram(STBTulsaATU *s, uint32_t local, unsigned size,
+                             uint8_t **p)
+{
+    if (local - STB_I960_DRAM_BASE < s->dram_size &&
+        (uint64_t)(local - STB_I960_DRAM_BASE) + size <= s->dram_size) {
+        *p = s->dram + (local - STB_I960_DRAM_BASE);
+        return true;
+    }
+    return false;
+}
+
+static uint64_t stb_atu_lle_read(STBTulsaATU *s, hwaddr addr, unsigned size)
+{
+    uint32_t local = stb_atu_lle_local(s, addr);
+    uint8_t buf[8] = { 0 };
+    uint8_t *p;
+    bool ok;
+
+    if (stb_atu_lle_dram(s, local, size, &p)) {
+        return ldn_le_p(p, size);
+    }
+    qemu_mutex_lock(&s->board.lock);
+    ok = stb_board_host_access(&s->board, local, buf, size, false);
+    qemu_mutex_unlock(&s->board.lock);
+    if (!ok) {
+        qemu_log_mask(LOG_GUEST_ERROR, "stb-tulsa: host read of i960 local "
+                      "0x%08x (window 0x%08x + 0x%" HWADDR_PRIx ") is "
+                      "unmapped; reads 0\n", local, s->window, addr);
+        return 0;
+    }
+    return ldn_le_p(buf, size);
+}
+
+static void stb_atu_lle_write(STBTulsaATU *s, hwaddr addr, uint64_t val,
+                              unsigned size)
+{
+    uint32_t local = stb_atu_lle_local(s, addr);
+    uint8_t buf[8];
+    uint8_t *p;
+    bool ok;
+
+    if (stb_atu_lle_dram(s, local, size, &p)) {
+        stn_le_p(p, size, val);
+        return;
+    }
+    stn_le_p(buf, size, val);
+    qemu_mutex_lock(&s->board.lock);
+    ok = stb_board_host_access(&s->board, local, buf, size, true);
+    qemu_mutex_unlock(&s->board.lock);
+    if (!ok) {
+        qemu_log_mask(LOG_GUEST_ERROR, "stb-tulsa: host write of i960 local "
+                      "0x%08x (window 0x%08x + 0x%" HWADDR_PRIx ") is "
+                      "unmapped; dropped\n", local, s->window, addr);
+    }
+}
+
 static uint64_t stb_atu_shm_read(void *opaque, hwaddr addr, unsigned size)
 {
     STBTulsaATU *s = opaque;
-    uint32_t val = ldn_le_p(s->shm + stb_atu_window_offset(s, addr), size);
+    uint32_t val = s->lle ? stb_atu_lle_read(s, addr, size)
+                          : ldn_le_p(s->shm + stb_atu_window_offset(s, addr),
+                                     size);
 
     if (addr < STB_TULSA_ATU_TRACE_LIMIT) {
         uint64_t pc = stb_guest_pc();
@@ -859,7 +1064,11 @@ static void stb_atu_shm_write(void *opaque, hwaddr addr, uint64_t val,
 {
     STBTulsaATU *s = opaque;
 
-    stn_le_p(s->shm + stb_atu_window_offset(s, addr), size, val);
+    if (s->lle) {
+        stb_atu_lle_write(s, addr, val, size);
+    } else {
+        stn_le_p(s->shm + stb_atu_window_offset(s, addr), size, val);
+    }
     if (addr < STB_TULSA_ATU_TRACE_LIMIT) {
         trace_stb_tulsa_atu_access("wr", addr, size, val, s->window,
                                    stb_guest_pc());
@@ -874,16 +1083,18 @@ static void stb_atu_shm_write(void *opaque, hwaddr addr, uint64_t val,
      * programming, and starting card 0".  Nothing here needs the interval, so
      * complete the handover immediately.
      */
-    if (addr == STB_SHM_READY && val == 0) {
+    if (addr == STB_SHM_READY && val == 0 && !s->lle) {
         s->status = STB_BOARD_RESET;          /* force the transition to fire */
         stb_atu_set_status(s, STB_BOARD_RUNNING);
         stb_atu_reply(s, STB_READY_PRESENT | STB_READY_RUNNING, s->window);
     }
 }
 
+STB_PROF_OPS(stb_atu_shm, STBTulsaATU, prof_shm)
+
 static const MemoryRegionOps stb_atu_shm_ops = {
-    .read = stb_atu_shm_read,
-    .write = stb_atu_shm_write,
+    .read = stb_atu_shm_read_p,
+    .write = stb_atu_shm_write_p,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 1, .max_access_size = 4 },
     .impl  = { .min_access_size = 1, .max_access_size = 4 },
@@ -901,6 +1112,20 @@ static void stb_atu_realize(PCIDevice *pdev, Error **errp)
 {
     STBTulsaATU *s = STB_TULSA_ATU(pdev);
 
+    if (s->lle) {
+        if (s->dram_size < STB_BRD_DRAM_MIN) {
+            error_setg(errp, "stb-tulsa: lle needs dram-size >= 0x%x (the "
+                       "i960 bottom frame and interrupt stack live in DRAM)",
+                       STB_BRD_DRAM_MIN);
+            return;
+        }
+        error_setg(&s->migration_blocker,
+                   "stb-tulsa: i960 LLE board state is not migratable");
+        if (migrate_add_blocker(&s->migration_blocker, errp) < 0) {
+            return;
+        }
+    }
+
     pci_config_set_interrupt_pin(pdev->config, 1); /* INTA, level, shared */
 
     for (int i = 0; i < STB_TULSA_CHANNELS; i++) {
@@ -913,8 +1138,8 @@ static void stb_atu_realize(PCIDevice *pdev, Error **errp)
     s->field_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, stb_atu_field_tick, s);
 
     /*
-     * One 4 MiB BAR, built as a container with the messaging unit overlaid
-     * at offset 0 at higher priority.
+     * One BAR (4 MiB; all of DRAM under lle, below), built as a container
+     * with the messaging unit overlaid at offset 0 at higher priority.
      *
      * Section 22.11 originally wanted the aperture backed by plain RAM so
      * the mailbox, per-channel state and descriptors would cost no VM
@@ -925,15 +1150,39 @@ static void stb_atu_realize(PCIDevice *pdev, Error **errp)
      * What is instrumentation is the trace call itself, and that is already
      * bounded to the low aperture by STB_TULSA_ATU_TRACE_LIMIT.
      */
-    memory_region_init(&s->bar0, OBJECT(s), "stb-tulsa-atu",
-                       STB_TULSA_ATU_BAR_SIZE);
+    /*
+     * Under the i960 LLE the BAR covers all of board DRAM (a power of two,
+     * at least 4 MiB: 8 MiB by default).  The host sizes its rings from
+     * the DRAM size the board reports at SHM+0xc000 - InitBoard refuses
+     * 2*BufferCount*BufferSize > size - 0x380000 (error 2065) - and then
+     * fills every slot through its user view of this BAR (STBTCtl
+     * sub_100017C5: VA = view + i960 address - 0xa0000000).  With the
+     * deployed 4 x 0x80000 config the two channels' rings run from
+     * 0xa0381000 to 0xa0782000, so a 4 MiB BAR leaves slot 1 onward
+     * outside the view: the feeder's second ReadFile fails, the thread
+     * exits without the 0-byte read that sets EOS (+0x30), and the
+     * firmware waits in StreamOpen for Prebuffered forever (TULSA.md
+     * section 171).  The HLE board keeps the historical 4 MiB.
+     */
+    s->bar_size = s->lle ? pow2ceil(MAX(s->dram_size, STB_TULSA_ATU_BAR_SIZE))
+                         : STB_TULSA_ATU_BAR_SIZE;
+    memory_region_init(&s->bar0, OBJECT(s), "stb-tulsa-atu", s->bar_size);
     memory_region_init_io(&s->shmtrace, OBJECT(s), &stb_atu_shm_ops, s,
-                          "stb-tulsa-shmtrace", STB_TULSA_ATU_BAR_SIZE);
+                          "stb-tulsa-shmtrace", s->bar_size);
     memory_region_add_subregion_overlap(&s->bar0, 0, &s->shmtrace, 1);
 
     memory_region_init_io(&s->mu, OBJECT(s), &stb_atu_mu_ops, s,
                           "stb-tulsa-mu", STB_TULSA_MU_SIZE);
     memory_region_add_subregion_overlap(&s->bar0, 0, &s->mu, 2);
+    if (s->lle && s->i960_lockless) {
+        /*
+         * Section 177: under lle both BAR regions do their own locking
+         * (the MU and the device window take the board lock, DRAM needs
+         * none), so a vCPU's access does not wait for the BQL.
+         */
+        memory_region_enable_lockless_io(&s->shmtrace);
+        memory_region_enable_lockless_io(&s->mu);
+    }
 
     pci_register_bar(pdev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->bar0);
 
@@ -941,17 +1190,69 @@ static void stb_atu_realize(PCIDevice *pdev, Error **errp)
     s->shm = s->dram;
     stb_atu_reset_shmem(s);
     s->oimr = 0xff;  /* the driver's own reset value: all masked */
+
+    /* The i960's side of the board; stepped only under lle=on. */
+    stb_board_init(&s->board, s);
 }
+
+static void stb_atu_exit(PCIDevice *pdev)
+{
+    STBTulsaATU *s = STB_TULSA_ATU(pdev);
+
+    stb_board_finalize(&s->board);
+    if (s->field_timer) {
+        timer_free(s->field_timer);
+        s->field_timer = NULL;
+    }
+    for (int i = 0; i < STB_TULSA_CHANNELS; i++) {
+        if (s->chan[i].notify_timer) {
+            timer_free(s->chan[i].notify_timer);
+            s->chan[i].notify_timer = NULL;
+        }
+    }
+    migrate_del_blocker(&s->migration_blocker);
+    g_free(s->dram);
+    s->dram = s->shm = NULL;
+}
+
+/* The board lock, for main-loop paths under lle (BQL -> board lock). */
+static void stb_atu_lock(STBTulsaATU *s)
+{
+    if (s->lle) {
+        qemu_mutex_lock(&s->board.lock);
+    }
+}
+
+static void stb_atu_unlock(STBTulsaATU *s)
+{
+    if (s->lle) {
+        qemu_mutex_unlock(&s->board.lock);
+    }
+}
+
+static void stb_atu_reset_hold_locked(STBTulsaATU *s);
 
 static void stb_atu_reset_hold(Object *obj, ResetType type)
 {
     STBTulsaATU *s = STB_TULSA_ATU(obj);
+
+    stb_atu_lock(s);
+    stb_atu_reset_hold_locked(s);
+    stb_atu_unlock(s);
+}
+
+static void stb_atu_reset_hold_locked(STBTulsaATU *s)
+{
 
     s->imr[0] = s->imr[1] = 0;
     s->omr[0] = s->omr[1] = 0;
     s->idr = s->iisr = s->odr = s->oisr = 0;
     s->iimr = s->oimr = 0xff;
     s->status = STB_BOARD_RESET;
+    /* Stops the i960 and clears the board side (also EBCR bit 5). */
+    if (s->board.atu) {
+        stb_board_reset(&s->board);
+    }
     s->fw_started = false;
     s->window_valid = false;
     s->window = 0;
@@ -1008,7 +1309,108 @@ static const Property stb_atu_properties[] = {
     DEFINE_PROP_UINT32("dram-size", STBTulsaATU, dram_size, 8 * MiB),
     DEFINE_PROP_UINT32("notify-delay-ms", STBTulsaATU, notify_delay_ms, 10),
     DEFINE_PROP_BOOL("vertical-doorbell", STBTulsaATU, vertical_doorbell, true),
+    DEFINE_PROP_BOOL("lle", STBTulsaATU, lle, false),
+    DEFINE_PROP_UINT32("timer-hz", STBTulsaATU, timer_hz,
+                       STB_BRD_TIMER_HZ_DEFAULT),
+    DEFINE_PROP_UINT32("i960-mips", STBTulsaATU, i960_mips,
+                       STB_BRD_MIPS_DEFAULT),
+    DEFINE_PROP_STRING("cd-out", STBTulsaATU, cd_out),
+    DEFINE_PROP_BOOL("i960-sti-readback", STBTulsaATU, sti_readback, true),
+    /* instrument: trace every i960 write to this DRAM address (0 = off) */
+    DEFINE_PROP_UINT32("i960-watch", STBTulsaATU, i960_watch, 0),
+    DEFINE_PROP_ON_OFF_AUTO("i960-thread", STBTulsaATU, i960_thread,
+                            ON_OFF_AUTO_AUTO),
+    /* section 178: off = BAR0 handlers run under the BQL again (A/B) */
+    DEFINE_PROP_BOOL("i960-lockless", STBTulsaATU, i960_lockless, true),
+    DEFINE_PROP_BOOL("i960-idle-skip", STBTulsaATU, i960_idle_skip, true),
 };
+
+/*
+ * Read-only views of the i960 for tests and QMP: whether it is running,
+ * whether it halted, where, and how far it got.
+ */
+static void stb_atu_get_i960_bool(Object *obj, Visitor *v, const char *name,
+                                  void *opaque, Error **errp)
+{
+    STBTulsaATU *s = STB_TULSA_ATU(obj);
+    stb_atu_lock(s);
+    bool val = !strcmp(name, "i960-halted") ? s->board.halted
+                                             : s->board.running;
+
+    stb_atu_unlock(s);
+    visit_type_bool(v, name, &val, errp);
+}
+
+static void stb_atu_get_i960_u64(Object *obj, Visitor *v, const char *name,
+                                 void *opaque, Error **errp)
+{
+    STBTulsaATU *s = STB_TULSA_ATU(obj);
+    stb_atu_lock(s);
+    uint64_t val;
+
+    if (!strcmp(name, "i960-icount")) {
+        val = s->board.core.icount;
+    } else if (!strcmp(name, "i960-ip")) {
+        val = s->board.halted ? s->board.core.halt_ip : s->board.core.ip;
+    } else if (!strcmp(name, "i960-timer0-expiries")) {
+        val = s->board.expiries[0];
+    } else if (!strcmp(name, "i960-timer1-expiries")) {
+        val = s->board.expiries[1];
+    } else if (!strcmp(name, "i960-imsk")) {
+        val = s->board.imsk;
+    } else if (!strcmp(name, "i960-cd-video")) {
+        val = s->board.cd_bytes[0];
+    } else if (!strcmp(name, "i960-irq-tint0")) {
+        val = s->board.delivered[12];     /* delivered, vector from IMAP2 */
+    } else if (!strcmp(name, "i960-irq-tint1")) {
+        val = s->board.delivered[13];
+    } else if (!strcmp(name, "i960-irq-xint2")) {
+        val = s->board.delivered[2];
+    } else if (!strcmp(name, "i960-irq-xint7")) {
+        val = s->board.delivered[7];
+    } else if (!strcmp(name, "i960-refused")) {
+        val = s->board.refused;
+    } else if (!strcmp(name, "prof-slice-ns")) {
+        val = qatomic_read(&s->board.prof_slice_ns);
+    } else if (!strcmp(name, "prof-slices")) {
+        val = s->board.slices;
+    } else if (!strcmp(name, "i960-idle-skipped")) {
+        val = s->board.idle_skipped;
+    } else if (!strcmp(name, "i960-board-ns")) {
+        val = s->board.last_ns;     /* virtual time the core has reached */
+    } else if (!strcmp(name, "prof-shm-n")) {
+        val = qatomic_read(&s->prof_shm.n);
+    } else if (!strcmp(name, "prof-shm-ns")) {
+        val = qatomic_read(&s->prof_shm.ns);
+    } else if (!strcmp(name, "prof-mu-n")) {
+        val = qatomic_read(&s->prof_mu.n);
+    } else if (!strcmp(name, "prof-mu-ns")) {
+        val = qatomic_read(&s->prof_mu.ns);
+    } else {
+        val = s->board.cd_bytes[1];
+    }
+    stb_atu_unlock(s);
+    visit_type_uint64(v, name, &val, errp);
+}
+
+static void stb_atu_get_i960_str(Object *obj, Visitor *v, const char *name,
+                                 void *opaque, Error **errp)
+{
+    STBTulsaATU *s = STB_TULSA_ATU(obj);
+    stb_atu_lock(s);
+    char *val;
+
+    if (!strcmp(name, "i960-backtrace")) {
+        val = stb_board_backtrace(&s->board);
+    } else {
+        val = g_strdup(s->board.halted && s->board.core.halt_reason ?
+                       s->board.core.halt_reason : "");
+    }
+
+    stb_atu_unlock(s);
+    visit_type_str(v, name, &val, errp);
+    g_free(val);
+}
 
 static void stb_atu_class_init(ObjectClass *klass, const void *data)
 {
@@ -1017,6 +1419,7 @@ static void stb_atu_class_init(ObjectClass *klass, const void *data)
     ResettableClass *rc = RESETTABLE_CLASS(klass);
 
     k->realize   = stb_atu_realize;
+    k->exit      = stb_atu_exit;
     k->vendor_id = PCI_VENDOR_ID_STB;
     k->device_id = PCI_DEVICE_ID_STB_TULSA_ATU;
     k->class_id  = PCI_CLASS_DISPLAY_OTHER;
@@ -1027,6 +1430,26 @@ static void stb_atu_class_init(ObjectClass *klass, const void *data)
     dc->desc = "STB Tulsa i960RP ATU";
     device_class_set_props(dc, stb_atu_properties);
     set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
+
+    object_class_property_add(klass, "i960-running", "bool",
+                              stb_atu_get_i960_bool, NULL, NULL, NULL);
+    object_class_property_add(klass, "i960-halted", "bool",
+                              stb_atu_get_i960_bool, NULL, NULL, NULL);
+    object_class_property_add(klass, "i960-halt-reason", "str",
+                              stb_atu_get_i960_str, NULL, NULL, NULL);
+    object_class_property_add(klass, "i960-backtrace", "str",
+                              stb_atu_get_i960_str, NULL, NULL, NULL);
+    static const char *const u64s[] = {
+        "i960-icount", "i960-ip", "i960-timer0-expiries",
+        "i960-timer1-expiries", "i960-imsk", "i960-cd-video", "i960-cd-audio",
+        "i960-irq-tint0", "i960-irq-tint1", "i960-irq-xint2", "i960-irq-xint7",
+        "i960-refused", "prof-slice-ns", "prof-slices", "prof-shm-n",
+        "prof-shm-ns", "prof-mu-n", "prof-mu-ns", "i960-board-ns", "i960-idle-skipped",
+    };
+    for (int i = 0; i < ARRAY_SIZE(u64s); i++) {
+        object_class_property_add(klass, u64s[i], "uint64",
+                                  stb_atu_get_i960_u64, NULL, NULL, NULL);
+    }
 }
 
 /* ================================================================== *
@@ -1085,10 +1508,80 @@ static bool stb_v2200_is_blit_handler(uint32_t h)
  */
 static void stb_v2200_run_list(STBTulsaV2200 *s, uint32_t addr, bool replay);
 
+
+/* ---- host-time accounting (section 146) -------------------------- */
+
+static int64_t stb_prof_begin(void)
+{
+    return qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+}
+
+static void stb_prof_end(STBTulsaV2200 *s, unsigned bucket, int64_t t0)
+{
+    uint64_t dt = (uint64_t)(qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - t0);
+    STBTulsaProf *p = &s->prof[bucket];
+
+    p->ns += dt;
+    p->calls++;
+    p->ns_total += dt;
+    p->calls_total++;
+    if (dt > p->max_ns) {
+        p->max_ns = dt;
+    }
+}
+
+/*
+ * Report once a second from the field tick, which is the only thing here
+ * that runs on its own schedule.  The window is reported rather than the
+ * running total so a stall shows up as a spike instead of being averaged
+ * away over an hour of uptime.
+ */
+static void stb_prof_report(STBTulsaV2200 *s)
+{
+    static const char *const names[STB_PROF_MAX] = {
+        "submit", "list", "field", "composite", "reg"
+    };
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    uint64_t window;
+    unsigned i;
+
+    if (!s->prof_window) {
+        s->prof_window = now;
+        return;
+    }
+    window = (uint64_t)(now - s->prof_window);
+    if (window < 1000000000ULL) {
+        return;
+    }
+    for (i = 0; i < STB_PROF_MAX; i++) {
+        STBTulsaProf *p = &s->prof[i];
+
+        if (p->calls) {
+            trace_stb_tulsa_prof(s->role ?: "?", names[i], p->calls,
+                                 p->ns / 1000, p->max_ns / 1000,
+                                 (unsigned)(p->ns * 100 / window));
+        }
+        p->ns = p->max_ns = p->calls = 0;
+    }
+    s->prof_window = now;
+}
+
+static void stb_v2200_lle_field(STBTulsaV2200 *s);
+
 static void stb_v2200_scroll_tick(void *opaque)
 {
     STBTulsaV2200 *s = opaque;
+    int64_t _t0 = stb_prof_begin();
     int i;
+
+    if (s->lle) {
+        /* The microcode scrolls and replays the list itself. */
+        stb_v2200_lle_field(s);
+        timer_mod(s->field_timer, stb_field_next(&s->field_deadline));
+        stb_prof_end(s, STB_PROF_FIELD, _t0);
+        stb_prof_report(s);
+        return;
+    }
 
     for (i = 0; i < s->n_scroll; i++) {
         uint32_t base = s->scroll[i].addr;
@@ -1275,6 +1768,8 @@ static void stb_v2200_scroll_tick(void *opaque)
     }
 
     timer_mod(s->field_timer, stb_field_next(&s->field_deadline));
+    stb_prof_end(s, STB_PROF_FIELD, _t0);
+    stb_prof_report(s);
 }
 
 /*
@@ -1899,16 +2394,790 @@ static void stb_v2200_run_list(STBTulsaV2200 *s, uint32_t addr, bool replay)
     }
     s->lists_submitted++;
     /*
-     * With no microcode running, retire the list immediately: the host polls
-     * both pointers to pick a buffer that is neither current nor active, and
-     * would otherwise run out after three submissions.
+     * Retiring is stb_v2200_run_one's job now, after the work rather than
+     * before it - which is the order the board uses (section 21).  The
+     * host polls both pointers to pick a buffer that is neither current
+     * nor active, so it must still happen, just not here.
+     */
+}
+
+
+/* ------------------------------------------------------------------ */
+/* The low-level cores                                                 */
+/*                                                                     */
+/* The V2200 interpreter and Pixel Engine reach Verite memory through   */
+/* these callbacks, so they see exactly the same 16 MiB the HLE path    */
+/* and the host's PCI window do.  The core does its own big-endian      */
+/* assembly on top of these, because the RISC is big-endian (spec 2.4)  */
+/* and the microcode image is a big-endian ELF uploaded byte for byte.  */
+/*                                                                      */
+/* The HLE path above reads the same words with ldl_le_p and agrees     */
+/* with what the driver writes, which is not a contradiction: section   */
+/* 20 found that CTulsaDirectDraw's ReadVeriteMemory/WriteVeriteMemory  */
+/* are endian-aware, taking LockEndianControlAccess and consulting      */
+/* GetCurrentEndianness(), and that in mode 3 each dword is 16-bit      */
+/* word-swapped on the way through.  The swap is the aperture's, under  */
+/* driver control, not the core's.  Which means these callbacks are     */
+/* right only while the board sits in whatever mode makes host dwords   */
+/* land in RISC order - and the endian control register's location is   */
+/* still section 20's open item 4.  Everything funnels through this one */
+/* pair so that when the register turns up there is a single place to   */
+/* honour it.                                                           */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Lane mapping (section 189).  The V2200 spec, 5.4 MemEndian: "00 No
+ * Swap (default) - use for word sized data accesses; 01 B3<->B0, B2<->B1 -
+ * keeps byte data address same on x86 and V2200".  So with no swap a host
+ * dword and a RISC word are the same value, which puts the big-endian
+ * RISC's byte A at host byte A^3.  s->vram holds the no-swap host view -
+ * which is what the HLE has always read with ldl_le_p - and the core and
+ * pixel engine see it through this mapping.  The microcode upload is the
+ * one place the host uses another mode (HostToBoardMemcpy sets MemEndian
+ * to 1 and copies the ELF bytes verbatim); stb_v2200_swap_ops below
+ * applies that on the host side, so the file's words reach the RISC
+ * intact.  Measured before this: .text matched the file byte for byte
+ * while csrisc_0, written in mode 0, read back byte-reversed.
+ */
+static bool stb_v2200_io_read(STBTulsaV2200 *s, uint32_t addr, void *buf,
+                              unsigned len);
+static bool stb_v2200_io_write(STBTulsaV2200 *s, uint32_t addr,
+                               const void *buf, unsigned len);
+
+static bool stb_v2200_core_read(void *opaque, uint32_t addr, void *buf,
+                                unsigned len)
+{
+    STBTulsaV2200 *s = opaque;
+    uint8_t *b = buf;
+    unsigned i;
+
+    if (addr >= STB_V2200_RISC_IO_BASE) {
+        return stb_v2200_io_read(s, addr, buf, len);
+    }
+    if ((uint64_t)addr + len > STB_V2200_MEM_SIZE) {
+        return false;
+    }
+    if (len == 4 && !(addr & 3)) {
+        stl_be_p(b, ldl_le_p(s->vram + addr));
+        return true;
+    }
+    if (len == 2 && !(addr & 1)) {
+        stw_be_p(b, lduw_le_p(s->vram + (addr ^ 2)));
+        return true;
+    }
+    for (i = 0; i < len; i++) {
+        b[i] = s->vram[(addr + i) ^ 3];
+    }
+    return true;
+}
+
+static bool stb_v2200_core_write(void *opaque, uint32_t addr, const void *buf,
+                                 unsigned len)
+{
+    STBTulsaV2200 *s = opaque;
+    const uint8_t *b = buf;
+    unsigned i;
+
+    if (addr >= STB_V2200_RISC_IO_BASE) {
+        return stb_v2200_io_write(s, addr, buf, len);
+    }
+    if ((uint64_t)addr + len > STB_V2200_MEM_SIZE) {
+        return false;
+    }
+    s->lle_mem_writes++;
+    if (len == 4 && !(addr & 3)) {
+        stl_le_p(s->vram + addr, ldl_be_p(b));
+        return true;
+    }
+    if (len == 2 && !(addr & 1)) {
+        stw_le_p(s->vram + (addr ^ 2), lduw_be_p(b));
+        return true;
+    }
+    for (i = 0; i < len; i++) {
+        s->vram[(addr + i) ^ 3] = b[i];
+    }
+    return true;
+}
+
+/*
+ * The native IO registers as the RISC sees them: 0xffe00000 + (IO << 3)
+ * (section 137.1), backed by the same latches the host reaches at BAR2
+ * 0x20000 + IO.  CRTCCtl carries FrameDisplayed (b14) and EVENFRAME (b16),
+ * which the field tick drives; CRTCStatus b21:11 is the beam line, here
+ * derived from instructions retired this field, like the harness does.
+ */
+static uint32_t stb_v2200_io_reg(STBTulsaV2200 *s, unsigned io)
+{
+    if (io == STB_V2200_IO_CRTCSTATUS) {
+        uint64_t line = s->lle_field_steps
+            ? s->lle_fstep * STB_V2200_CRTC_LINES / s->lle_field_steps : 0;
+
+        if (line >= STB_V2200_CRTC_LINES) {
+            line = STB_V2200_CRTC_LINES - 1;
+        }
+        return (uint32_t)line << 11;
+    }
+    if (io == STB_V2200_IO_COMM) {
+        return (ldl_le_p(s->regfile + 0x20040) & 0xff00ffff) |
+               ((s->regfile[0x20042] & 0x0f) |
+                (s->core.reg[V2200_R_FLAG] & 0xf0)) << 16;
+    }
+    return ldl_le_p(s->regfile + 0x20000 + (io & ~3u));
+}
+
+static bool stb_v2200_io_read(STBTulsaV2200 *s, uint32_t addr, void *buf,
+                              unsigned len)
+{
+    uint32_t off = addr - STB_V2200_RISC_IO_BASE;
+    unsigned io = off >> 3;
+    uint32_t v;
+    uint8_t *b = buf;
+    unsigned i;
+
+    if (off >= STB_V2200_RISC_PIX_OFF &&
+        off < STB_V2200_RISC_PIX_OFF + (256u << 3)) {
+        /*
+         * Pixel-engine registers read back at 0xffe00800 + (index << 3):
+         * InterruptHandler saves SrcBase, SrcMode, ... from here before it
+         * touches the engine, and LoopFinished restores them with spri.
+         * The value returned is the last one written (believed: the
+         * harness never modelled the window, it read 0).
+         */
+        v = s->core.pix[((off - STB_V2200_RISC_PIX_OFF) >> 3) & 0xff];
+    } else if (off >= (0x100u << 3)) {
+        return false;
+    } else {
+        v = stb_v2200_io_reg(s, io & ~3u);
+        if (len < 4) {
+            /* IO byte registers sit one per (IO << 3): take that lane. */
+            v >>= 8 * (io & 3);
+        }
+    }
+    /* Big-endian, as the core assembles it. */
+    for (i = 0; i < len; i++) {
+        b[i] = v >> (8 * (len - 1 - i));
+    }
+    s->lle_io_reads++;
+    return true;
+}
+
+static bool stb_v2200_io_write(STBTulsaV2200 *s, uint32_t addr,
+                               const void *buf, unsigned len)
+{
+    uint32_t off = addr - STB_V2200_RISC_IO_BASE;
+    unsigned io = (off >> 3) & ~3u;
+    const uint8_t *b = buf;
+    uint32_t v = 0;
+    unsigned i;
+
+    if (len > 4) {
+        return false;
+    }
+    for (i = 0; i < len; i++) {
+        v = (v << 8) | b[i];
+    }
+    if (len < 4 && off < (0x100u << 3)) {
+        /* A byte (or half) register, e.g. the RAMDAC at IO 0xb0..0xb7. */
+        stn_le_p(s->regfile + 0x20000 + (off >> 3), len, v);
+        s->lle_io_writes++;
+        return true;
+    }
+    if (off >= STB_V2200_RISC_PIX_OFF &&
+        off < STB_V2200_RISC_PIX_OFF + (256u << 3)) {
+        unsigned idx = ((off - STB_V2200_RISC_PIX_OFF) >> 3) & 0xff;
+
+        s->core.pix[idx] = v;
+        v2200_pix_spr(&s->pix, idx, v);
+        s->lle_io_writes++;
+        return true;
+    }
+    if (off >= (0x100u << 3)) {
+        return false;
+    }
+    s->lle_io_writes++;
+    switch (io) {
+    case STB_V2200_IO_FRAMEBASEB:
+    case STB_V2200_IO_FRAMEBASEA:
+        stl_le_p(s->regfile + 0x20000 + io, v);
+        /*
+         * SetFrameBase (0x3c3c) stores slot+16 to FrameBaseB and slot+20
+         * to FrameBaseA; the HLE took the same two words as frame_base[0]
+         * and [1], and the compositor reads those.
+         */
+        if (io == STB_V2200_IO_FRAMEBASEB) {
+            s->frame_base[0] = v;
+        } else {
+            s->frame_base[1] = v;
+            /* A FrameBaseA write clears FrameDisplayed (section 137.2). */
+            s->regfile[0x20000 + STB_V2200_IO_CRTCCTL + 1] &= ~0x40;
+            trace_stb_v2200_framebase(s->role ?: "?", s->frame_base[0],
+                                      s->frame_base[1]);
+        }
+        qatomic_set(&s->lle_drew, true);
+        break;
+    case STB_V2200_IO_CRTCSTATUS:
+        break;                  /* read only */
+    default:
+        stl_le_p(s->regfile + 0x20000 + io, v);
+        break;
+    }
+    return true;
+}
+
+/* Copy the displayed frame (both field bases) to the scan-out buffer. */
+static void stb_v2200_lle_snapshot(STBTulsaV2200 *s)
+{
+    uint32_t f0 = s->frame_base[0], f1 = s->frame_base[1];
+    uint32_t base = MIN(f0, f1), pitch = f0 > f1 ? f0 - f1 : f1 - f0;
+    uint64_t len = (uint64_t)pitch * STB_V2200_CRTC_LINES;
+
+    if (!s->disp || !pitch || base >= STB_V2200_MEM_SIZE) {
+        return;
+    }
+    len = MIN(len, (uint64_t)STB_V2200_MEM_SIZE - base);
+    /*
+     * Section 196: copy and report only the lines that changed.  Marking the
+     * whole raster dirty every field made every console refresh recompose and
+     * re-upload both 720x480 displays, which is where LLE spent its main-loop
+     * time; the compositor already takes damage rectangles (section 87.7).
+     */
+    {
+        uint64_t off;
+        uint32_t y0 = UINT32_MAX, y1 = 0, row = 0;
+
+        for (off = 0; off < len; off += pitch, row++) {
+            size_t n = MIN((uint64_t)pitch, len - off);
+
+            if (memcmp(s->disp + base + off, s->vram + base + off, n)) {
+                memcpy(s->disp + base + off, s->vram + base + off, n);
+                y0 = MIN(y0, row);
+                y1 = MAX(y1, row + 1);
+            }
+        }
+        /*
+         * Rows are snapshot rows; lle_field() maps them to display lines.
+         * A first snapshot, or one of a different frame (page flip, new
+         * pitch), invalidates everything the compositor last read.
+         */
+        if (!qatomic_read(&s->disp_valid) || base != s->lle_snap_base ||
+            pitch != s->lle_snap_pitch) {
+            y0 = 0;
+            y1 = STB_V2200_CRTC_LINES;
+        }
+        s->lle_snap_base = base;
+        s->lle_snap_pitch = pitch;
+        if (y1 > y0) {
+            uint32_t old = qatomic_read(&s->lle_dirty_rows), want, seen;
+
+            for (;;) {
+                want = old ? (MIN(old >> 16, y0) << 16) | MAX(old & 0xffff, y1)
+                           : (y0 << 16) | y1;
+                seen = qatomic_cmpxchg(&s->lle_dirty_rows, old, want);
+                if (seen == old) {
+                    break;
+                }
+                old = seen;
+            }
+        }
+    }
+    qatomic_set(&s->disp_valid, 1);
+    s->lle_snapshots++;
+}
+
+static void stb_v2200_pix_spr_cb(void *opaque, unsigned index, uint32_t val)
+{
+    STBTulsaV2200 *s = opaque;
+
+    v2200_pix_spr(&s->pix, index, val);
+}
+
+static void stb_v2200_engine_cb(void *opaque, struct V2200Core *c,
+                                unsigned op, unsigned d, unsigned s2,
+                                unsigned s1)
+{
+    STBTulsaV2200 *s = opaque;
+
+    v2200_pix_engine(&s->pix, c, op, d, s2, s1);
+    qatomic_set(&s->lle_drew, true);
+}
+
+/*
+ * The command FIFO (BAR2 +0x0, with byte-swapping aliases at +4/+8/+0xc).
+ * Measured on a Hollywood boot: per chip, the context packet 0, 0xc00, 0,
+ * 0x1800 that csrisc_0 at 0x800 turns into "jmprl 0x1800" (twice, one per
+ * board init), then 0x3d OverlayInterruptsOn and 0x4c SetPaletteMode
+ * with 0x1082.  Nothing else.
+ */
+static unsigned stb_v2200_fifo_count(STBTulsaV2200 *s)
+{
+    return s->fifo_head - s->fifo_tail;
+}
+
+static bool stb_v2200_fifo_in(void *opaque, uint32_t *out)
+{
+    STBTulsaV2200 *s = opaque;
+
+    if (!stb_v2200_fifo_count(s)) {
+        return false;
+    }
+    *out = s->fifo[s->fifo_tail++ % STB_V2200_FIFO_DEPTH];
+    return true;
+}
+
+static bool stb_v2200_fifo_peek(void *opaque, uint32_t *out)
+{
+    STBTulsaV2200 *s = opaque;
+
+    if (!stb_v2200_fifo_count(s)) {
+        return false;
+    }
+    *out = s->fifo[s->fifo_tail % STB_V2200_FIFO_DEPTH];
+    return true;
+}
+
+static bool stb_v2200_fifo_out(void *opaque, uint32_t v)
+{
+    /* No host reader of the output FIFO has been seen; drop, never stall. */
+    return true;
+}
+
+static void stb_v2200_lle_init_core(STBTulsaV2200 *s)
+{
+    v2200_pix_reset(&s->pix);
+    s->pix.read = stb_v2200_core_read;
+    s->pix.write = stb_v2200_core_write;
+    s->pix.opaque = s;
+    /* Section 192: the engine's direct view, same lane map as the callbacks. */
+    s->pix.mem = s->vram;
+    s->pix.mem_size = STB_V2200_MEM_SIZE;
+    s->pix.mem_lanes = 3;
+
+    s->core.read = stb_v2200_core_read;
+    s->core.write = stb_v2200_core_write;
+    s->core.fifo_in = stb_v2200_fifo_in;
+    s->core.fifo_peek = stb_v2200_fifo_peek;
+    s->core.fifo_out = stb_v2200_fifo_out;
+    s->core.pix_write = stb_v2200_pix_spr_cb;
+    s->core.engine = stb_v2200_engine_cb;
+    s->core.opaque = s;
+    v2200_reset(&s->core, 0);
+    s->lle_in_irq = false;
+    s->fifo_head = s->fifo_tail = 0;
+    s->lle_running = false;
+}
+
+static bool stb_v2200_lle_held(STBTulsaV2200 *s)
+{
+    return s->regfile[STB_V2200_RISC_CTRL] & (STB_V2200_SOFTRESET |
+                                              STB_V2200_HOLDRISC);
+}
+
+/*
+ * Run the core until it has nothing to do: back in DispatchLoop with the
+ * FIFO empty and no armed field interrupt pending, stalled on an empty
+ * FIFO, held by the host, halted, or out of budget (a WaitFlip or
+ * BeamTest wait that only the next field ends).  Counted by PC, so what
+ * the microcode did is an observation (lle-* properties).
+ */
+static void stb_v2200_lle_run(STBTulsaV2200 *s, uint64_t budget)
+{
+    uint64_t steps = 0, stalls0 = s->core.stalls;
+    uint64_t engine0 = s->core.engine_ops;
+    bool finished = false;
+    const char *why = "budget";
+
+    if (!s->lle_running || stb_v2200_lle_held(s)) {
+        return;
+    }
+    s->lle_last_idle = 0;
+    while (steps < budget) {
+        uint32_t pc = s->core.pc;
+
+        if (s->core.halted) {
+            why = "halted";
+            break;
+        }
+        switch (pc) {
+        case STB_V2200_UC_INTERRUPT:
+            s->lle_irqs++;
+            s->lle_irq_slots0 = s->lle_slot_runs;
+            s->lle_in_irq = true;
+            s->lle_irq_fstep0 = s->lle_fstep;
+            break;
+        case STB_V2200_UC_RFI:
+            s->lle_slot_runs++;
+            break;
+        case STB_V2200_UC_FINISHED:
+            s->lle_finished++;
+            s->lle_in_irq = false;
+            finished = true;
+            trace_stb_v2200_lle_frame(s->role ?: "?",
+                                      ldl_le_p(s->vram + STB_V2200_CMD_ACTIVE),
+                                      s->lle_slot_runs - s->lle_irq_slots0,
+                                      !!(ldl_le_p(s->regfile + 0x20000 +
+                                                  STB_V2200_IO_CRTCCTL) &
+                                         STB_V2200_CRTCCTL_EVENFRAME),
+                                      s->lle_irq_fstep0, s->lle_fstep);
+            stb_v2200_lle_snapshot(s);
+            break;
+        case STB_V2200_UC_DISPATCH:
+            if (finished && !s->lle_last_idle) {
+                s->lle_last_idle = steps;
+            }
+            if (!stb_v2200_fifo_count(s) &&
+                !((s->core.reg[V2200_R_RISCINTR] & V2200_INTR_VERT) &&
+                  (s->core.reg[V2200_R_FLAG] & STB_V2200_FLAG_ARMED))) {
+                why = "idle";
+                goto out;
+            }
+            break;
+        }
+        steps++;
+        s->lle_fstep++;
+        if (!v2200_step(&s->core)) {
+            why = "halted";
+            break;
+        }
+        if (s->core.stalls != stalls0) {
+            why = "fifo-stall";
+            break;
+        }
+    }
+out:
+    s->lle_steps += steps;
+    s->lle_last_steps = steps;
+    if (s->core.engine_ops != engine0) {
+        qatomic_set(&s->lle_drew, true);
+    }
+    trace_stb_v2200_lle_run(s->role ?: "?", steps, s->core.pc, why,
+                            stb_v2200_fifo_count(s));
+    if (s->core.halted && !s->lle_halt_seen) {
+        s->lle_halt_seen = true;
+        s->lle_halts++;
+        trace_stb_v2200_lle_halt(s->role ?: "?", s->core.halt_pc,
+                                 s->core.halt_word,
+                                 s->core.halt_reason ?: "?");
+        qemu_log_mask(LOG_UNIMP,
+                      "stb-tulsa: v2200(%s) microcode halted at %08x: %s\n",
+                      s->role ?: "?", s->core.halt_pc,
+                      s->core.halt_reason ?: "?");
+    }
+}
+
+/*
+ * Threading (section 189).  Run inline in the main loop, the cores held
+ * the BQL for ~90% of wall time once Hollywood's lists were live (rgb
+ * 9 ms per field: the pixel work of a 720x240 OverlayScale per field),
+ * which starved the guest's NIC - SQL and ping both died.  So each V2200
+ * runs on its own thread, like the i960 board, and never takes the BQL:
+ * Verite memory is plain RAM, and everything else the core shares with
+ * the vCPU (FIFO, DebugReg, the core's registers for force-steps and
+ * readRF, the IO latches) is under lle_lock.  Lock order BQL -> lle_lock;
+ * the thread takes only lle_lock, in chunks, so a host register access
+ * waits at most one chunk.  lle-thread=off keeps everything on the main
+ * loop (a bottom half and the field timer), for comparison.
+ */
+static void stb_v2200_lle_lock(STBTulsaV2200 *s)
+{
+    if (s->lle_thread_on) {
+        /* Announce ourselves so the thread steps aside between chunks. */
+        qatomic_inc(&s->lle_waiters);
+        qemu_mutex_lock(&s->lle_lock);
+        qatomic_dec(&s->lle_waiters);
+    }
+}
+
+static void stb_v2200_lle_unlock(STBTulsaV2200 *s)
+{
+    if (s->lle_thread_on) {
+        qemu_mutex_unlock(&s->lle_lock);
+    }
+}
+
+/* Ask for `steps` more instructions; caller holds lle_lock. */
+static void stb_v2200_lle_kick(STBTulsaV2200 *s, uint64_t steps)
+{
+    if (s->lle_thread_on) {
+        if (s->lle_want < steps) {
+            s->lle_want = steps;
+        }
+        qemu_cond_signal(&s->lle_cond);
+    } else {
+        qemu_bh_schedule(s->lle_bh);
+    }
+}
+
+static void stb_v2200_lle_bh(void *opaque)
+{
+    STBTulsaV2200 *s = opaque;
+
+    stb_v2200_lle_run(s, STB_V2200_LLE_KICK_STEPS);
+}
+
+/*
+ * The vertical, applied by whoever owns the core: the field timer itself
+ * when there is no thread, otherwise the thread, which the timer only
+ * flags (section 190: taking lle_lock in the timer made the rgb field
+ * path wait out the thread's pixel work, 635 ms per second of main loop).
+ * Caller holds lle_lock (or runs without the thread).
+ */
+static void stb_v2200_lle_vertical(STBTulsaV2200 *s)
+{
+    uint8_t *cc = s->regfile + 0x20000 + STB_V2200_IO_CRTCCTL;
+    uint32_t ctl = ldl_le_p(cc);
+
+    ctl |= STB_V2200_CRTCCTL_FRAMEDISPLAYED;
+    ctl ^= STB_V2200_CRTCCTL_EVENFRAME;
+    stl_le_p(cc, ctl);
+    s->lle_fields++;
+    s->lle_fstep = 0;
+    if (s->lle_running) {
+        s->core.reg[V2200_R_RISCINTR] |= V2200_INTR_VERT;
+    }
+}
+
+static void *stb_v2200_lle_thread(void *opaque)
+{
+    STBTulsaV2200 *s = opaque;
+    uint64_t want = 0;
+
+    qemu_mutex_lock(&s->lle_lock);
+    for (;;) {
+        /*
+         * Section 191: never move the vertical (EVENFRAME, VertIntr) while
+         * a pass over the list is in progress.  When the thread ran late,
+         * the parity flipped between slot 1 (transparent field fill) and
+         * the guide slots, so one field's lines were left transparent at
+         * LoopFinished and the snapshot published a green-striped grid.
+         * A late pass just finishes in the field it started in.
+         */
+        if (s->lle_in_irq && qatomic_read(&s->lle_field_req)) {
+            if (!want && s->lle_running && !s->core.halted &&
+                !stb_v2200_lle_held(s)) {
+                want = s->lle_field_steps;      /* finish the late pass */
+                s->lle_late++;
+            }
+        } else if (qatomic_xchg(&s->lle_field_req, 0)) {
+            stb_v2200_lle_vertical(s);
+            if (s->lle_running) {
+                want = MAX(want, s->lle_field_steps);
+            }
+        }
+        if (s->lle_want) {
+            want = MAX(want, s->lle_want);
+            s->lle_want = 0;
+        }
+        if (!want) {
+            /* Timed, so a wakeup posted without the lock is never lost. */
+            qemu_cond_timedwait(&s->lle_cond, &s->lle_lock, 5);
+            continue;
+        }
+        {
+            uint64_t chunk = MIN(want, STB_V2200_LLE_CHUNK);
+            uint64_t before = s->lle_steps;
+
+            stb_v2200_lle_run(s, chunk);
+            want -= chunk;
+            if (s->lle_steps - before < chunk) {
+                want = 0;       /* idle, stalled, held or halted */
+                s->lle_thread_runs++;
+            }
+        }
+        /* Step aside for a vCPU register access between chunks. */
+        if (qatomic_read(&s->lle_waiters)) {
+            qemu_mutex_unlock(&s->lle_lock);
+            while (qatomic_read(&s->lle_waiters)) {
+                g_thread_yield();
+            }
+            qemu_mutex_lock(&s->lle_lock);
+        }
+    }
+    return NULL;
+}
+
+/*
+ * One field of the card's own time (section 189).  On hardware the
+ * vertical retrace raises VertIntr in riscintr, the CRTC sets
+ * FrameDisplayed and flips EVENFRAME, and the RISC - armed by
+ * OverlayInterruptsOn - walks the current list in InterruptHandler.  The
+ * list is the board's program and runs every field, which is what the
+ * HLE's replay imitates; here the microcode does it.
+ */
+static void stb_v2200_lle_field(STBTulsaV2200 *s)
+{
+    /*
+     * What reached the scan-out since the last tick goes to the compositor:
+     * the lines the snapshot changed (section 196), or everything while
+     * there is no snapshot yet and the compositor reads live memory.
+     */
+    if (qatomic_xchg(&s->lle_drew, false) && !qatomic_read(&s->disp_valid)) {
+        stb_v2200_mark_dirty(s, 0, 0, STB_V2200_DISP_W, STB_V2200_DISP_H);
+        s->lle_dirty_lines += STB_V2200_DISP_H;
+    }
+    {
+        uint32_t r = qatomic_xchg(&s->lle_dirty_rows, 0);
+
+        /*
+         * Snapshot row -> display line.  The YUV plane's origin includes
+         * the blanking (STB_V2200_BLANK_Y lines, section 99.16), so its
+         * line y is snapshot row y + BLANK_Y; the RGB plane's is not.
+         */
+        int off = (s->role && !strcmp(s->role, "yuv")) ? STB_V2200_BLANK_Y : 0;
+        int r0 = (int)(r >> 16) - off, r1 = (int)(r & 0xffff) - off;
+
+        r0 = MAX(r0, 0);
+        r1 = MIN(r1, STB_V2200_DISP_H);
+        if (r && r1 > r0) {
+            stb_v2200_mark_dirty(s, 0, r0, STB_V2200_DISP_W, r1 - r0);
+            s->lle_dirty_lines += r1 - r0;
+        }
+    }
+    if (s->lle_thread_on) {
+        /* No lock here: flag the vertical and wake the thread. */
+        qatomic_set(&s->lle_field_req, 1);
+        qemu_cond_signal(&s->lle_cond);
+        return;
+    }
+    stb_v2200_lle_vertical(s);
+    if (s->lle_running) {
+        stb_v2200_lle_run(s, s->lle_field_steps);
+    }
+}
+
+static void stb_v2200_run_one(STBTulsaV2200 *s, uint32_t addr)
+{
+    int64_t t0 = stb_prof_begin();
+
+    stb_v2200_run_list(s, addr, false);
+    stb_prof_end(s, STB_PROF_LIST, t0);
+    /*
+     * Retire only now.  Section 21: the board executes the list and then
+     * stores its address to 0x6CFC, and the driver chooses its next
+     * buffer by polling for one that is neither current nor active.
+     * Retiring at submission time - which is what a synchronous model
+     * has to do - tells the guest the work is finished before it is.
      */
     s->cmd_active = addr;
 }
 
+/*
+ * Lists run out of line, in a bottom half.  The point is not that the
+ * work gets cheaper - it is the same work - but that it stops happening
+ * inside the vCPU thread with the guest frozen on the store that
+ * submitted it.  Section 147.4 measured a single list at 42.7ms, two and
+ * a half fields of dead guest; here the store returns at once and the
+ * guest keeps executing while the main loop catches up.
+ */
+/*
+ * The LLE core's state over QOM, so a live session can tell executing
+ * from halted from idle without a trace (section 189):
+ *   qom-get /machine/peripheral/tulsa/v2200-rgb lle-halted
+ */
+static bool stb_v2200_get_lle_halted(Object *obj, Error **errp)
+{
+    return STB_TULSA_V2200(obj)->core.halted;
+}
+
+static bool stb_v2200_get_lle_running(Object *obj, Error **errp)
+{
+    return STB_TULSA_V2200(obj)->lle_running;
+}
+
+static char *stb_v2200_get_lle_halt_reason(Object *obj, Error **errp)
+{
+    STBTulsaV2200 *s = STB_TULSA_V2200(obj);
+
+    return g_strdup(s->core.halt_reason ?: "");
+}
+
+static void stb_v2200_lle_props(STBTulsaV2200 *s)
+{
+    Object *o = OBJECT(s);
+    static const struct {
+        const char *name;
+        size_t off;
+    } u64[] = {
+        { "lle-lists",      offsetof(STBTulsaV2200, lle_lists) },
+        { "lle-starts",     offsetof(STBTulsaV2200, lle_starts) },
+        { "lle-halts",      offsetof(STBTulsaV2200, lle_halts) },
+        { "lle-steps",      offsetof(STBTulsaV2200, lle_steps) },
+        { "lle-last-steps", offsetof(STBTulsaV2200, lle_last_steps) },
+        { "lle-last-idle",  offsetof(STBTulsaV2200, lle_last_idle) },
+        { "lle-irqs",       offsetof(STBTulsaV2200, lle_irqs) },
+        { "lle-slot-runs",  offsetof(STBTulsaV2200, lle_slot_runs) },
+        { "lle-finished",   offsetof(STBTulsaV2200, lle_finished) },
+        { "lle-icount",     offsetof(STBTulsaV2200, core.icount) },
+        { "lle-stalls",     offsetof(STBTulsaV2200, core.stalls) },
+        { "lle-engine-ops", offsetof(STBTulsaV2200, core.engine_ops) },
+        { "lle-forced",     offsetof(STBTulsaV2200, lle_forced) },
+        { "lle-resets",     offsetof(STBTulsaV2200, lle_resets) },
+        { "lle-fifo-words", offsetof(STBTulsaV2200, lle_fifo_words) },
+        { "lle-fifo-lost",  offsetof(STBTulsaV2200, lle_fifo_lost) },
+        { "lle-fields",     offsetof(STBTulsaV2200, lle_fields) },
+        { "lle-io-reads",   offsetof(STBTulsaV2200, lle_io_reads) },
+        { "lle-io-writes",  offsetof(STBTulsaV2200, lle_io_writes) },
+        { "lle-mem-writes", offsetof(STBTulsaV2200, lle_mem_writes) },
+        { "lle-swapped-bytes", offsetof(STBTulsaV2200, lle_swapped_bytes) },
+        { "lle-pix-writes", offsetof(STBTulsaV2200, core.pix_writes) },
+        { "lle-thread-runs", offsetof(STBTulsaV2200, lle_thread_runs) },
+        { "lle-snapshots",  offsetof(STBTulsaV2200, lle_snapshots) },
+        { "lle-dirty-lines", offsetof(STBTulsaV2200, lle_dirty_lines) },
+        { "lle-late",       offsetof(STBTulsaV2200, lle_late) },
+    };
+    unsigned i;
+
+    for (i = 0; i < ARRAY_SIZE(u64); i++) {
+        object_property_add_uint64_ptr(o, u64[i].name,
+                                       (uint64_t *)((char *)s + u64[i].off),
+                                       OBJ_PROP_FLAG_READ);
+    }
+    object_property_add_uint32_ptr(o, "lle-pc", &s->core.pc,
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(o, "lle-halt-pc", &s->core.halt_pc,
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(o, "lle-halt-word", &s->core.halt_word,
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(o, "lle-riscintr",
+                                   &s->core.reg[V2200_R_RISCINTR],
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(o, "lle-flag", &s->core.reg[V2200_R_FLAG],
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(o, "lle-last-list", &s->lle_last_list,
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_bool(o, "lle-halted", stb_v2200_get_lle_halted, NULL);
+    object_property_add_bool(o, "lle-running", stb_v2200_get_lle_running,
+                             NULL);
+    object_property_add_str(o, "lle-halt-reason",
+                            stb_v2200_get_lle_halt_reason, NULL);
+}
+
+static void stb_v2200_list_bh(void *opaque)
+{
+    STBTulsaV2200 *s = opaque;
+
+    while (s->pend_tail != s->pend_head) {
+        uint32_t addr = s->pending[s->pend_tail % STB_V2200_PENDING];
+
+        s->pend_tail++;
+        stb_v2200_run_one(s, addr);
+    }
+}
+
 static void stb_v2200_decode_list(STBTulsaV2200 *s, uint32_t addr)
 {
-    stb_v2200_run_list(s, addr, false);
+    if (s->pend_head - s->pend_tail >= STB_V2200_PENDING) {
+        /*
+         * The queue is as deep as the driver has buffers, so this means
+         * the host is submitting faster than the model can draw.  Run it
+         * inline rather than drop it: a lost list is a frame that never
+         * updates, which is far harder to recognise than a stall.
+         */
+        stb_v2200_run_one(s, addr);
+        return;
+    }
+    s->pending[s->pend_head % STB_V2200_PENDING] = addr;
+    s->pend_head++;
+    qemu_bh_schedule(s->list_bh);
 }
 
 /*
@@ -1922,6 +3191,23 @@ static void stb_v2200_decode_list(STBTulsaV2200 *s, uint32_t addr)
 static void stb_v2200_risc_exec(STBTulsaV2200 *s, uint32_t insn)
 {
     uint8_t op = insn >> 24;
+
+    if (s->lle) {
+        /*
+         * Section 189: the interpreter itself executes what the driver
+         * force-steps - loads, stores, jumps and the arithmetic the stub
+         * ignored (addif, spri, or) - against the same lane-mapped memory
+         * the running microcode uses.  A host step also clears a halt, as
+         * stepping a halted part does.
+         */
+        s->core.halted = false;
+        s->lle_halt_seen = false;
+        v2200_exec(&s->core, insn);
+        s->lle_forced++;
+        s->risc_steps++;
+        trace_stb_v2200_risc_step(s->role ?: "?", insn, op);
+        return;
+    }
     uint8_t rd = (insn >> 16) & 0xff;
     uint8_t rs = (insn >> 8) & 0xff;
     uint8_t ra = insn & 0xff;
@@ -1969,7 +3255,106 @@ static void stb_v2200_risc_exec(STBTulsaV2200 *s, uint32_t insn)
     trace_stb_v2200_risc_step(s->role ?: "?", insn, op);
 }
 
-static uint64_t stb_v2200_reg_read(void *opaque, hwaddr addr, unsigned size)
+/*
+ * The host side of the LLE core (section 189): MemEndian (+0x20043) picks
+ * the BAR0 lane swap, the FIFO ports feed the core, and DebugReg
+ * (+0x20048: SoftReset b0, HoldRISC b1, StepRISC b2) resets, holds and
+ * releases it.  The first release after the driver has force-stepped the
+ * core is when the microcode starts running for real.
+ */
+static void stb_v2200_lle_reg_write(STBTulsaV2200 *s, hwaddr addr,
+                                    uint64_t val, unsigned size)
+{
+    if (addr <= STB_V2200_MEMENDIAN && addr + size > STB_V2200_MEMENDIAN) {
+        uint8_t mode = s->regfile[STB_V2200_MEMENDIAN] & 3;
+
+        s->memendian = mode;
+        memory_region_set_enabled(&s->swapwin, mode != 0);
+        trace_stb_v2200_memendian(s->role ?: "?", mode);
+    }
+    if (addr < STB_V2200_FIFO_PORTS && size == 4) {
+        uint32_t w = val;
+
+        switch (addr & 0xc) {
+        case 0x4:
+            w = bswap32(w);
+            break;
+        case 0x8:
+            w = ((w & 0x00ff00ffu) << 8) | ((w >> 8) & 0x00ff00ffu);
+            break;
+        case 0xc:
+            w = (w << 16) | (w >> 16);
+            break;
+        }
+        if (stb_v2200_fifo_count(s) >= STB_V2200_FIFO_DEPTH) {
+            s->lle_fifo_lost++;
+        } else {
+            s->fifo[s->fifo_head++ % STB_V2200_FIFO_DEPTH] = w;
+            s->lle_fifo_words++;
+        }
+        trace_stb_v2200_fifo(s->role ?: "?", w, stb_v2200_fifo_count(s));
+        stb_v2200_lle_kick(s, STB_V2200_LLE_KICK_STEPS);
+    }
+    if (addr <= STB_V2200_RISC_CTRL && addr + size > STB_V2200_RISC_CTRL) {
+        uint8_t ctl = s->regfile[STB_V2200_RISC_CTRL];
+
+        if (ctl & STB_V2200_SOFTRESET) {
+            stb_v2200_lle_init_core(s);
+            s->lle_resets++;
+        } else if (!(ctl & STB_V2200_HOLDRISC) && !s->lle_running &&
+                   s->risc_steps) {
+            s->lle_running = true;
+            s->lle_starts++;
+        }
+        if (!(ctl & (STB_V2200_HOLDRISC | STB_V2200_SOFTRESET))) {
+            stb_v2200_lle_kick(s, STB_V2200_LLE_KICK_STEPS);
+        }
+    }
+}
+
+/*
+ * BAR0 while MemEndian is not 0: the host's byte lane b of each dword
+ * lands on lane perm(b) of the no-swap view - b^3 for mode 1 (bytes keep
+ * their address on both sides), b^1 for 2, b^2 for 3 (spec 5.4).
+ * Enabled only for the duration of a non-zero mode, which in practice is
+ * the microcode upload.
+ */
+static uint64_t stb_v2200_swap_read(void *opaque, hwaddr addr, unsigned size)
+{
+    STBTulsaV2200 *s = opaque;
+    unsigned x = (s->memendian == 1) ? 3 : (s->memendian == 2) ? 1 : 2;
+    uint64_t v = 0;
+    unsigned i;
+
+    for (i = 0; i < size; i++) {
+        v |= (uint64_t)s->vram[(addr + i) ^ x] << (8 * i);
+    }
+    return v;
+}
+
+static void stb_v2200_swap_write(void *opaque, hwaddr addr, uint64_t val,
+                                 unsigned size)
+{
+    STBTulsaV2200 *s = opaque;
+    unsigned x = (s->memendian == 1) ? 3 : (s->memendian == 2) ? 1 : 2;
+    unsigned i;
+
+    for (i = 0; i < size; i++) {
+        s->vram[(addr + i) ^ x] = val >> (8 * i);
+    }
+    s->lle_swapped_bytes += size;
+}
+
+static const MemoryRegionOps stb_v2200_swap_ops = {
+    .read = stb_v2200_swap_read,
+    .write = stb_v2200_swap_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl  = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static uint64_t stb_v2200_reg_read_inner(void *opaque, hwaddr addr,
+                                         unsigned size)
 {
     STBTulsaV2200 *s = opaque;
     uint32_t val;
@@ -1993,6 +3378,28 @@ static uint64_t stb_v2200_reg_read(void *opaque, hwaddr addr, unsigned size)
          * anything but empty: report it permanently wide open.
          */
         val = STB_V2200_FIFO_FREE;
+        if (s->lle) {
+            unsigned room = STB_V2200_FIFO_DEPTH - stb_v2200_fifo_count(s);
+
+            if (room < 4 && s->lle_running) {
+                /* The host spins here; make sure the core is draining. */
+                stb_v2200_lle_kick(s, STB_V2200_LLE_KICK_STEPS);
+            }
+            /* FIFOINFREE, FIFOOUTVALID 0, COMM, MEMENDIAN */
+            val = MIN(room, STB_V2200_FIFO_FREE) |
+                  (uint32_t)((s->regfile[0x20042] & 0x0f) |
+                             (s->core.reg[V2200_R_FLAG] & 0xf0)) << 16 |
+                  (uint32_t)s->regfile[STB_V2200_MEMENDIAN] << 24;
+            val = extract32(val, 0, size * 8);
+        }
+        break;
+
+    case 0x20042:
+        /* COMM: SysStatus from the host, RISCStatus = the RISC's Flag 7:4. */
+        val = ldn_le_p(s->regfile + addr, size);
+        if (s->lle) {
+            val = (val & ~0xf0u) | (s->core.reg[V2200_R_FLAG] & 0xf0);
+        }
         break;
 
     case STB_V2200_RISC_STAT:
@@ -2023,7 +3430,7 @@ static uint64_t stb_v2200_reg_read(void *opaque, hwaddr addr, unsigned size)
          */
         switch (s->regfile[STB_V2200_RISC_MODE]) {
         case STB_V2200_RISC_MODE_RF:
-            val = s->rf[s->rf_sel];
+            val = s->lle ? s->core.reg[s->rf_sel] : s->rf[s->rf_sel];
             break;
         case STB_V2200_RISC_MODE_PC:
             /*
@@ -2031,7 +3438,7 @@ static uint64_t stb_v2200_reg_read(void *opaque, hwaddr addr, unsigned size)
              * register reads the address the bootstrap was placed at, which
              * is where v1krisc_start's final jump sent the core.
              */
-            val = s->risc_pc;
+            val = s->lle ? s->core.pc : s->risc_pc;
             break;
         default:
             val = ldn_le_p(s->regfile + addr, size);
@@ -2048,7 +3455,7 @@ static uint64_t stb_v2200_reg_read(void *opaque, hwaddr addr, unsigned size)
     return val;
 }
 
-static void stb_v2200_reg_write(void *opaque, hwaddr addr, uint64_t val,
+static void stb_v2200_reg_write_inner(void *opaque, hwaddr addr, uint64_t val,
                                 unsigned size)
 {
     STBTulsaV2200 *s = opaque;
@@ -2069,7 +3476,76 @@ static void stb_v2200_reg_write(void *opaque, hwaddr addr, uint64_t val,
         stb_v2200_risc_exec(s, ldl_le_p(s->regfile + STB_V2200_RISC_DATA));
     }
 
+    if (s->lle) {
+        stb_v2200_lle_reg_write(s, addr, val, size);
+    }
+
     trace_stb_v2200_reg_write(s->role ?: "?", addr, val);
+}
+
+/*
+ * Which BAR2 accesses touch state the LLE thread owns.  Measured on
+ * 7231e4666a: prof-reg 424 s over 53,106 calls, 8 ms per access, because
+ * every access - including the plain latches Hollywood polls constantly
+ * (MemEndian via GetCurrentEndianness, CRTCVert) - queued on lle_lock
+ * behind the thread's pixel work while the vCPU held the BQL.  Only the
+ * FIFO ports, FIFOINFREE..COMM, DebugReg and the debug port need the lock;
+ * MemEndian writes do too (they flip the swap window) but its reads don't.
+ */
+static bool stb_v2200_reg_needs_lock(hwaddr addr, unsigned size, bool write)
+{
+    hwaddr end = addr + size;
+
+    if (addr < STB_V2200_FIFO_PORTS) {
+        return true;
+    }
+    if (addr < 0x20043 && end > 0x20040) {
+        return true;                    /* FIFOINFREE/OUTVALID/COMM */
+    }
+    if (write && addr <= STB_V2200_MEMENDIAN && end > STB_V2200_MEMENDIAN) {
+        return true;
+    }
+    if (addr <= STB_V2200_RISC_CTRL && end > STB_V2200_RISC_CTRL) {
+        return true;
+    }
+    return addr < STB_V2200_RISC_DATA + 4 && end > STB_V2200_RISC_MODE;
+}
+
+static uint64_t stb_v2200_reg_read(void *opaque, hwaddr addr, unsigned size)
+{
+    STBTulsaV2200 *s = opaque;
+    int64_t t0 = stb_prof_begin();
+    uint64_t r;
+
+    bool lk = s->lle && stb_v2200_reg_needs_lock(addr, size, false);
+
+    if (lk) {
+        stb_v2200_lle_lock(s);
+    }
+    r = stb_v2200_reg_read_inner(opaque, addr, size);
+    if (lk) {
+        stb_v2200_lle_unlock(s);
+    }
+    stb_prof_end(s, STB_PROF_REG, t0);
+    return r;
+}
+
+static void stb_v2200_reg_write(void *opaque, hwaddr addr, uint64_t val,
+                                unsigned size)
+{
+    STBTulsaV2200 *s = opaque;
+    int64_t t0 = stb_prof_begin();
+
+    bool lk = s->lle && stb_v2200_reg_needs_lock(addr, size, true);
+
+    if (lk) {
+        stb_v2200_lle_lock(s);
+    }
+    stb_v2200_reg_write_inner(opaque, addr, val, size);
+    if (lk) {
+        stb_v2200_lle_unlock(s);
+    }
+    stb_prof_end(s, STB_PROF_REG, t0);
 }
 
 static const MemoryRegionOps stb_v2200_reg_ops = {
@@ -2085,6 +3561,44 @@ static const MemoryRegionOps stb_v2200_reg_ops = {
 };
 
 /*
+ * Section 190: the SAA7146 model sizes its output from the display-list
+ * slot that reads its buffers (section 85), which the HLE learnt inside
+ * its blit.  Under lle nothing in C walks the list, so the capture never
+ * started (cap_w 0) and the video window stayed black.  Read the same
+ * coupling off a submitted YUV list: a slot whose parameter word 4 or 5
+ * (the two field SrcBases) is an SAA base gives w2 = (src W << 16) |
+ * (rows per field), exactly as the HLE took it.
+ */
+static void stb_v2200_lle_capture_size(STBTulsaV2200 *s, uint32_t list)
+{
+    STBTulsaSAA7146 *saa = s->saa;
+    uint32_t odd, even;
+    int i;
+
+    if (!saa || saa->yuv != s ||
+        (uint64_t)list + 8 + STB_V2200_SLOTS * 128 > STB_V2200_MEM_SIZE) {
+        return;
+    }
+    odd  = saa->regs[STB_SAA7146_BASE_ODD / 4] & (STB_V2200_MEM_SIZE - 1);
+    even = saa->regs[STB_SAA7146_BASE_EVEN / 4] & (STB_V2200_MEM_SIZE - 1);
+    for (i = 0; i < STB_V2200_SLOTS; i++) {
+        const uint8_t *slot = s->vram + list + 8 + 128 * i;
+        const uint8_t *p = slot + 16;
+        uint32_t b0 = ldl_le_p(p + 16), b1 = ldl_le_p(p + 20);
+        uint32_t ext = ldl_le_p(p + 8);
+
+        if (!ldl_le_p(slot)) {
+            continue;
+        }
+        if ((b0 && (b0 == odd || b0 == even)) ||
+            (b1 && (b1 == odd || b1 == even))) {
+            saa->cap_w = ext >> 16;
+            saa->cap_h = (ext & 0xffff) * 2;
+        }
+    }
+}
+
+/*
  * The submit and retire pointers live in Verite *memory*, not in the
  * register aperture, so they are caught with a small MMIO window overlaid on
  * the framebuffer rather than by trapping the whole 16 MiB.
@@ -2093,6 +3607,10 @@ static uint64_t stb_v2200_cmdptr_read(void *opaque, hwaddr addr, unsigned size)
 {
     STBTulsaV2200 *s = opaque;
 
+    if (s->lle) {
+        /* The microcode owns both words; host and RISC see one memory. */
+        return ldl_le_p(s->vram + STB_V2200_CMD_CURRENT + addr);
+    }
     return addr == 0 ? s->cmd_current : s->cmd_active;
 }
 
@@ -2101,9 +3619,53 @@ static void stb_v2200_cmdptr_write(void *opaque, hwaddr addr, uint64_t val,
 {
     STBTulsaV2200 *s = opaque;
 
+    if (s->lle) {
+        stl_le_p(s->vram + STB_V2200_CMD_CURRENT + addr, val);
+        if (addr == 0) {
+            if (trace_event_get_state_backends(TRACE_STB_V2200_LLE_SUBMIT) &&
+                (uint64_t)val + 8 + STB_V2200_SLOTS * 128 <=
+                STB_V2200_MEM_SIZE) {
+                char sig[STB_V2200_SLOTS * 9 + 1];
+                size_t n = 0;
+                int i;
+
+                for (i = 0; i < STB_V2200_SLOTS; i++) {
+                    const uint8_t *sl = s->vram + val + 8 + 128 * i;
+                    uint32_t h = ldl_le_p(sl);
+
+                    if (h) {
+                        n += snprintf(sig + n, sizeof(sig) - n, "%x:%x ",
+                                      h, ldl_le_p(sl + 16 + 16));
+                    }
+                }
+                sig[n] = 0;
+                trace_stb_v2200_lle_submit(s->role ?: "?", val,
+                                           ldl_le_p(s->vram + val), sig);
+            }
+            stb_v2200_lle_capture_size(s, val);
+            s->cmd_current = val;
+            s->lle_last_list = val;
+            s->lle_lists++;
+            s->lists_submitted++;
+            trace_stb_v2200_list_submit(s->role ?: "?", val,
+                                        val + 8 <= STB_V2200_MEM_SIZE
+                                        ? ldl_le_p(s->vram + val) : 0);
+        } else {
+            s->cmd_active = val;
+        }
+        return;
+    }
     if (addr == 0) {
+        int64_t t0 = stb_prof_begin();
+
         s->cmd_current = val;
         stb_v2200_decode_list(s, val);
+        /*
+         * What the guest actually waits for.  With the list queued this
+         * should be a handful of nanoseconds; if it is not, the queue
+         * overflowed and a list ran inline.
+         */
+        stb_prof_end(s, STB_PROF_SUBMIT, t0);
     } else {
         s->cmd_active = val;
     }
@@ -2118,6 +3680,7 @@ static const MemoryRegionOps stb_v2200_cmdptr_ops = {
 };
 
 static void stb_uyvy_black(uint8_t *p, size_t bytes);
+static void stb_uyvy_black_at(STBTulsaV2200 *v, size_t off, size_t bytes);
 
 static void stb_v2200_reset_hold(Object *obj, ResetType type)
 {
@@ -2131,6 +3694,36 @@ static void stb_v2200_reset_hold(Object *obj, ResetType type)
     s->cmd_current = 0;
     s->cmd_active = 0;
     s->lists_submitted = 0;
+    s->lle_running = false;
+    s->memendian = 0;
+    if (s->lle) {
+        memory_region_set_enabled(&s->swapwin, false);
+        stb_v2200_lle_lock(s);
+        stb_v2200_lle_init_core(s);
+        stb_v2200_lle_unlock(s);
+    }
+    /*
+     * Section 189: these three lines were added to the LLE halt path by
+     * mistake (c206b4a374, dfd212ed1f - the scripted edit matched the
+     * first `lle_running = false`), where a halt emptied the pending-list
+     * ring from inside the bottom half that drains it.  They are reset
+     * state, and belong here.
+     */
+    s->pend_head = s->pend_tail = 0;
+    /*
+     * Section 205: a PCI reset blanks the card's output.  The LLE scan-out
+     * snapshot (s->disp) is not vram, so it survived the memset below and
+     * the compositor kept reading it: a rebooting guest left the last guide
+     * frame on tulsa-rgb right through the OS loader.  Drop the snapshot
+     * and force the next refresh to recompose everything from the cleared
+     * memory.
+     */
+    qatomic_set(&s->disp_valid, 0);
+    qatomic_set(&s->lle_dirty_rows, 0);
+    s->lle_snap_base = s->lle_snap_pitch = 0;
+    s->shown_base = UINT32_MAX;
+    memset(s->prof, 0, sizeof(s->prof));
+    s->prof_window = 0;
     if (s->vram) {
         /*
          * Zero is black in RGB but *saturated green* in UYVY, where black is
@@ -2147,7 +3740,7 @@ static void stb_v2200_reset_hold(Object *obj, ResetType type)
          * there.
          */
         if (s->role && !strcmp(s->role, "yuv")) {
-            stb_uyvy_black(s->vram, STB_V2200_MEM_SIZE);
+            stb_uyvy_black_at(s, 0, STB_V2200_MEM_SIZE);
         } else {
             memset(s->vram, 0, STB_V2200_MEM_SIZE);
         }
@@ -2187,7 +3780,7 @@ static uint64_t stb_v2200_ctrl_read(void *opaque, hwaddr addr, unsigned size)
      * Keyed off word 0 of the same block being set, so this only fires on a
      * block the host has actually armed.
      */
-    if (size == 4 && val != 0 &&
+    if (size == 4 && val != 0 && !s->lle_running &&
         addr >= STB_V2200_FFCMD_LINES &&
         (addr - STB_V2200_FFCMD_LINES) % sizeof(uint32_t) == 0) {
         hwaddr base = off - STB_V2200_FFCMD_LINES;
@@ -2256,12 +3849,13 @@ static const MemoryRegionOps stb_v2200_ctrl_ops = {
  * base rather than from the pixel.
  */
 static void stb_v2200_yuyv_pixel(const uint8_t *row, uint32_t x,
-                                 int *r, int *g, int *b)
+                                 int *r, int *g, int *b, unsigned sw)
 {
-    const uint8_t *pair = row + (x & ~1u) * 2;
-    int y = row[x * 2 + 1];
-    int u = pair[0] - 128;
-    int v = pair[2] - 128;
+    /* sw = 3: RISC byte order (lle, row 4-byte aligned), 0: host order. */
+    uint32_t p = (x & ~1u) * 2;
+    int y = row[(x * 2 + 1) ^ sw];
+    int u = row[p ^ sw] - 128;
+    int v = row[(p + 2) ^ sw] - 128;
     int rr, gg, bb;
 
     /* BT.601, 16.16 fixed point. */
@@ -2274,7 +3868,23 @@ static void stb_v2200_yuyv_pixel(const uint8_t *row, uint32_t x,
     *b = CLAMP(bb, 0, 255);
 }
 
-static bool stb_v2200_gfx_update(void *opaque)
+/*
+ * What the CRTC scans out.  Under lle the microcode redraws the frame in
+ * place every field, slot by slot (a full-field transparent OverlayScale
+ * first, then the guide's pieces over it), so compositing live Verite
+ * memory catches half-drawn fields: measured, the odd lines of the guide
+ * region flipped between graphics and video (section 190).  The real
+ * scan-out is beam-locked to the microcode; here the thread snapshots the
+ * displayed frame when LoopFinished is reached, and the compositor reads
+ * that.  HLE draws synchronously and keeps reading vram.
+ */
+static const uint8_t *stb_v2200_scanout(STBTulsaV2200 *s)
+{
+    return (s->lle && s->disp && qatomic_read(&s->disp_valid)) ? s->disp
+                                                               : s->vram;
+}
+
+static bool stb_v2200_gfx_update_inner(void *opaque)
 {
     STBTulsaV2200 *s = opaque;
     STBTulsaV2200 *v = s->peer;
@@ -2423,8 +4033,9 @@ static bool stb_v2200_gfx_update(void *opaque)
     }
 
     for (y = dy0; y < (int)dy1; y++) {
-        const uint8_t *gr = s->vram + base + (size_t)y * stride;
-        const uint8_t *vr = vstride ? v->vram + vbase + (size_t)y * vstride
+        const uint8_t *gr = stb_v2200_scanout(s) + base + (size_t)y * stride;
+        const uint8_t *vr = vstride ? stb_v2200_scanout(v) + vbase +
+                                      (size_t)y * vstride
                                     : NULL;
         uint8_t *out = s->mix + (size_t)y * STB_V2200_DISP_W * 4;
         int x;
@@ -2445,7 +4056,8 @@ static bool stb_v2200_gfx_update(void *opaque)
                 continue;
             }
             if (vr) {
-                stb_v2200_yuyv_pixel(vr, x, &vrd, &vgn, &vbl);
+                stb_v2200_yuyv_pixel(vr, x, &vrd, &vgn, &vbl,
+                                     v->lle ? 3 : 0);
             }
             if (a == 255) {                 /* video only */
                 px = ((uint32_t)vrd << 16) | ((uint32_t)vgn << 8) | vbl;
@@ -2462,6 +4074,20 @@ static bool stb_v2200_gfx_update(void *opaque)
 
     qemu_console_update(s->con, dx0, dy0, dx1 - dx0, dy1 - dy0);
     return true;
+}
+
+/*
+ * These three all have several returns, so they are wrapped rather than
+ * instrumented in place - one timing pair each, no missed exits.
+ */
+static bool stb_v2200_gfx_update(void *opaque)
+{
+    STBTulsaV2200 *s = opaque;
+    int64_t t0 = stb_prof_begin();
+    bool r = stb_v2200_gfx_update_inner(opaque);
+
+    stb_prof_end(s, STB_PROF_COMPOSITE, t0);
+    return r;
 }
 
 static const GraphicHwOps stb_v2200_gfx_ops = {
@@ -2518,9 +4144,73 @@ static void stb_v2200_realize(PCIDevice *pdev, Error **errp)
         qemu_console_resize(s->con, STB_V2200_DISP_W, STB_V2200_DISP_H);
     }
 
+    s->list_bh = qemu_bh_new_guarded(stb_v2200_list_bh, s,
+                                     &DEVICE(s)->mem_reentrancy_guard);
+    s->lle_bh = qemu_bh_new_guarded(stb_v2200_lle_bh, s,
+                                    &DEVICE(s)->mem_reentrancy_guard);
+    if (s->lle) {
+        memory_region_init_io(&s->swapwin, OBJECT(s), &stb_v2200_swap_ops, s,
+                              "stb-v2200-memendian", STB_V2200_MEM_SIZE);
+        memory_region_add_subregion_overlap(&s->mem, 0, &s->swapwin, 10);
+        memory_region_set_enabled(&s->swapwin, false);
+        stb_v2200_lle_init_core(s);
+        s->disp = g_malloc0(STB_V2200_MEM_SIZE);
+        if (s->lle_thread_on) {
+            qemu_mutex_init(&s->lle_lock);
+            qemu_cond_init(&s->lle_cond);
+            qemu_thread_create(&s->lle_thread,
+                               !strcmp(s->role ?: "", "yuv") ? "stb-v2200-yuv"
+                                                             : "stb-v2200-rgb",
+                               stb_v2200_lle_thread, s, QEMU_THREAD_DETACHED);
+        }
+    }
     s->field_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, stb_v2200_scroll_tick, s);
     s->field_deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     timer_mod(s->field_timer, stb_field_next(&s->field_deadline));
+
+    /*
+     * The running totals, so a session can read them live over QMP
+     * without waiting for a report window:
+     *   qom-get path=/machine/peripheral/tulsa/v2200-rgb property=prof-list-ns
+     */
+    {
+        /*
+         * Keyed by the enum, not by position: section 148 added
+         * STB_PROF_SUBMIT at the front of STBTulsaProfKind and these two
+         * arrays kept their old order, which left pname[STB_PROF_MAX-1]
+         * NULL and took object_property_add_uint64_ptr() into strlen(NULL)
+         * before the machine ever finished building.  Designated
+         * initialisers cannot drift like that, and the assert below turns
+         * a forgotten name into a diagnosable abort rather than a
+         * segfault in QOM.
+         */
+        static const char *const pname[STB_PROF_MAX] = {
+            [STB_PROF_SUBMIT]    = "prof-submit-ns",
+            [STB_PROF_LIST]      = "prof-list-ns",
+            [STB_PROF_FIELD]     = "prof-field-ns",
+            [STB_PROF_COMPOSITE] = "prof-composite-ns",
+            [STB_PROF_REG]       = "prof-reg-ns",
+        };
+        static const char *const cname[STB_PROF_MAX] = {
+            [STB_PROF_SUBMIT]    = "prof-submit-calls",
+            [STB_PROF_LIST]      = "prof-list-calls",
+            [STB_PROF_FIELD]     = "prof-field-calls",
+            [STB_PROF_COMPOSITE] = "prof-composite-calls",
+            [STB_PROF_REG]       = "prof-reg-calls",
+        };
+        unsigned i;
+
+        for (i = 0; i < STB_PROF_MAX; i++) {
+            assert(pname[i] && cname[i]);
+            object_property_add_uint64_ptr(OBJECT(s), pname[i],
+                                           &s->prof[i].ns_total,
+                                           OBJ_PROP_FLAG_READ);
+            object_property_add_uint64_ptr(OBJECT(s), cname[i],
+                                           &s->prof[i].calls_total,
+                                           OBJ_PROP_FLAG_READ);
+        }
+    }
+    stb_v2200_lle_props(s);
 
     memory_region_init_io(&s->cmdptr, OBJECT(s), &stb_v2200_cmdptr_ops, s,
                           ptrname, 8);
@@ -2532,6 +4222,11 @@ static const Property stb_v2200_properties[] = {
     DEFINE_PROP_STRING("role", STBTulsaV2200, role),
     DEFINE_PROP_BOOL("mmio-trace", STBTulsaV2200, mmio_trace, true),
     DEFINE_PROP_BOOL("alpha-invert", STBTulsaV2200, alpha_invert, false),
+    DEFINE_PROP_BOOL("lle", STBTulsaV2200, lle, false),
+    /* Instructions per field; also the beam's clock (CRTCStatus). */
+    DEFINE_PROP_UINT64("lle-field-steps", STBTulsaV2200, lle_field_steps,
+                       STB_V2200_LLE_FIELD_STEPS),
+    DEFINE_PROP_BOOL("lle-thread", STBTulsaV2200, lle_thread_on, true),
 };
 
 static void stb_v2200_class_init(ObjectClass *klass, const void *data)
@@ -2584,6 +4279,35 @@ static void stb_v2200_class_init(ObjectClass *klass, const void *data)
  * margin and being blitted to screen as a green bar.  Anything in this
  * buffer that is not picture has to be painted, not left.
  */
+/*
+ * Section 191: under lle the YUV plane is in the V2200's own byte order.
+ * Hollywood fills its video surfaces black with FILLSURFACECMD
+ * (dwRed, dwAlpha, dwGreen, dwBlue) = (0, 128, 128, 0) (ISTBTddExt.h;
+ * measured at 0x5290), i.e. the 32-bit word 0x80008000 - black only when
+ * the word is read most-significant byte first as U Y V Y.  So a YUV
+ * pixel stream is in RISC byte order: host byte A holds RISC byte A^3.
+ * The SAA7146 deposits UYVY in that order too (how the real part gets
+ * there - MemEndian or the 7146's own swap - is not established), and
+ * the compositor reads it back the same way.  HLE keeps host order.
+ */
+static inline size_t stb_yuv_lane(const STBTulsaV2200 *v, size_t off)
+{
+    return v->lle ? off ^ 3 : off;
+}
+
+static void stb_uyvy_black_at(STBTulsaV2200 *v, size_t off, size_t bytes)
+{
+    size_t i;
+
+    if (!v->lle) {
+        stb_uyvy_black(v->vram + off, bytes);
+        return;
+    }
+    for (i = 0; i < bytes; i++) {
+        v->vram[(off + i) ^ 3] = ((off + i) & 1) ? 0x00 : 0x80;
+    }
+}
+
 static void stb_uyvy_black(uint8_t *p, size_t bytes)
 {
     size_t i;
@@ -2655,8 +4379,8 @@ static void stb_saa7146_deliver(STBTulsaSAA7146 *s)
         odd != s->last_odd || even != s->last_even) {
         size_t span = (size_t)(h / 2) * pitch;
 
-        stb_uyvy_black(v->vram + even, span);
-        stb_uyvy_black(v->vram + odd, span);
+        stb_uyvy_black_at(v, even, span);
+        stb_uyvy_black_at(v, odd, span);
         s->last_w     = w;
         s->last_h     = h;
         s->last_pitch = pitch;
@@ -2674,7 +4398,7 @@ static void stb_saa7146_deliver(STBTulsaSAA7146 *s)
         uint32_t base = (y & 1) ? odd : even;
         const uint8_t *src = s->frame +
             (size_t)(y * STB_V2200_DISP_H / h) * STB_VIDEO_BPL;
-        uint8_t *dst = v->vram + base + (size_t)(y / 2) * pitch;
+        size_t dsto = base + (size_t)(y / 2) * pitch;
         uint32_t x;
 
         /*
@@ -2682,7 +4406,8 @@ static void stb_saa7146_deliver(STBTulsaSAA7146 *s)
          * reads the full row, so a stale or unwritten tail is visible.
          */
         if ((size_t)w * 2 < pitch) {
-            stb_uyvy_black(dst + (size_t)w * 2, pitch - (size_t)w * 2);
+            stb_uyvy_black_at(v, dsto + (size_t)w * 2,
+                              pitch - (size_t)w * 2);
         }
 
         for (x = 0; x < w; x += 2) {
@@ -2693,10 +4418,12 @@ static void stb_saa7146_deliver(STBTulsaSAA7146 *s)
             uint32_t sx0 = (x * STB_V2200_DISP_W / w) & ~1u;
             uint32_t sx1 = ((x + 1) * STB_V2200_DISP_W / w);
 
-            dst[x * 2 + 0] = src[sx0 * 2 + 0];          /* U  */
-            dst[x * 2 + 1] = src[sx0 * 2 + 1];          /* Y0 */
-            dst[x * 2 + 2] = src[sx0 * 2 + 2];          /* V  */
-            dst[x * 2 + 3] = src[(sx1 | 1) * 2 + 1];    /* Y1 */
+            size_t o = dsto + x * 2;
+
+            v->vram[stb_yuv_lane(v, o + 0)] = src[sx0 * 2 + 0];   /* U  */
+            v->vram[stb_yuv_lane(v, o + 1)] = src[sx0 * 2 + 1];   /* Y0 */
+            v->vram[stb_yuv_lane(v, o + 2)] = src[sx0 * 2 + 2];   /* V  */
+            v->vram[stb_yuv_lane(v, o + 3)] = src[(sx1 | 1) * 2 + 1]; /* Y1 */
         }
     }
     s->frames_in++;
@@ -3088,6 +4815,13 @@ static void stb_tulsa_realize(PCIDevice *dev, Error **errp)
                        s->vertical_doorbell);
     qdev_prop_set_uint32(DEVICE(&s->atu), "notify-delay-ms",
                          s->notify_delay_ms);
+    qdev_prop_set_bit(DEVICE(&s->atu), "lle", s->lle || s->lle_i960);
+    qdev_prop_set_uint32(DEVICE(&s->atu), "timer-hz", s->timer_hz);
+    qdev_prop_set_uint32(DEVICE(&s->atu), "i960-mips", s->i960_mips);
+    qdev_prop_set_bit(DEVICE(&s->atu), "i960-sti-readback", s->sti_readback);
+    if (s->cd_out) {
+        qdev_prop_set_string(DEVICE(&s->atu), "cd-out", s->cd_out);
+    }
     if (!qdev_realize(DEVICE(&s->atu), BUS(primary), errp)) {
         return;
     }
@@ -3112,6 +4846,7 @@ static void stb_tulsa_realize(PCIDevice *dev, Error **errp)
      */
     qdev_prop_set_int32(DEVICE(&s->rgb), "addr", STB_TULSA_DEVFN_V2200RGB);
     qdev_prop_set_string(DEVICE(&s->rgb), "role", "rgb");
+    qdev_prop_set_bit(DEVICE(&s->rgb), "lle", s->lle || s->lle_v2200);
     DEVICE(&s->rgb)->id = g_strdup("tulsa-rgb");
     if (!qdev_realize(DEVICE(&s->rgb), BUS(sec), errp)) {
         return;
@@ -3119,6 +4854,7 @@ static void stb_tulsa_realize(PCIDevice *dev, Error **errp)
 
     qdev_prop_set_int32(DEVICE(&s->yuv), "addr", STB_TULSA_DEVFN_V2200YUV);
     qdev_prop_set_string(DEVICE(&s->yuv), "role", "yuv");
+    qdev_prop_set_bit(DEVICE(&s->yuv), "lle", s->lle || s->lle_v2200);
     DEVICE(&s->yuv)->id = g_strdup("tulsa-yuv");
     if (!qdev_realize(DEVICE(&s->yuv), BUS(sec), errp)) {
         return;
@@ -3175,6 +4911,28 @@ static const Property stb_tulsa_properties[] = {
     DEFINE_PROP_UINT32("dram-size", STBTulsa, dram_size, 8 * MiB),
     DEFINE_PROP_UINT32("notify-delay-ms", STBTulsa, notify_delay_ms, 10),
     DEFINE_PROP_BOOL("vertical-doorbell", STBTulsa, vertical_doorbell, true),
+    /*
+     * Run the card's own microcode on the V2200 interpreter instead of
+     * the HLE display-list reader.  Off by default: the HLE path is what
+     * puts a picture on the console today, and the LLE work exists to
+     * make that path redundant rather than to replace it before it can.
+     */
+    DEFINE_PROP_BOOL("lle", STBTulsa, lle, false),
+    /*
+     * The two LLE halves separately, so a guest boot can change one at a
+     * time.  `lle=on` is the shorthand for both and means what it always
+     * did.
+     */
+    DEFINE_PROP_BOOL("lle-i960", STBTulsa, lle_i960, false),
+    DEFINE_PROP_BOOL("lle-v2200", STBTulsa, lle_v2200, false),
+    /* lle only: i960 timer clock, core speed, CD-port dump (see the ATU). */
+    DEFINE_PROP_UINT32("timer-hz", STBTulsa, timer_hz,
+                       STB_BRD_TIMER_HZ_DEFAULT),
+    DEFINE_PROP_UINT32("i960-mips", STBTulsa, i960_mips,
+                       STB_BRD_MIPS_DEFAULT),
+    DEFINE_PROP_STRING("cd-out", STBTulsa, cd_out),
+    /* select 9 +0x25 as a read/write register; off: see stb-tulsa-board.c */
+    DEFINE_PROP_BOOL("i960-sti-readback", STBTulsa, sti_readback, true),
     DEFINE_PROP_STRING("video-file", STBTulsa, video_file),
     DEFINE_PROP_STRING("video-listen", STBTulsa, video_listen),
 };

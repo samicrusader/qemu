@@ -27,8 +27,23 @@
 #include "hw/pci/pci_bridge.h"
 #include "qom/object.h"
 #include "qemu/timer.h"
+#include "qemu/thread.h"
+
+/*
+ * Host-time instruments (section 177): count and host ns of an activity,
+ * updated with atomics so a non-BQL thread can add to them.  Read through
+ * QOM "prof-*" properties.
+ */
+typedef struct STBProf {
+    uint64_t n;
+    uint64_t ns;
+} STBProf;
+
 #include "ui/console.h"
 #include "ui/surface.h"
+#include "stb-v2200.h"
+#include "stb-v2200-pix.h"
+#include "stb-tulsa-board.h"
 
 /* None of these are in pci_ids.h. */
 #define PCI_VENDOR_ID_STB               0x10b4
@@ -90,6 +105,10 @@
 #define STB_OISR_OMR0     (1u << 0)
 #define STB_OISR_OMR1     (1u << 1)
 #define STB_OISR_DOORBELL (1u << 2)
+/* IISR, the i960's view of the host's stores (i960RP MU; lle only). */
+#define STB_IISR_IMR0     (1u << 0)
+#define STB_IISR_IMR1     (1u << 1)
+#define STB_IISR_DOORBELL (1u << 2)
 
 /*
  * Outbound doorbell bits, read straight off STBTCtl.dll's decoder
@@ -464,6 +483,40 @@ typedef struct QEMU_PACKED {
 #define STB_V2200_FFCMD_LINES  0x1c
 
 #define STB_V2200_CMD_CURRENT 0x6cf8  /* host writes the list it submitted */
+
+/*
+ * The microcode's ELF entry point, and how many instructions one
+ * submitted list is allowed before the model gives up on it.  A field's
+ * worth of real work is a few thousand; the ceiling is only here so a
+ * microcode that spins cannot wedge the whole VM.
+ */
+#define STB_V2200_PENDING     8
+#define STB_V2200_UCODE_ENTRY 0x1800
+/* STBT2200.uc symbols the run loop counts arrivals at (readelf -s). */
+#define STB_V2200_UC_DISPATCH   0x1000  /* DispatchLoop        */
+#define STB_V2200_FLAG_ARMED    0x20    /* Flag b5, OverlayInterruptsOn */
+#define STB_V2200_FIFO_DEPTH    256     /* model depth; FIFOINFREE caps at 31 */
+#define STB_V2200_FIFO_PORTS    0x10    /* +0 no swap, +4/+8/+0xc swapped */
+#define STB_V2200_MEMENDIAN     0x20043
+#define STB_V2200_SOFTRESET     0x01    /* DebugReg, commonregs.h */
+#define STB_V2200_HOLDRISC      0x02
+#define STB_V2200_RISC_IO_BASE  0xffe00000u
+#define STB_V2200_RISC_PIX_OFF  0x800   /* pixel regs read back, index << 3 */
+#define STB_V2200_IO_COMM       0x40    /* dword holding FIFOINFREE..MEMENDIAN */
+#define STB_V2200_IO_CRTCCTL    0x84
+#define STB_V2200_IO_FRAMEBASEB 0x90
+#define STB_V2200_IO_FRAMEBASEA 0x94
+#define STB_V2200_IO_CRTCSTATUS 0x9c
+#define STB_V2200_CRTCCTL_FRAMEDISPLAYED (1u << 14)
+#define STB_V2200_CRTCCTL_EVENFRAME      (1u << 16)
+#define STB_V2200_CRTC_LINES    525
+#define STB_V2200_LLE_FIELD_STEPS (525u * 512)
+#define STB_V2200_LLE_KICK_STEPS  200000
+#define STB_V2200_LLE_CHUNK       4096
+#define STB_V2200_UC_RFI        0x2c70  /* ReturnFromInterrupt */
+#define STB_V2200_UC_FINISHED   0x2cac  /* LoopFinished        */
+#define STB_V2200_UC_INTERRUPT  0x2e2c  /* InterruptHandler    */
+#define STB_V2200_LLE_BUDGET  (4u * 1000 * 1000)
 #define STB_V2200_CMD_ACTIVE  0x6cfc  /* microcode publishes what it retired */
 #define STB_V2200_SLOTS       16
 #define STB_V2200_SLOT_DWORDS 32
@@ -616,11 +669,68 @@ struct STBTulsaATU {
     uint32_t        commands_seen;
     uint32_t        last_command;
 
+    /*
+     * lle=on: the real firmware runs on the i960 core in `board`, and the
+     * HLE command emulation, READY handover, self-test publish and field
+     * doorbell are all off.  See stb-tulsa-board.c.
+     */
+    STBTulsaBoard board;
+
     /* Properties. */
     uint32_t dram_size;
     uint32_t notify_delay_ms;     /* board latency before a stream notify */
     bool     vertical_doorbell;   /* ring the per-field ODR bits (68.7)   */
+    bool     lle;                 /* i960 LLE (stb-tulsa's lle / lle-i960) */
+    uint64_t bar_size;            /* BAR0 length (4 MiB; DRAM under lle)  */
+    STBProf  prof_shm, prof_mu;   /* BAR0 window / MU accesses            */
+    int      irq_want;            /* latest INTA level (any thread)       */
+    OnOffAuto i960_thread;        /* board thread: auto = unless qtest    */
+    bool     i960_lockless;       /* BAR0 lockless_io under lle (s. 178)  */
+    bool     i960_idle_skip;      /* fast-forward the firmware idle loop (s. 200) */
+    int      irq_bh_pending;      /* a BH will apply irq_want              */
+    Error   *migration_blocker;   /* LLE board state is not migrated      */
+    uint32_t timer_hz;            /* i960 timer clock, lle only           */
+    uint32_t i960_mips;           /* instructions per virtual second / 1e6 */
+    char    *cd_out;              /* CD-port dump prefix (.video/.audio)  */
+    bool     sti_readback;        /* select 9 +0x25 read/write (section 168) */
+    uint32_t i960_watch;          /* instrument: trace i960 writes here    */
 };
+
+/* Recompute INTA from OISR/OIMR; also called from the board side. */
+void stb_atu_update_irq(STBTulsaATU *s);
+
+/*
+ * IISR as the i960RP presents it under lle: the doorbell bit (2) is not a
+ * stored bit but "IDR has a bit set", so a W1C of IISR cannot lose a
+ * pending doorbell.  The other bits are stored and W1C.
+ */
+static inline uint32_t stb_atu_iisr(const STBTulsaATU *s)
+{
+    return (s->iisr & ~STB_IISR_DOORBELL) | (s->idr ? STB_IISR_DOORBELL : 0);
+}
+
+/*
+ * Host wall-clock accounting, in buckets.  Measured on
+ * QEMU_CLOCK_REALTIME rather than VIRTUAL, because the question is how
+ * much host time was spent, not how much guest time passed - and under
+ * -icount those are deliberately unrelated.
+ */
+enum {
+    STB_PROF_SUBMIT,    /* the MMIO write itself: pure guest stall */
+    STB_PROF_LIST,      /* a display list, now off the vCPU thread */
+    STB_PROF_FIELD,     /* the field timer, in the main loop   */
+    STB_PROF_COMPOSITE, /* the mixer and console upload        */
+    STB_PROF_REG,       /* every other MMIO access             */
+    STB_PROF_MAX,
+};
+
+typedef struct STBTulsaProf {
+    uint64_t ns;        /* total host time in this window      */
+    uint64_t max_ns;    /* the worst single call in it         */
+    uint64_t calls;
+    uint64_t ns_total;  /* and the same since reset, unwindowed */
+    uint64_t calls_total;
+} STBTulsaProf;
 
 struct STBTulsaV2200 {
     PCIDevice parent_obj;
@@ -678,6 +788,89 @@ struct STBTulsaV2200 {
     uint32_t rf[STB_V2200_RF_REGS];     /* the core's register file   */
     uint32_t risc_pc;                   /* last jump target           */
     uint8_t  rf_sel;                    /* register selected for readRF */
+    /*
+     * The low-level cores.  `lle` picks between the HLE display-list
+     * interpreter above - which reads the slots in C and is what has been
+     * driving the console - and running the card's own microcode through
+     * the V2200 RISC interpreter.  HLE is the default because it works;
+     * the LLE path is the one that will eventually make the HLE path
+     * unnecessary.
+     */
+    bool         lle;
+    bool         lle_running;      /* the microcode has been entered      */
+    /*
+     * What the microcode actually did (section 189), readable over QOM as
+     * lle-* on each V2200.  Counted at instruction granularity in the run
+     * loop by PC, so "the list ran" is an observation, not an assumption.
+     */
+    uint64_t     lle_lists;        /* lists handed to the core             */
+    uint64_t     lle_starts;       /* times the core was (re)entered       */
+    uint64_t     lle_halts;
+    uint64_t     lle_steps;        /* v2200_step calls, all lists          */
+    uint64_t     lle_last_steps;   /* ... for the last list                */
+    uint64_t     lle_last_idle;    /* steps until back in DispatchLoop     */
+    uint64_t     lle_irqs;         /* InterruptHandler entries             */
+    uint64_t     lle_slot_runs;    /* ReturnFromInterrupt arrivals         */
+    uint64_t     lle_finished;     /* LoopFinished arrivals                */
+    uint32_t     lle_last_list;
+    uint64_t     lle_forced;       /* host force-steps run on the core     */
+    uint64_t     lle_resets;       /* DebugReg SoftReset                   */
+    uint64_t     lle_fifo_words, lle_fifo_lost;
+    uint64_t     lle_fields;
+    uint64_t     lle_fstep;        /* steps into the current field         */
+    uint64_t     lle_field_steps;  /* property: per-field budget, beam clock */
+    uint64_t     lle_io_reads, lle_io_writes, lle_mem_writes;
+    uint64_t     lle_swapped_bytes;
+    bool         lle_drew;         /* engine op or frame base this field   */
+    bool         lle_halt_seen;
+    uint8_t      memendian;        /* BAR2 +0x20043, spec 5.4              */
+    MemoryRegion swapwin;          /* BAR0 lane swap while memendian != 0  */
+    QEMUBH      *lle_bh;
+    bool         lle_thread_on;    /* property lle-thread (default on)     */
+    QemuThread   lle_thread;
+    QemuMutex    lle_lock;
+    QemuCond     lle_cond;
+    uint64_t     lle_want;         /* steps the thread has been asked for  */
+    int          lle_waiters;      /* non-thread lockers waiting (atomic)  */
+    int          lle_field_req;    /* vertical pending for the thread      */
+    uint8_t     *disp;             /* scan-out snapshot (lle), section 190 */
+    int          disp_valid;
+    uint32_t     lle_dirty_rows;   /* rows the snapshot changed, y0<<16|y1 (atomic), §196 */
+    uint64_t     lle_dirty_lines;  /* property: display lines marked dirty */
+    uint32_t     lle_snap_base, lle_snap_pitch; /* last snapshot geometry, §196 */
+    uint64_t     lle_snapshots;
+    uint64_t     lle_irq_slots0, lle_irq_fstep0;
+    bool         lle_in_irq;       /* between InterruptHandler and LoopFinished */
+    uint64_t     lle_late;         /* verticals deferred behind a pass     */
+    uint64_t     lle_thread_runs;
+    uint32_t     fifo[STB_V2200_FIFO_DEPTH];
+    unsigned     fifo_head, fifo_tail;
+
+    /*
+     * Where the host's time goes (section 146).  Nothing here runs in
+     * parallel: a display list executes inside the vCPU thread, with the
+     * guest stopped on the store that submitted it, while the field tick
+     * and the mixer composite run in the main loop - and all three hold
+     * the BQL, so each one blocks the other two.  These buckets are the
+     * only way to tell which of them is eating a field.
+     */
+    STBTulsaProf prof[STB_PROF_MAX];
+    int64_t      prof_window;      /* start of the current report window  */
+
+    /*
+     * Submitted lists waiting to run.  The board executes a list on its
+     * own RISC and only then stores its address to the retire pointer at
+     * 0x6CFC (section 21), and the driver picks its next buffer by
+     * polling for one that is neither current nor active - so running
+     * the list out of line and retiring it afterwards is what the
+     * hardware does, not a liberty taken for speed.  Section 148.
+     */
+    uint32_t     pending[STB_V2200_PENDING];
+    unsigned     pend_head, pend_tail;
+    QEMUBH      *list_bh;
+    V2200Core    core;
+    V2200Pix     pix;
+
     uint32_t cmd_current;   /* shadow of the submit doorbell  */
     uint32_t cmd_active;    /* shadow of the retire pointer   */
     uint32_t lists_submitted;
@@ -738,6 +931,13 @@ struct STBTulsa {
     uint32_t dram_size;
     uint32_t notify_delay_ms;
     bool     vertical_doorbell;
+    bool     lle;                 /* shorthand: lle-i960 + lle-v2200       */
+    bool     lle_i960;            /* the ATU's i960 board (lle=on there)   */
+    bool     lle_v2200;           /* both V2200 children                   */
+    uint32_t timer_hz;            /* forwarded to the ATU (lle only)       */
+    uint32_t i960_mips;
+    bool     sti_readback;
+    char    *cd_out;
     char    *video_file;        /* forwarded to the SAA7146, section 82 */
     char    *video_listen;      /* likewise, the live socket             */
 };
