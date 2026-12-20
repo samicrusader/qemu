@@ -1,6 +1,7 @@
 /*
  * What a frontend's indicators show that no device model reports on its
- * own: the POST codes a post-card has seen.
+ * own: the POST codes a post-card has seen, and whether the guest is
+ * putting sound (not silence) out.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -27,5 +28,10 @@ typedef struct QemuUiPostEntry {
 
 /* Up to max of the latest entries, newest first; returns how many */
 size_t qemu_ui_post_history(QemuUiPostEntry *out, size_t max);
+
+/* a buffer of sound going to an audio backend */
+void qemu_ui_audio_out(const void *buf, size_t size);
+/* bytes of audio out so far that were not silence */
+uint64_t qemu_ui_audio_audible(void);
 
 #endif

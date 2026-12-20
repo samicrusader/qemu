@@ -14,6 +14,7 @@
 #define POST_HISTORY 256
 
 static uint32_t post_code = POST_NONE;
+static uint64_t audio_audible;
 
 /*
  * The latest POST entries, a ring written by the vCPU threads and read by
@@ -110,4 +111,37 @@ bool qemu_ui_get_post_code(uint8_t *code)
     }
     *code = v;
     return true;
+}
+
+/*
+ * Silence is a buffer of one repeated byte (0 for signed samples, 80h for
+ * unsigned 8-bit) or one repeated 16-bit word (8000h, unsigned 16-bit).
+ */
+static bool is_silence(const uint8_t *b, size_t size)
+{
+    size_t i;
+    bool bytes = true, words = size >= 2;
+
+    for (i = 1; i < size && bytes; i++) {
+        bytes = b[i] == b[0];
+    }
+    if (bytes) {
+        return true;
+    }
+    for (i = 2; i + 1 < size && words; i += 2) {
+        words = b[i] == b[0] && b[i + 1] == b[1];
+    }
+    return words;
+}
+
+void qemu_ui_audio_out(const void *buf, size_t size)
+{
+    if (size && buf && !is_silence(buf, size)) {
+        qatomic_add(&audio_audible, size);
+    }
+}
+
+uint64_t qemu_ui_audio_audible(void)
+{
+    return qatomic_read(&audio_audible);
 }

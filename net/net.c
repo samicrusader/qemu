@@ -876,6 +876,8 @@ static ssize_t qemu_deliver_packet_iov(NetClientState *sender,
 
     if (ret == 0) {
         nc->receive_disabled = 1;
+    } else if (ret > 0) {
+        qatomic_inc(&nc->ui_packets);
     }
 
     return ret;

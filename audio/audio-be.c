@@ -6,6 +6,7 @@
 #include "qapi/error.h"
 #include "trace.h"
 #include "qapi-types-audio.h"
+#include "system/ui-activity.h"
 
 bool audio_be_check(AudioBackend **be, Error **errp)
 {
@@ -107,6 +108,7 @@ size_t audio_be_write(AudioBackend *be, SWVoiceOut *sw, void *buf, size_t size)
         return 0;
     }
 
+    qemu_ui_audio_out(buf, size);
     return klass->write(be, sw, buf, size);
 }
 
