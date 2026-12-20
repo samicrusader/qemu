@@ -60,6 +60,7 @@
 #include "qemu/timer.h"
 #include "hw/core/cpu.h"
 #include "qapi/error.h"
+#include "trace.h"
 
 /* QEMU sends frames smaller than 60 bytes to ethernet nics.
  * Such frames are rejected by real nics and their emulations.
@@ -78,7 +79,22 @@
 #ifdef DEBUG_EEPRO100
 #define logout(fmt, ...) fprintf(stderr, "EE100\t%-24s" fmt, __func__, ## __VA_ARGS__)
 #else
-#define logout(fmt, ...) ((void)0)
+/* the debug lines as one trace event, formatted only while it is on */
+static void G_GNUC_PRINTF(2, 3) eepro100_logout(const char *func,
+                                                const char *fmt, ...)
+{
+    va_list ap;
+    g_autofree char *msg = NULL;
+
+    va_start(ap, fmt);
+    msg = g_strdup_vprintf(fmt, ap);
+    va_end(ap);
+    trace_eepro100_log(func, g_strchomp(msg));
+}
+
+#define logout(fmt, ...)                                        \
+    (trace_event_get_state_backends(TRACE_EEPRO100_LOG) ?       \
+     eepro100_logout(__func__, fmt, ## __VA_ARGS__) : (void)0)
 #endif
 
 /* Set flags to 0 to disable debug output. */
@@ -90,7 +106,7 @@
 
 #define TRACE(flag, command) ((flag) ? (command) : (void)0)
 
-#define missing(text) fprintf(stderr, "eepro100: feature is missing in this emulation: " text "\n")
+#define missing(text) qemu_log_mask(LOG_UNIMP, "eepro100: feature is missing in this emulation: " text "\n")
 
 #define MAX_ETH_FRAME_SIZE 1514
 
@@ -401,7 +417,6 @@ static void e100_write_reg4(EEPRO100State *s, E100RegisterOffset addr,
     stl_le_p(&s->mem[addr], val);
 }
 
-#if defined(DEBUG_EEPRO100)
 static const char *nic_dump(const uint8_t * buf, unsigned size)
 {
     static char dump[3 * 16 + 1];
@@ -414,7 +429,6 @@ static const char *nic_dump(const uint8_t * buf, unsigned size)
     }
     return dump;
 }
-#endif                          /* DEBUG_EEPRO100 */
 
 enum scb_stat_ack {
     stat_ack_not_ours = 0x00,
@@ -681,7 +695,6 @@ static void nic_reset(void *opaque)
     nic_selective_reset(s);
 }
 
-#if defined(DEBUG_EEPRO100)
 static const char * const e100_reg[PCI_IO_SIZE / 4] = {
     "Command/Status",
     "General Pointer",
@@ -708,7 +721,6 @@ static char *regname(uint32_t addr)
     }
     return buf;
 }
-#endif                          /* DEBUG_EEPRO100 */
 
 /*****************************************************************************
  *
@@ -1319,7 +1331,6 @@ static void eepro100_write_eeprom(eeprom_t * eeprom, uint8_t val)
  *
  ****************************************************************************/
 
-#if defined(DEBUG_EEPRO100)
 static const char * const mdi_op_name[] = {
     "opcode 0",
     "write",
@@ -1348,19 +1359,17 @@ static const char *reg2name(uint8_t reg)
     }
     return p;
 }
-#endif                          /* DEBUG_EEPRO100 */
 
 static uint32_t eepro100_read_mdi(EEPRO100State * s)
 {
     uint32_t val = e100_read_reg4(s, SCBCtrlMDI);
 
-#ifdef DEBUG_EEPRO100
     uint8_t raiseint = (val & BIT(29)) >> 29;
     uint8_t opcode = (val & BITS(27, 26)) >> 26;
     uint8_t phy = (val & BITS(25, 21)) >> 21;
     uint8_t reg = (val & BITS(20, 16)) >> 16;
     uint16_t data = (val & BITS(15, 0));
-#endif
+
     /* Emulation takes no time to finish MDI transaction. */
     val |= BIT(28);
     TRACE(MDI, logout("val=0x%08x (int=%u, %s, phy=%u, %s, data=0x%04x\n",
