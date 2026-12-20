@@ -1444,6 +1444,27 @@ static void nv4_push_run(NV4State *s, int chid)
     }
 }
 
+/*
+ * Once the puller is free again, every DMA channel with PUT != GET gets
+ * its turn, as the hardware's channel arbiter gives it: a PUT written
+ * while another channel sat trapped in CACHE1 only recorded the work.
+ * Channels are DMA ones by PFIFO_MODE (0x2504, a bit each), or by
+ * having a push buffer instance while the RM leaves MODE at 0.
+ */
+static void nv4_push_pending(NV4State *s)
+{
+    uint32_t mode = nv4_rreg(s, 0x002504);
+
+    for (int ch = 0; ch < NV4_CHANNELS && !s->fifo_stalled; ch++) {
+        if (mode ? !(mode & (1u << ch)) : !nv4_chan_get(s, ch, 2)) {
+            continue;
+        }
+        if (nv4_chan_get(s, ch, 0) != nv4_chan_get(s, ch, 1)) {
+            nv4_push_run(s, ch);
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* register / USER hooks                                               */
 
@@ -1471,6 +1492,7 @@ void nv4_fifo_user_write(NV4State *s, hwaddr off, uint32_t val)
     if (sub == 0x40) {                          /* DMA_PUT */
         nv4_chan_set(s, chid, 0, val & 0x1ffffffc);
         nv4_push_run(s, chid);
+        nv4_push_pending(s);
         return;
     }
     /* PIO: subchannel (sub >> 13), method (sub & 0x1ffc) */
@@ -1559,6 +1581,7 @@ void nv4_fifo_reg_written(NV4State *s, hwaddr a4)
     if (!s->fifo_stalled && s->dma_resume_chid >= 0) {
         nv4_push_run(s, s->dma_resume_chid);
     }
+    nv4_push_pending(s);
 }
 
 static void nv4_obj_free(gpointer p)

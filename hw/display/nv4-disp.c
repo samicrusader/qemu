@@ -20,12 +20,12 @@
  *           two YUY2/UYVY buffers (START 0x68020C/+4, PITCH 0x680214/+4),
  *           window START/SIZE 0x680230/4, STEP 0x680200 (source pixels per
  *           screen pixel, 11 fraction bits), KEY 0x680240, OVERLAY 0x680244
- *           (1 on, 0x10 colour key, 0x100 YUY2). The RM submits a buffer
- *           by toggling SU_STATE bit 16/20; the hardware latches it at
- *           vblank: queued while SU and OE agree in bit 16/20, done by
- *           toggling OE bit 16/20 and 0/4 with a PVIDEO interrupt; the RM
- *           acks in RM_STATE (3.90 nvcore.vxd C003C4CA) and picks the
- *           buffer on screen with OE_STATE bit 24
+ *           (1 on, 0x10 colour key, 0x100 YUY2). The RM queues a buffer
+ *           by toggling SU_STATE bit 16/20 (queued while SU and OE agree
+ *           there); the scanout takes one per vblank, toggling OE bit
+ *           16/20 and the done bit 0/4 with a PVIDEO interrupt, which the
+ *           RM acks in RM_STATE (3.90 nvcore.vxd C003C4CA); the buffer
+ *           taken last stays on screen
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -151,24 +151,27 @@ void nv4_overlay_vblank(NV4State *s)
 {
     uint32_t su = nv4_rreg(s, NV_PVIDEO_SU_STATE);
     uint32_t oe = nv4_rreg(s, NV_PVIDEO_OE_STATE);
-    int cur = (oe >> 24) & 1;
+    int first = s->ov_cur >= 0 ? s->ov_cur ^ 1 : 0;
 
     /*
-     * Buffer n is queued while SU and OE agree in bit 16 + 4n: the RM
-     * starts them apart (SU 110000h, OE 1000000h, 3.90 nvcore.vxd
-     * C003BE02) and toggles SU to hand a buffer over. Once it has been
-     * on screen the hardware toggles OE bit 16 + 4n back and the done
-     * bit 4n against RM_STATE, and interrupts; the RM acks, moves OE
-     * bit 24 to the other buffer and requeues (C003C4CA). The buffer
-     * shown is the one OE bit 24 names; one completes per vblank,
-     * that one first.
+     * The 3.90 RM (nvcore.vxd C003BE02/BF97/C4CA): buffer n is queued
+     * while SU_STATE and OE_STATE agree in bit 16 + 4n. The RM starts
+     * them apart (SU 110000h, OE 1000000h) and toggles SU to queue a
+     * buffer, a new frame or the one on screen again. Each vblank the
+     * scanout takes one queued buffer, the one not on screen first, and
+     * shows it until it takes another; taking it toggles OE bit 16 + 4n
+     * back (consumed) and the done bit 4n against RM_STATE, with a
+     * PVIDEO interrupt, which the RM acks before queueing what's next.
+     * One per vblank: the RM's buffer 0 path may queue buffer 1 before
+     * it gets to buffer 1's own done.
      */
     for (int i = 0; i < 2; i++) {
-        int n = cur ^ i;
+        int n = first ^ i;
         uint32_t q = 0x10000u << (4 * n);
 
         if (!((su ^ oe) & q)) {
             nv4_wreg(s, NV_PVIDEO_OE_STATE, oe ^ (q | (1u << (4 * n))));
+            s->ov_cur = n;
             s->pvideo_intr |= 1;
             break;
         }
@@ -183,7 +186,9 @@ static bool nv4_overlay_on(NV4State *s, int *wx, int *wy, int *ww, int *wh)
     if (!(nv4_rreg(s, NV_PVIDEO_OVERLAY) & 1)) {
         return false;
     }
-    s->ov_cur = (nv4_rreg(s, NV_PVIDEO_OE_STATE) >> 24) & 1;
+    if (s->ov_cur < 0) {
+        return false;                           /* nothing latched yet */
+    }
     if (!(nv4_rreg(s, NV_PVIDEO_BUF_PITCH + 4 * s->ov_cur) & 0x7ff0)) {
         return false;
     }
