@@ -251,6 +251,13 @@ struct LSIState {
      * and spins until bytes 1-3 read FFh, so the 875 identity reads them so.
      */
     bool no_istat1;
+    /*
+     * The 53C875 itself: 256-byte register windows (operating registers
+     * 00h-7Fh, also at 80h-FFh of PCI configuration space), 4 KB of
+     * SCRIPTS RAM, and none of the 895A's STEST4/CCNTL0/CCNTL1 (52h-57h)
+     * or its registers past 7Fh.
+     */
+    bool model_875;
     /* x-ssvid/x-ssid: PCI subsystem IDs (0 = keep the class default) */
     uint32_t pci_ssvid;
     uint32_t pci_ssid;
@@ -1679,7 +1686,24 @@ again:
     object_unref(s);
 }
 
+static uint8_t lsi_reg_readb_(LSIState *s, int offset);
+
+/* the 53C875's reserved register bytes read FFh, as 15h-17h do */
+static bool lsi_875_reserved(LSIState *s, int offset)
+{
+    return s->model_875 && ((offset >= 0x52 && offset <= 0x57) ||
+                            offset >= 0x80);
+}
+
 static uint8_t lsi_reg_readb(LSIState *s, int offset)
+{
+    if (lsi_875_reserved(s, offset)) {
+        return 0xff;
+    }
+    return lsi_reg_readb_(s, offset);
+}
+
+static uint8_t lsi_reg_readb_(LSIState *s, int offset)
 {
     uint8_t ret;
 
@@ -1772,8 +1796,8 @@ static uint8_t lsi_reg_readb(LSIState *s, int offset)
             ret |= LSI_CTEST2_SIGP;
         }
         break;
-    case 0x1b: /* CTEST3 */
-        ret = s->ctest3;
+    case 0x1b: /* CTEST3: bits 7-4 the chip revision, as PCI 08h's low nibble */
+        ret = s->ctest3 | ((PCI_DEVICE(s)->config[PCI_REVISION_ID] & 0xf) << 4);
         break;
     CASE_GET_REG32(temp, 0x1c)
     case 0x20: /* DFIFO */
@@ -1795,7 +1819,14 @@ static uint8_t lsi_reg_readb(LSIState *s, int offset)
     CASE_GET_REG32(dnad, 0x28)
     CASE_GET_REG32(dsp, 0x2c)
     CASE_GET_REG32(dsps, 0x30)
-    CASE_GET_REG32(scratch[0], 0x34)
+    case 0x34 ... 0x37:
+        /* CTEST2 bit 3: SCRATCHA shows the register BAR's address */
+        if (s->ctest2 & LSI_CTEST2_PCICIE) {
+            ret = pci_get_bar_addr(PCI_DEVICE(s), 1) >> ((offset & 3) * 8);
+        } else {
+            ret = (s->scratch[0] >> ((offset & 3) * 8)) & 0xff;
+        }
+        break;
     case 0x38: /* DMODE */
         ret = s->dmode;
         break;
@@ -1895,7 +1926,12 @@ static uint8_t lsi_reg_readb(LSIState *s, int offset)
         int shift;
         n = (offset - 0x58) >> 2;
         shift = (offset & 3) * 8;
-        ret = (s->scratch[n] >> shift) & 0xff;
+        /* CTEST2 bit 3: SCRATCHB shows the SCRIPTS RAM BAR's address */
+        if (n == 1 && (s->ctest2 & LSI_CTEST2_PCICIE)) {
+            ret = (pci_get_bar_addr(PCI_DEVICE(s), 2) >> shift) & 0xff;
+        } else {
+            ret = (s->scratch[n] >> shift) & 0xff;
+        }
         break;
     }
     default:
@@ -1917,7 +1953,17 @@ static uint8_t lsi_reg_readb(LSIState *s, int offset)
     return ret;
 }
 
+static void lsi_reg_writeb_(LSIState *s, int offset, uint8_t val);
+
 static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
+{
+    if (lsi_875_reserved(s, offset)) {
+        return;
+    }
+    lsi_reg_writeb_(s, offset, val);
+}
+
+static void lsi_reg_writeb_(LSIState *s, int offset, uint8_t val)
 {
 #define CASE_SET_REG24(name, addr) \
     case addr    : s->name &= 0xffffff00; s->name |= val;       break; \
@@ -2402,9 +2448,9 @@ static void lsi_scsi_realize(PCIDevice *dev, Error **errp)
     pci_conf[PCI_INTERRUPT_PIN] = 0x01;
 
     memory_region_init_io(&s->mmio_io, OBJECT(s), &lsi_mmio_ops, s,
-                          "lsi-mmio", 0x400);
+                          "lsi-mmio", s->model_875 ? 0x100 : 0x400);
     memory_region_init_io(&s->ram_io, OBJECT(s), &lsi_ram_ops, s,
-                          "lsi-ram", 0x2000);
+                          "lsi-ram", s->model_875 ? 0x1000 : 0x2000);
     memory_region_init_io(&s->io_io, OBJECT(s), &lsi_io_ops, s,
                           "lsi-io", 256);
     s->scripts_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, scripts_timer_cb, s);
@@ -2486,16 +2532,49 @@ static const TypeInfo lsi53c810_info = {
  * 53C875 identity (1000:000F) on the 895A model, for the Compaq AP500: its
  * System ROM carries the "Professional Workstation Embedded SCSI Host
  * Adapter" option ROM with PCIR 1000:000F, the board's embedded Wide Ultra
- * controller at 00:0b. Only the PCI ID changes; the 875's own differences
- * from the 895A (no LVD/Ultra2, its revision) are not modelled.
+ * controller at 00:0b. The 875's register and PCI differences from the
+ * 895A are modelled (see model_875); the SCSI side (Wide Ultra rather
+ * than Ultra2 LVD) is not, as QEMU's bus has no speeds.
  */
 #define PCI_DEVICE_ID_LSI_53C875 0x000f
+
+/* the 875 also shows its operating registers at 80h-FFh of config space */
+static uint32_t lsi53c875_config_read(PCIDevice *d, uint32_t addr, int len)
+{
+    LSIState *s = LSI53C895A(d);
+    uint32_t v = 0;
+
+    if (addr < 0x80) {
+        return pci_default_read_config(d, addr, len);
+    }
+    for (int i = 0; i < len; i++) {
+        v |= (uint32_t)lsi_reg_readb(s, (addr + i) & 0x7f) << (8 * i);
+    }
+    return v;
+}
+
+static void lsi53c875_config_write(PCIDevice *d, uint32_t addr, uint32_t val,
+                                   int len)
+{
+    LSIState *s = LSI53C895A(d);
+
+    if (addr < 0x80) {
+        pci_default_write_config(d, addr, val, len);
+        return;
+    }
+    for (int i = 0; i < len; i++) {
+        lsi_reg_writeb(s, (addr + i) & 0x7f, val >> (8 * i));
+    }
+}
 
 static void lsi53c875_class_init(ObjectClass *klass, const void *data)
 {
     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
 
     k->device_id = PCI_DEVICE_ID_LSI_53C875;
+    k->revision = 0x04;         /* SYM53C875 (the 875E is 26h) */
+    k->config_read = lsi53c875_config_read;
+    k->config_write = lsi53c875_config_write;
 }
 
 static void lsi53c875_instance_init(Object *obj)
@@ -2503,6 +2582,7 @@ static void lsi53c875_instance_init(Object *obj)
     LSIState *s = LSI53C895A(obj);
 
     s->no_istat1 = true;
+    s->model_875 = true;
 }
 
 static const TypeInfo lsi53c875_info = {
