@@ -1,0 +1,121 @@
+# Build qemu-system-{i386,x86_64} on every push (no releases yet).
+# Windows x64 (MSYS2 UCRT64, the same toolchain as BoRyeon), Linux x64,
+# macOS arm64 and macOS x86_64. The binaries are kept as artifacts for 14 days.
+name: build
+
+on:
+  push:
+    branches: ['**']
+    paths-ignore: ['**.md', 'docs/**', '.idea/**']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  TARGETS: i386-softmmu,x86_64-softmmu
+  # every platform: ImGui (the fork's default display) is required, not optional
+  COMMON: --enable-imgui --enable-sdl --enable-slirp --disable-docs --disable-werror --disable-debug-info
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: git diffutils
+          pacboy: >-
+            toolchain:p ninja:p pkgconf:p python:p python-setuptools:p
+            glib2:p pixman:p SDL2:p gtk3:p libslirp:p libepoxy:p zstd:p
+      - name: configure
+        run: mkdir build && cd build && ../configure --target-list="$TARGETS" $COMMON --enable-gtk --enable-whpx
+      - name: build
+        run: ninja -C build qemu-system-i386.exe qemu-system-x86_64.exe qemu-img.exe
+      - name: collect
+        run: |
+          mkdir dist
+          cp build/qemu-system-i386.exe build/qemu-system-x86_64.exe build/qemu-img.exe dist/
+          # the UCRT64 DLLs the binaries load, so the folder runs on its own
+          for f in dist/*.exe; do ldd "$f"; done | awk '/ucrt64/ {print $3}' | sort -u | xargs -r cp -t dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qemu-windows-x64-${{ github.sha }}
+          path: dist/
+          retention-days: 14
+
+  linux:
+    name: Linux x64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential ninja-build \
+            pkg-config python3-venv flex bison libglib2.0-dev libpixman-1-dev \
+            libsdl2-dev libgtk-3-dev libslirp-dev libepoxy-dev libzstd-dev
+      - name: configure
+        run: mkdir build && cd build && ../configure --target-list="$TARGETS" $COMMON --enable-gtk --enable-kvm
+      - name: build
+        run: ninja -C build qemu-system-i386 qemu-system-x86_64 qemu-img
+      - name: collect
+        run: mkdir dist && cp build/qemu-system-i386 build/qemu-system-x86_64 build/qemu-img dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qemu-linux-x64-${{ github.sha }}
+          path: dist/
+          retention-days: 14
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, runner: macos-26, pkg: brew }
+          # Homebrew builds no Intel bottles any more (Tier 3 since Sept 2026),
+          # so brew would compile glib, SDL2... from source; MacPorts still
+          # ships x86_64 binary archives, and the Hackintosh uses it too.
+          - { arch: x86_64, runner: macos-26-intel, pkg: macports }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: dependencies (Homebrew)
+        if: matrix.pkg == 'brew'
+        run: brew install ninja pkgconf glib pixman sdl2 libepoxy libslirp zstd
+      - name: dependencies (MacPorts)
+        if: matrix.pkg == 'macports'
+        env:
+          MACPORTS: 2.12.7
+        run: |
+          curl -fsSLO "https://github.com/macports/macports-base/releases/download/v$MACPORTS/MacPorts-$MACPORTS-26-Tahoe.pkg"
+          sudo installer -pkg "MacPorts-$MACPORTS-26-Tahoe.pkg" -target /
+          echo /opt/local/sbin >> "$GITHUB_PATH"
+          echo /opt/local/bin >> "$GITHUB_PATH"
+          sudo /opt/local/bin/port -N selfupdate
+          sudo /opt/local/bin/port -N install pkgconfig ninja glib2 libpixman libsdl2 libepoxy libslirp zstd
+      - name: configure
+        # hvf stays auto: it accelerates x86 targets only on the Intel runner
+        run: mkdir build && cd build && ../configure --target-list="$TARGETS" $COMMON --enable-cocoa
+      - name: build
+        run: ninja -C build qemu-system-i386 qemu-system-x86_64 qemu-img
+      - name: collect
+        run: mkdir dist && cp build/qemu-system-i386 build/qemu-system-x86_64 build/qemu-img dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qemu-macos-${{ matrix.arch }}-${{ github.sha }}
+          path: dist/
+          retention-days: 14

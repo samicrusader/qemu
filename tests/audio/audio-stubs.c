@@ -10,6 +10,7 @@
 #include "ui/dbus-module.h"
 #include "system/replay.h"
 #include "system/runstate.h"
+#include "system/ui-activity.h"
 
 int using_spice;
 int using_dbus_display;
@@ -66,4 +67,8 @@ void qemu_del_vm_change_state_handler(VMChangeStateEntry *e)
 bool runstate_is_running(void)
 {
     return true;
+}
+
+void qemu_ui_audio_out(const void *buf, size_t size)
+{
 }

@@ -141,3 +141,11 @@ vmmouse_request_relative(void) ""
 vmmouse_request_absolute(void) ""
 vmmouse_disable(void) ""
 vmmouse_data(uint32_t size) "data: size=%" PRIu32
+
+# ap500-sio.c
+ap500_sio_read(uint8_t ldn, uint8_t idx, uint8_t val) "ldn 0x%02x reg 0x%02x -> 0x%02x"
+ap500_sio_write(uint8_t ldn, uint8_t idx, uint8_t val) "ldn 0x%02x reg 0x%02x <- 0x%02x"
+ap500_ioprobe_read(uint64_t port, unsigned size) "port 0x%04" PRIx64 " size %u"
+ap500_ioprobe_write(uint64_t port, unsigned size, uint64_t val) "port 0x%04" PRIx64 " size %u <- 0x%" PRIx64
+ap500_asic_read(uint8_t idx, uint8_t val) "reg 0x%02x -> 0x%02x"
+ap500_asic_write(uint8_t idx, uint8_t val) "reg 0x%02x <- 0x%02x"

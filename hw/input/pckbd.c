@@ -334,6 +334,15 @@ static void kbd_write_command(void *opaque, hwaddr addr,
         }
     }
 
+    if (s->ram_cmds && val >= 0x21 && val <= 0x3f) {
+        kbd_queue(s, s->ram[val & 0x1f], 0);
+        return;
+    }
+    if (s->ram_cmds && val >= 0x61 && val <= 0x7f) {
+        s->write_cmd = val;
+        return;
+    }
+
     switch (val) {
     case KBD_CCMD_READ_MODE:
         kbd_queue(s, s->mode, 0);
@@ -465,6 +474,9 @@ static void kbd_write_data(void *opaque, hwaddr addr,
         kbd_safe_update_irq(s);
         break;
     default:
+        if (s->ram_cmds && s->write_cmd >= 0x61 && s->write_cmd <= 0x7f) {
+            s->ram[s->write_cmd & 0x1f] = val;
+        }
         break;
     }
     s->write_cmd = 0;
@@ -935,6 +947,7 @@ static void i8042_build_aml(AcpiDevAmlIf *adev, Aml *scope)
 static const Property i8042_properties[] = {
     DEFINE_PROP_BOOL("extended-state", ISAKBDState, kbd.extended_state, true),
     DEFINE_PROP_BOOL("kbd-throttle", ISAKBDState, kbd_throttle, false),
+    DEFINE_PROP_BOOL("x-ram-cmds", ISAKBDState, kbd.ram_cmds, false),
     DEFINE_PROP_UINT8("kbd-irq", ISAKBDState, kbd_irq, 1),
     DEFINE_PROP_UINT8("mouse-irq", ISAKBDState, mouse_irq, 12),
 };

@@ -66,6 +66,26 @@ struct PIIX4PMState {
     CPUHotplugState cpuhp_state;
 
     MemHotplugState acpi_memory_hotplug;
+
+    /*
+     * x-glb-regs: the PIIX4 power-management registers above PM1/PMTMR
+     * (PMBASE+0Ch..3Fh: GPSTS/GPEN, PCNTRL, GLBSTS, DEVSTS, GLBEN, GLBCTL,
+     * DEVCTL, GPIREG, GPOREG) as a register file, for firmware that uses them
+     * (the Compaq AP500 System ROM). Off by default.
+     */
+    bool glb_regs;
+    MemoryRegion io_glb;
+    uint8_t glb[0x40 - 0x0c];
+    /*
+     * x-gpi-pages: a board strap/sensor mux behind GPIREG (Compaq AP500).
+     * GPO28 (PMBASE+37h bit 4) rising resets a page counter, GPO30 (bit 6)
+     * rising advances it; GPIREG returns page[n] in 31h bits 7:6 (page bits
+     * 1:0) and 32h bits 5:0 (page bits 7:2). Byte n of the value is page n.
+     * 0 = off (GPIREG reads what was stored, as before).
+     */
+    uint64_t gpi_pages;
+    uint8_t gpi_page_idx;
+    bool extsmi_level;      /* last level on the "extsmi" input */
 };
 
 #endif

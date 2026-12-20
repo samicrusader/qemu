@@ -1467,6 +1467,22 @@ static void fdctrl_stop_transfer(FDCtrl *fdctrl, uint8_t status0,
 }
 
 /* Prepare a data transfer (either DMA or FIFO) */
+/*
+ * x-no-index: with no medium the command waits for index pulses that never
+ * come. Stay in the execution phase (busy, no data request, no interrupt);
+ * a DOR/DSR reset ends it.
+ */
+static bool fdctrl_wait_no_index(FDCtrl *fdctrl, FDrive *drv)
+{
+    if (!fdctrl->no_index || fd_media_present(drv)) {
+        return false;
+    }
+    FLOPPY_DPRINTF("no medium: waiting for an index pulse\n");
+    fdctrl->msr &= ~(FD_MSR_RQM | FD_MSR_DIO | FD_MSR_NONDMA);
+    fdctrl->msr |= FD_MSR_CMDBUSY;
+    return true;
+}
+
 static void fdctrl_start_transfer(FDCtrl *fdctrl, int direction)
 {
     FDrive *cur_drv;
@@ -1477,6 +1493,9 @@ static void fdctrl_start_transfer(FDCtrl *fdctrl, int direction)
     kt = fdctrl->fifo[2];
     kh = fdctrl->fifo[3];
     ks = fdctrl->fifo[4];
+    if (fdctrl_wait_no_index(fdctrl, cur_drv)) {
+        return;
+    }
     FLOPPY_DPRINTF("Start transfer at %d %d %02x %02x (%d)\n",
                    GET_CUR_DRV(fdctrl), kh, kt, ks,
                    fd_sector_calc(kh, kt, ks, cur_drv->last_sect,
@@ -1966,6 +1985,9 @@ static void fdctrl_handle_readid(FDCtrl *fdctrl, int direction)
     cur_drv = get_cur_drv(fdctrl);
 
     cur_drv->head = (fdctrl->fifo[1] >> 2) & 1;
+    if (fdctrl_wait_no_index(fdctrl, cur_drv)) {
+        return;
+    }
     timer_mod(fdctrl->result_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
              (NANOSECONDS_PER_SECOND / 50));
 }
@@ -1976,6 +1998,9 @@ static void fdctrl_handle_format_track(FDCtrl *fdctrl, int direction)
 
     SET_CUR_DRV(fdctrl, fdctrl->fifo[1] & FD_DOR_SELMASK);
     cur_drv = get_cur_drv(fdctrl);
+    if (fdctrl_wait_no_index(fdctrl, cur_drv)) {
+        return;
+    }
     fdctrl->data_state |= FD_STATE_FORMAT;
     if (fdctrl->fifo[0] & 0x80)
         fdctrl->data_state |= FD_STATE_MULTI;
@@ -2018,8 +2043,10 @@ static void fdctrl_handle_sense_drive_status(FDCtrl *fdctrl, int direction)
     cur_drv = get_cur_drv(fdctrl);
     cur_drv->head = (fdctrl->fifo[1] >> 2) & 1;
     /* 1 Byte status back */
+    /* a drive that isn't there never asserts TRK0 */
     fdctrl->fifo[0] = (cur_drv->ro << 6) |
-        (cur_drv->track == 0 ? 0x10 : 0x00) |
+        (cur_drv->drive != FLOPPY_DRIVE_TYPE_NONE &&
+         cur_drv->track == 0 ? 0x10 : 0x00) |
         (cur_drv->head << 2) |
         GET_CUR_DRV(fdctrl) |
         0x28;
@@ -2032,10 +2059,21 @@ static void fdctrl_handle_recalibrate(FDCtrl *fdctrl, int direction)
 
     SET_CUR_DRV(fdctrl, fdctrl->fifo[1] & FD_DOR_SELMASK);
     cur_drv = get_cur_drv(fdctrl);
-    fd_recalibrate(cur_drv);
     fdctrl_to_command_phase(fdctrl);
+    if (cur_drv->drive == FLOPPY_DRIVE_TYPE_NONE) {
+        /*
+         * No drive connected: TRK0 never comes, and the controller gives
+         * up with Equipment Check.  BIOSes that probe for their drives
+         * (Compaq's, for one) take a clean recalibrate as a drive there.
+         * (Not cur_drv->blk: get_cur_drv() gives every selected unit an
+         * empty BlockBackend, CVE-2021-20196.)
+         */
+        fdctrl->status0 |= FD_SR0_SEEK | FD_SR0_EQPMT | FD_SR0_ABNTERM;
+    } else {
+        fd_recalibrate(cur_drv);
+        fdctrl->status0 |= FD_SR0_SEEK;
+    }
     /* Raise Interrupt */
-    fdctrl->status0 |= FD_SR0_SEEK;
     fdctrl_raise_irq(fdctrl);
 }
 
@@ -2221,6 +2259,19 @@ static const FDCtrlCommand handlers[] = {
 /* Associate command to an index in the 'handlers' array */
 static uint8_t command_to_handler[256];
 
+static void fdctrl_handle_cmd01(FDCtrl *fdctrl, int direction)
+{
+    memcpy(fdctrl->cmd01_params, &fdctrl->fifo[1],
+           sizeof(fdctrl->cmd01_params));
+    /* No result back */
+    fdctrl_to_command_phase(fdctrl);
+}
+
+static const FDCtrlCommand cmd01_handler = {
+    0x01, 0xff, "COMMAND 01h (x-cmd01)", 4, fdctrl_handle_cmd01
+};
+
+
 static const FDCtrlCommand *get_command(uint8_t cmd)
 {
     int idx;
@@ -2228,6 +2279,14 @@ static const FDCtrlCommand *get_command(uint8_t cmd)
     idx = command_to_handler[cmd];
     FLOPPY_DPRINTF("%s command\n", handlers[idx].name);
     return &handlers[idx];
+}
+
+static const FDCtrlCommand *fdctrl_get_command(FDCtrl *fdctrl, uint8_t cmd)
+{
+    if (fdctrl->cmd01 && cmd == cmd01_handler.value) {
+        return &cmd01_handler;
+    }
+    return get_command(cmd);
 }
 
 static void fdctrl_write_data(FDCtrl *fdctrl, uint32_t value)
@@ -2296,7 +2355,7 @@ static void fdctrl_write_data(FDCtrl *fdctrl, uint32_t value)
         if (pos == 0) {
             /* The first byte specifies the command. Now we start reading
              * as many parameters as this command requires. */
-            cmd = get_command(value);
+            cmd = fdctrl_get_command(fdctrl, value);
             fdctrl->data_len = cmd->parameters + 1;
             if (cmd->parameters) {
                 fdctrl->msr |= FD_MSR_RQM;
@@ -2313,7 +2372,7 @@ static void fdctrl_write_data(FDCtrl *fdctrl, uint32_t value)
                 break;
             }
 
-            cmd = get_command(fdctrl->fifo[0]);
+            cmd = fdctrl_get_command(fdctrl, fdctrl->fifo[0]);
             FLOPPY_DPRINTF("Calling handler for '%s'\n", cmd->name);
             cmd->handler(fdctrl, cmd->direction);
         }

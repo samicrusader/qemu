@@ -504,6 +504,44 @@ static const MemoryRegionOps channel_io_ops = {
     },
 };
 
+static uint64_t i8257_spare_read(void *opaque, hwaddr addr, unsigned size)
+{
+    I8257State *d = opaque;
+    return d->spare_page[addr & 7];
+}
+
+static void i8257_spare_write(void *opaque, hwaddr addr, uint64_t val,
+                              unsigned size)
+{
+    I8257State *d = opaque;
+    d->spare_page[addr & 7] = val;
+}
+
+static const MemoryRegionOps spare_io0_ops = {
+    .read = i8257_spare_read,
+    .write = i8257_spare_write,
+    .impl = { .min_access_size = 1, .max_access_size = 1 },
+    .valid = { .min_access_size = 1, .max_access_size = 1 },
+};
+
+static uint64_t i8257_spare4_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return i8257_spare_read(opaque, addr + 4, size);
+}
+
+static void i8257_spare4_write(void *opaque, hwaddr addr, uint64_t val,
+                               unsigned size)
+{
+    i8257_spare_write(opaque, addr + 4, val, size);
+}
+
+static const MemoryRegionOps spare_io4_ops = {
+    .read = i8257_spare4_read,
+    .write = i8257_spare4_write,
+    .impl = { .min_access_size = 1, .max_access_size = 1 },
+    .valid = { .min_access_size = 1, .max_access_size = 1 },
+};
+
 /* IOport from page_base */
 static const MemoryRegionPortio page_portio_list[] = {
     { 0x01, 3, 1, .write = i8257_write_page, .read = i8257_read_page, },
@@ -598,6 +636,23 @@ static void i8257_realize(DeviceState *dev, Error **errp)
     }
 
     d->dma_bh = qemu_bh_new(i8257_dma_run, d);
+
+    if (d->page_latch) {
+        /*
+         * base+0 overrides pc's ioport80 dummy (priority 1); base+4..+6 sit
+         * under anything else there (priority -1), e.g. a POST debugcon,
+         * which then needs its own latch (isa-debugcon x-latch).
+         */
+        memory_region_init_io(&d->spare_io0, OBJECT(dev), &spare_io0_ops, d,
+                              "dma-page-spare", 1);
+        memory_region_add_subregion_overlap(isa_address_space_io(isa),
+                                            d->page_base, &d->spare_io0, 1);
+        memory_region_init_io(&d->spare_io4, OBJECT(dev), &spare_io4_ops, d,
+                              "dma-page-spare", 3);
+        memory_region_add_subregion_overlap(isa_address_space_io(isa),
+                                            d->page_base + 4, &d->spare_io4,
+                                            -1);
+    }
 }
 
 static const Property i8257_properties[] = {
@@ -605,6 +660,7 @@ static const Property i8257_properties[] = {
     DEFINE_PROP_INT32("page-base", I8257State, page_base, 0x80),
     DEFINE_PROP_INT32("pageh-base", I8257State, pageh_base, 0x480),
     DEFINE_PROP_INT32("dshift", I8257State, dshift, 0),
+    DEFINE_PROP_BOOL("x-page-latch", I8257State, page_latch, false),
 };
 
 static void i8257_class_init(ObjectClass *klass, const void *data)

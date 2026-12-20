@@ -1416,6 +1416,32 @@
   'data'  : [ 'lctrl-lalt', 'lshift-lctrl-lalt', 'rctrl' ] }
 
 ##
+# @DisplayImGui:
+#     Dear ImGui display options.
+#
+# @font-dir: Directory holding the interface's TrueType/OpenType font
+#     files.  When absent, $QEMU_IMGUI_FONTS and an ``imgui-fonts``
+#     directory beside the executable are tried, then the host's own
+#     fonts.
+#
+# @scale: Interface scale factor (default: the window's DPI / 96).
+#
+# @grab-mod: Modifier keys that should be pressed together with the
+#     "G" key to release the mouse grab (default: lctrl-lalt).
+#
+# @show-menubar: Show the menu bar, the machine card and the status
+#     bar around the guest display (default: on).  Ctrl+Alt+M
+#     toggles it at runtime.
+#
+# Since: 11.1
+##
+{ 'struct'  : 'DisplayImGui',
+  'data'    : { '*font-dir'     : 'str',
+                '*scale'        : 'number',
+                '*grab-mod'     : 'HotKeyMod',
+                '*show-menubar' : 'bool' } }
+
+##
 # @DisplaySDL:
 #     SDL2 display options.
 #
@@ -1461,6 +1487,10 @@
 #
 # @dbus: Start a D-Bus service for the display.  (Since 7.0)
 #
+# @imgui: The Dear ImGui user interface: an SDL2/OpenGL window with
+#     menus, removable media, the monitor and machine status drawn
+#     by Dear ImGui.  (Since 11.1, samicrusader fork)
+#
 # Since: 2.12
 ##
 { 'enum'    : 'DisplayType',
@@ -1473,7 +1503,8 @@
     { 'name': 'curses', 'if': 'CONFIG_CURSES' },
     { 'name': 'cocoa', 'if': 'CONFIG_COCOA' },
     { 'name': 'spice-app', 'if': 'CONFIG_SPICE' },
-    { 'name': 'dbus', 'if': 'CONFIG_DBUS_DISPLAY' }
+    { 'name': 'dbus', 'if': 'CONFIG_DBUS_DISPLAY' },
+    { 'name': 'imgui', 'if': 'CONFIG_IMGUI' }
   ]
 }
 
@@ -1510,7 +1541,8 @@
       'egl-headless': { 'type': 'DisplayEGLHeadless',
                         'if': 'CONFIG_OPENGL' },
       'dbus': { 'type': 'DisplayDBus', 'if': 'CONFIG_DBUS_DISPLAY' },
-      'sdl': { 'type': 'DisplaySDL', 'if': 'CONFIG_SDL' }
+      'sdl': { 'type': 'DisplaySDL', 'if': 'CONFIG_SDL' },
+      'imgui': { 'type': 'DisplayImGui', 'if': 'CONFIG_IMGUI' }
   }
 }
 

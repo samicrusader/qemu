@@ -47,6 +47,7 @@ struct SerialState {
     uint8_t mcr;
     uint8_t lsr; /* read only */
     uint8_t msr; /* read only */
+    uint8_t msr_ext; /* line status bits 7:4 saved while in loopback */
     uint8_t scr;
     uint8_t fcr;
     uint8_t fcr_vmstate; /* we can't write directly this value

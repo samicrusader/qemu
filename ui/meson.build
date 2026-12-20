@@ -175,6 +175,43 @@ if sdl.found()
   ui_modules += {'sdl' : sdl_ss}
 endif
 
+if imgui.found()
+  imgui_ss = ss.source_set()
+  imgui_ss.add(imgui, sdl, epoxy, pixman, glib, files(
+    'imgui/qemu-bridge.c',
+    'imgui/imgui-backend-gl.cc',
+    'imgui/imgui-backend-sdl.cc',
+    'imgui/theme.cc',
+    'imgui/widgets.cc',
+    'imgui/frontend.cc',
+    'imgui/chrome.cc',
+    'imgui/panels.cc',
+    'imgui/filedialog.cc',
+    'imgui/screenshot.cc',
+    'imgui/menubar.cc',
+  ))
+  imgui_ss.add(zlib)
+  if host_os == 'darwin'
+    # NSOpenPanel / NSSavePanel, and the menus in the menu bar
+    imgui_ss.add(files('imgui/filedialog-mac.m', 'imgui/menubar-mac.m',
+                       'imgui/macos.m'),
+                 dependency('appleframeworks',
+                            modules: ['AppKit', 'UniformTypeIdentifiers']))
+  endif
+  if host_os == 'windows'
+    # IFileOpenDialog. The C++ files don't include qemu/osdep.h, so give them
+    # its Windows target too: below Vista, recent mingw-w64 headers hide the
+    # shell dialog interfaces and SPI_GETCLIENTAREAANIMATION.
+    imgui_ss.add(declare_dependency(compile_args: ['-D_WIN32_WINNT=0x0602']))
+    imgui_ss.add(cc.find_library('ole32'), cc.find_library('uuid'),
+                 cc.find_library('shell32'), cc.find_library('dwmapi'))
+  elif gio.found()
+    # the xdg-desktop-portal file chooser
+    imgui_ss.add(gio)
+  endif
+  ui_modules += {'imgui' : imgui_ss}
+endif
+
 if spice.found()
   spice_core_ss = ss.source_set()
   spice_core_ss.add(spice, pixman, files(

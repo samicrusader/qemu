@@ -541,6 +541,9 @@ BlockAIOCB *ide_issue_trim(
 void ide_abort_command(IDEState *s)
 {
     s->status = READY_STAT | ERR_STAT;
+    if (s->abort_keeps_dsc && s->drive_kind == IDE_HD) {
+        s->status |= SEEK_STAT;
+    }
     s->error = ABRT_ERR;
     ide_transfer_stop(s);
 }
@@ -2639,6 +2642,7 @@ int ide_init_drive(IDEState *s, IDEDevice *dev, IDEDriveKind kind, Error **errp)
 
     blk_get_geometry(s->blk, &nb_sectors);
     s->win2k_install_hack = dev->win2k_install_hack;
+    s->abort_keeps_dsc = dev->abort_keeps_dsc;
     s->cylinders = dev->conf.cyls;
     s->heads = s->drive_heads = dev->conf.heads;
     s->sectors = s->drive_sectors = dev->conf.secs;

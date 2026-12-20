@@ -47,6 +47,8 @@ config VGA_PCI
     depends on PCI
     select VGA
     select EDID
+    select DDC          # nv4-vga
+    select BITBANG_I2C  # nv4-vga
 
 config VGA_ISA
     bool
@@ -130,6 +132,14 @@ config DPCD
     select AUX
 
 config ATI_VGA
+    bool
+    default y if PCI_DEVICES
+    depends on PCI
+    select VGA
+    select BITBANG_I2C
+    select DDC
+
+config INTEL_IGD
     bool
     default y if PCI_DEVICES
     depends on PCI

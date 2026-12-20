@@ -17,6 +17,9 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
 #include "system/block-backend.h"
+#include "migration/vmstate.h"
+#include "qemu/main-loop.h"
+#include "system/runstate.h"
 #include "qom/object.h"
 
 /* #define DEBUG_AT24C */
@@ -53,6 +56,8 @@ struct EEPROMState {
     uint8_t *mem;
 
     BlockBackend *blk;
+    bool writeback;         /* a loaded state still to go to the file */
+    VMChangeStateEntry *vmse;
 
     const uint8_t *init_rom;
     uint32_t init_rom_size;
@@ -161,6 +166,8 @@ I2CSlave *at24c_eeprom_init_rom(I2CBus *bus, uint8_t address, uint32_t rom_size,
     return I2C_SLAVE(s);
 }
 
+static void at24c_eeprom_vm_state(void *opaque, bool running, RunState state);
+
 static void at24c_eeprom_realize(DeviceState *dev, Error **errp)
 {
     EEPROMState *ee = AT24C_EE(dev);
@@ -199,6 +206,8 @@ static void at24c_eeprom_realize(DeviceState *dev, Error **errp)
                        TYPE_AT24C_EE);
             return;
         }
+        ee->vmse = qemu_add_vm_change_state_handler(at24c_eeprom_vm_state,
+                                                    ee);
         DPRINTK("Reset read backing file\n");
     } else if (ee->init_rom) {
         memcpy(ee->mem, ee->init_rom, MIN(ee->init_rom_size, ee->rsize));
@@ -227,6 +236,70 @@ void at24c_eeprom_reset(DeviceState *state)
     ee->haveaddr = 0;
 }
 
+/*
+ * With a backing file, a loaded snapshot or migration also puts the
+ * contents it had then back in the file, as a disk would revert.  Not from
+ * post_load itself: loadvm has every drive drained (a write there never
+ * completes), and an incoming migration has them inactive until the VM
+ * starts.
+ */
+static void at24c_eeprom_write_back(EEPROMState *ee)
+{
+    if (!ee->blk || !ee->writeback) {
+        return;
+    }
+    ee->writeback = false;
+    if (blk_pwrite(ee->blk, 0, ee->rsize, ee->mem, 0) < 0) {
+        error_report("%s: failed to write backing file", __func__);
+    }
+}
+
+static void at24c_eeprom_write_back_bh(void *opaque)
+{
+    at24c_eeprom_write_back(opaque);
+}
+
+static void at24c_eeprom_vm_state(void *opaque, bool running, RunState state)
+{
+    if (running) {
+        at24c_eeprom_write_back(opaque);
+    }
+}
+
+static int at24c_eeprom_post_load(void *opaque, int version_id)
+{
+    EEPROMState *ee = opaque;
+
+    ee->changed = false;
+    if (ee->blk) {
+        ee->writeback = true;
+        if (!runstate_check(RUN_STATE_INMIGRATE)) {
+            /*
+             * after loadvm's drained section ends: the iohandler context
+             * runs from the main loop only, never from the nested polls
+             * loadvm makes while it reads the state
+             */
+            aio_bh_schedule_oneshot(iohandler_get_aio_context(),
+                                    at24c_eeprom_write_back_bh, ee);
+        }
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_at24c_eeprom = {
+    .name = TYPE_AT24C_EE,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = at24c_eeprom_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_I2C_SLAVE(parent_obj, EEPROMState),
+        VMSTATE_UINT16(cur, EEPROMState),
+        VMSTATE_UINT8(haveaddr, EEPROMState),
+        VMSTATE_VBUFFER_UINT32(mem, EEPROMState, 1, NULL, rsize),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const Property at24c_eeprom_props[] = {
     DEFINE_PROP_UINT32("rom-size", EEPROMState, rsize, 0),
     DEFINE_PROP_UINT8("address-size", EEPROMState, asize, 0),
@@ -246,6 +319,7 @@ void at24c_eeprom_class_init(ObjectClass *klass, const void *data)
     k->send = &at24c_eeprom_send;
 
     device_class_set_props(dc, at24c_eeprom_props);
+    dc->vmsd = &vmstate_at24c_eeprom;
     device_class_set_legacy_reset(dc, at24c_eeprom_reset);
 }
 

@@ -39,6 +39,15 @@ void fpu_check_raise_ferr_irq(CPUX86State *env)
     }
 }
 
+void fpu_lower_ferr_irq(void)
+{
+    if (ferr_irq) {
+        bql_lock();
+        qemu_irq_lower(ferr_irq);
+        bql_unlock();
+    }
+}
+
 void cpu_clear_ignne(void)
 {
     CPUX86State *env = &X86_CPU(first_cpu)->env;

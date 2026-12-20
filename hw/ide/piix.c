@@ -34,6 +34,9 @@
 #include "hw/ide/pci.h"
 #include "ide-internal.h"
 #include "trace.h"
+#include "hw/core/qdev-properties.h"
+#include "system/ioport.h"
+#include "qemu/range.h"
 
 static uint64_t bmdma_read(void *opaque, hwaddr addr, unsigned size)
 {
@@ -103,6 +106,42 @@ static void bmdma_setup_bar(PCIIDEState *d)
     }
 }
 
+/*
+ * x-legacy-decode: on a real PIIX the legacy ports (1F0h-1F7h/3F6h,
+ * 170h-177h/376h) only decode while PCICMD I/O space enable is set and the
+ * channel's IDETIM (40h primary, 42h secondary) bit 15 IDE Decode Enable is
+ * set. QEMU always decodes them. The Compaq AP500 ROM turns decode off,
+ * probes 1F0h for another device, and reports 1771 "Primary Disk Port
+ * Address Assignment Conflict" when something still answers. Off by default.
+ */
+static void piix_ide_update_legacy_decode(PCIIDEState *d)
+{
+    PCIDevice *pd = PCI_DEVICE(d);
+    bool io = pci_get_word(pd->config + PCI_COMMAND) & PCI_COMMAND_IO;
+    unsigned i;
+
+    if (!d->legacy_decode) {
+        return;
+    }
+    for (i = 0; i < 2; i++) {
+        bool on = io && (pci_get_word(pd->config + 0x40 + 2 * i) & 0x8000);
+
+        /* nr is 0 until the list is registered (owner is NULL for ISA) */
+        portio_list_set_enabled(&d->bus[i].portio_list, on);
+        portio_list_set_enabled(&d->bus[i].portio2_list, on);
+    }
+}
+
+static void piix_ide_config_write(PCIDevice *dev, uint32_t addr,
+                                  uint32_t val, int len)
+{
+    pci_default_write_config(dev, addr, val, len);
+    if (ranges_overlap(addr, len, PCI_COMMAND, 2) ||
+        ranges_overlap(addr, len, 0x40, 4)) {
+        piix_ide_update_legacy_decode(PCI_IDE(dev));
+    }
+}
+
 static void piix_ide_reset(DeviceState *dev)
 {
     PCIIDEState *d = PCI_IDE(dev);
@@ -116,6 +155,10 @@ static void piix_ide_reset(DeviceState *dev)
 
     /* PCI command register default value (0000h) per [1, p.48].  */
     pci_set_word(pci_conf + PCI_COMMAND, 0x0000);
+    if (d->legacy_decode) {
+        pci_set_long(pci_conf + 0x40, 0);   /* IDETIM: decode off */
+        piix_ide_update_legacy_decode(d);
+    }
     pci_set_word(pci_conf + PCI_STATUS,
                  PCI_STATUS_DEVSEL_MEDIUM | PCI_STATUS_FAST_BACK);
     pci_set_long(pci_conf + 0x20, 0x1);  /* BMIBA: 20-23h */
@@ -201,11 +244,17 @@ static const TypeInfo piix3_ide_info = {
 };
 
 /* NOTE: for the PIIX4, the IRQs and IOports are hardcoded */
+static const Property piix4_ide_properties[] = {
+    DEFINE_PROP_BOOL("x-legacy-decode", PCIIDEState, legacy_decode, false),
+};
+
 static void piix4_ide_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
 
+    device_class_set_props(dc, piix4_ide_properties);
+    k->config_write = piix_ide_config_write;
     device_class_set_legacy_reset(dc, piix_ide_reset);
     dc->vmsd = &vmstate_ide_pci;
     k->realize = pci_piix_ide_realize;

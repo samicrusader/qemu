@@ -865,8 +865,9 @@ static int scsi_disk_emulate_inquiry(SCSIRequest *req, uint8_t *outbuf)
         outbuf[4] = 36 - 5;
     }
 
-    /* Sync data transfer and TCQ.  */
-    outbuf[7] = 0x10 | (req->bus->info->tcq ? 0x02 : 0);
+    /* Wide (WBus16) where the bus is, sync data transfer and TCQ.  */
+    outbuf[7] = (req->bus->info->wide ? 0x20 : 0) | 0x10 |
+                (req->bus->info->tcq ? 0x02 : 0);
     return buflen;
 }
 

@@ -40,6 +40,7 @@
 #include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
+#include "qemu/timer.h"
 #include "qemu-main.h"
 
 #include "ui/console.h"
@@ -2966,10 +2967,51 @@ static void gd_menu_media_eject(GtkMenuItem *item, void *opaque)
     }
 }
 
+typedef struct GdMediaReply {
+    GtkNativeDialog *native;
+    int response;
+    GtkDisplayState *s;
+} GdMediaReply;
+
+static void gd_media_chooser_finish(GtkNativeDialog *native, int response,
+                                    GtkDisplayState *s);
+
+static void gd_media_chooser_bh(void *opaque)
+{
+    GdMediaReply *r = opaque;
+
+    gd_media_chooser_finish(r->native, r->response, r->s);
+    g_free(r);
+}
+
+/*
+ * On Windows GtkFileChooserNative runs the system dialog on a thread of its
+ * own and reports back with g_main_context_invoke(NULL, ...).  That runs the
+ * callback right there, on the dialog's thread, whenever the default context
+ * is free to acquire - and QEMU only holds it while it dispatches, so most of
+ * the time it is.  The "response" signal then arrives on a thread without
+ * the BQL and blk_by_name() aborts (TULSA section 206: the guest died dirty).
+ * Hand anything that is not on the main loop back to it.
+ */
 static void gd_media_chooser_response(GtkNativeDialog *native, int response,
                                       void *opaque)
 {
-    GtkDisplayState *s = opaque;
+    GdMediaReply *r;
+
+    if (bql_locked()) {
+        gd_media_chooser_finish(native, response, opaque);
+        return;
+    }
+    r = g_new0(GdMediaReply, 1);
+    r->native = native;
+    r->response = response;
+    r->s = opaque;
+    aio_bh_schedule_oneshot(qemu_get_aio_context(), gd_media_chooser_bh, r);
+}
+
+static void gd_media_chooser_finish(GtkNativeDialog *native, int response,
+                                    GtkDisplayState *s)
+{
     GdMedia *m = g_object_get_data(G_OBJECT(native), "gd-media");
     Error *err = NULL;
     char *filename;
@@ -3263,6 +3305,51 @@ static void gd_vc_free(void *p)
 static GtkDisplayState *gtk_display_state;
 static gboolean gtkinit;
 
+#ifdef G_OS_WIN32
+/*
+ * Holding a window's edge or caption runs Win32's modal size/move loop
+ * inside the window procedure, i.e. inside the GLib dispatch that
+ * main_loop_wait() runs with the BQL held.  GDK keeps GLib sources going
+ * from a modal timer, so QMP still answers, but main_loop_wait() does not
+ * return until the mouse is released: no main-loop timer fires and the BQL
+ * is never dropped, so a vCPU blocks at its next exit and the guest stops
+ * for as long as the user holds the edge (Tulsa notes, section 195).
+ *
+ * While the loop runs, a thread timer of our own runs the main-loop timers
+ * and opens a short window in which the BQL is free - what one turn of
+ * main_loop_wait() would have done.  It only ever runs on the GTK thread,
+ * from the modal loop's DispatchMessage, with no QEMU state half-updated
+ * on the stack below it.
+ */
+static UINT_PTR gd_win32_modal_timer;
+
+static VOID CALLBACK gd_win32_modal_tick(HWND hwnd, UINT msg, UINT_PTR id,
+                                         DWORD time)
+{
+    if (!bql_locked()) {
+        return;
+    }
+    qemu_clock_run_all_timers();
+    bql_unlock();
+    Sleep(2);
+    bql_lock();
+}
+
+static GdkFilterReturn gd_win32_modal_filter(GdkXEvent *xevent,
+                                             GdkEvent *event, gpointer data)
+{
+    MSG *msg = (MSG *)xevent;
+
+    if (msg->message == WM_ENTERSIZEMOVE && !gd_win32_modal_timer) {
+        gd_win32_modal_timer = SetTimer(NULL, 0, 5, gd_win32_modal_tick);
+    } else if (msg->message == WM_EXITSIZEMOVE && gd_win32_modal_timer) {
+        KillTimer(NULL, gd_win32_modal_timer);
+        gd_win32_modal_timer = 0;
+    }
+    return GDK_FILTER_CONTINUE;
+}
+#endif
+
 static void gtk_display_init(DisplayState *ds, DisplayOptions *opts)
 {
     VirtualConsole *vc;
@@ -3278,6 +3365,9 @@ static void gtk_display_init(DisplayState *ds, DisplayOptions *opts)
         exit(1);
     }
     assert(opts->type == DISPLAY_TYPE_GTK);
+#ifdef G_OS_WIN32
+    gdk_window_add_filter(NULL, gd_win32_modal_filter, NULL);
+#endif
     s = g_malloc0(sizeof(*s));
     gtk_display_state = s;
     s->vcs = g_ptr_array_new_with_free_func(gd_vc_free);

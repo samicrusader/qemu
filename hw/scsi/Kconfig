@@ -6,6 +6,7 @@ config LSI_SCSI_PCI
     default y if PCI_DEVICES
     depends on PCI
     select SCSI
+    select BITBANG_I2C
 
 config NCR710_SCSI
     bool

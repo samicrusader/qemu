@@ -1,6 +1,10 @@
 config ISA_BUS
     bool
 
+config ISAPNP
+    bool
+    depends on ISA_BUS
+
 config APM
     bool
 

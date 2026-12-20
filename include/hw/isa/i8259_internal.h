@@ -64,6 +64,7 @@ struct PICCommonState {
     uint8_t ltim; /* Edge/Level Bank Select (pre-PIIX, chip-wide) */
     qemu_irq int_out[1];
     uint32_t master; /* reflects /SP input pin */
+    bool edge_drop; /* x-edge-drop: an edge request cancelled when its line drops before INTA */
     uint32_t iobase;
     uint32_t elcr_addr;
     MemoryRegion base_io;

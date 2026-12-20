@@ -47,9 +47,42 @@ static void os_undo_timer_resolution(void)
     timeEndPeriod(mm_tc.wPeriodMin);
 }
 
+/*
+ * Windows 11 ignores a process's timeBeginPeriod() request while it is
+ * power-throttled (EcoQoS) - e.g. when its window is occluded or minimised,
+ * or it was started from a service.  QEMU's timers then only fire on the
+ * default ~10-16 ms tick, so a guest whose clock runs off a fast periodic
+ * interrupt (NT 4.0's MP HAL uses the CMOS RTC at up to 1024 Hz) loses most
+ * of its ticks.  Opt out of timer-resolution and execution-speed throttling.
+ * Looked up at run time: older MinGW headers lack the declarations.
+ */
+typedef struct {
+    ULONG Version;
+    ULONG ControlMask;
+    ULONG StateMask;
+} QemuPowerThrottlingState;
+
+static void os_disable_power_throttling(void)
+{
+    typedef BOOL (WINAPI *SetProcessInformationFn)(HANDLE, int, LPVOID, DWORD);
+    SetProcessInformationFn fn;
+    QemuPowerThrottlingState st = {
+        .Version = 1,                     /* PROCESS_POWER_THROTTLING_CURRENT_VERSION */
+        .ControlMask = 0x1 | 0x4,         /* EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION */
+        .StateMask = 0,                   /* both off: never throttle */
+    };
+
+    fn = (SetProcessInformationFn)(void *)GetProcAddress(
+            GetModuleHandleA("kernel32.dll"), "SetProcessInformation");
+    if (fn) {
+        fn(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &st, sizeof(st));
+    }
+}
+
 void os_setup_early_signal_handling(void)
 {
     SetConsoleCtrlHandler(qemu_ctrl_handler, TRUE);
+    os_disable_power_throttling();
     timeGetDevCaps(&mm_tc, sizeof(mm_tc));
     timeBeginPeriod(mm_tc.wPeriodMin);
     atexit(os_undo_timer_resolution);
