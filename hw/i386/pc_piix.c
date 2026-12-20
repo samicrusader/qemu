@@ -40,6 +40,7 @@
 #include "hw/pci/pci_ids.h"
 #include "hw/usb/usb.h"
 #include "net/net.h"
+#include "qom/compat-properties.h"
 #include "hw/ide/pci.h"
 #include "hw/core/irq.h"
 #include "system/kvm.h"
@@ -534,12 +535,12 @@ static const struct {
      */
     { 0x8086, 0x1229, 0x05, 0 },
     /*
-     * STB Velocity 4400 (RIVA TNT) on AGP: the chip loads its subsystem ID
-     * from the VBIOS (offset 54h of every STB 1.01/1.10 image: 10B4:274D),
-     * which is why the real units' Computer Setup lists "STB SYSTEMS" for
-     * Bus 1 Dev 0; QEMU's default would be 1AF4:1100.
+     * RIVA TNT on AGP.  nv4-vga loads the subsystem ID from the VBIOS as
+     * the chip does (offset 54h; every STB 1.01/1.10 image: 10B4:274D, the
+     * "STB SYSTEMS" Computer Setup lists for Bus 1 Dev 0), so another
+     * board's VBIOS brings its own.
      */
-    { 0x10de, 0x0020, 0x04, 0, 0x10b4, 0x274d },
+    { 0x10de, 0x0020, 0x04, 0 },
     { 0x10b4, 0x0100, 0x05, 0 },        /* STB Tulsa bridge */
     { 0x10b4, 0x0101, 0x05, 0x0400 },   /* STB Tulsa ATU: multimedia video */
     { 0x1131, 0x7146, 0x01, 0x0480 },   /* SAA7146: multimedia, other */
@@ -618,6 +619,9 @@ static int ap500_pci_slot_get_pirq(PCIDevice *pci_dev, int pci_intx)
 /* -M ap500,dimms=...,dimm-type=... (one machine instance per process) */
 static char *ap500_dimms;
 static char *ap500_dimm_type;
+/* -M ap500,eeprom=,cmos=: drive ids or block nodes for the board's NVRAM */
+static char *ap500_eeprom;
+static char *ap500_cmos;
 
 enum { AP500_DIMM_REG_ECC, AP500_DIMM_ECC, AP500_DIMM_UNBUF };
 
@@ -846,6 +850,20 @@ static void pc_ap500_init(MachineState *machine)
         if (slot_mb[i]) {
             ap500_spd_fill(spd + i * AP500_SPD_SIZE, slot_mb[i], type);
         }
+    }
+    /*
+     * The board's NVRAM: the ASIC's I2C EEPROM and the RTC's battery-backed
+     * CMOS (0Eh-7Fh, plus the PIIX4's upper bank in a 256-byte file).  The
+     * devices are made later, deep in the south bridge for the RTC, so
+     * this goes the way -global would.
+     */
+    if (ap500_eeprom) {
+        object_register_sugar_prop("ap500-asic", "eeprom", ap500_eeprom,
+                                   false);
+    }
+    if (ap500_cmos) {
+        object_register_sugar_prop("mc146818rtc", "x-nvram", ap500_cmos,
+                                   false);
     }
     pc_board_pci_init = ap500_board_pci_init;
     pc_init1(machine, TYPE_I440BX_PCI_DEVICE, AP500_SOUTH_BRIDGE_DEVFN,
@@ -1198,6 +1216,28 @@ static void ap500_set_dimm_type(Object *obj, const char *val, Error **errp)
     ap500_dimm_type = g_strdup(val);
 }
 
+static char *ap500_get_eeprom(Object *obj, Error **errp)
+{
+    return g_strdup(ap500_eeprom ? ap500_eeprom : "");
+}
+
+static void ap500_set_eeprom(Object *obj, const char *val, Error **errp)
+{
+    g_free(ap500_eeprom);
+    ap500_eeprom = *val ? g_strdup(val) : NULL;
+}
+
+static char *ap500_get_cmos(Object *obj, Error **errp)
+{
+    return g_strdup(ap500_cmos ? ap500_cmos : "");
+}
+
+static void ap500_set_cmos(Object *obj, const char *val, Error **errp)
+{
+    g_free(ap500_cmos);
+    ap500_cmos = *val ? g_strdup(val) : NULL;
+}
+
 static void pc_ap500_machine_options(MachineClass *m)
 {
     PCMachineClass *pcmc = PC_MACHINE_CLASS(m);
@@ -1261,7 +1301,13 @@ static void pc_ap500_machine_options(MachineClass *m)
     pcmc->default_south_bridge = TYPE_PIIX4_PCI_DEVICE;
     m->family = "pc_ap500";
     m->desc = "Compaq Professional Workstation AP500 (440BX + PIIX4, 1998)";
-    m->default_machine_opts = NULL;
+    /*
+     * The System ROM (ROMPaq 686W5, 07/10/99, the units' last) and the
+     * STB Velocity 4400 on the AGP bus, both found in the firmware folders
+     * (-L); -bios and -vga/-device ...,romfile= still win.
+     */
+    m->default_machine_opts = "firmware=AP500_686W5_071099.bin";
+    m->default_display = "nv4";
     m->default_cpu_type = X86_CPU_TYPE_NAME("pentium2");
     /* the embedded NC3161 (ap500_nic_init); further NICs are 82558s too */
     m->default_nic = "i82558b";
@@ -1275,6 +1321,17 @@ static void pc_ap500_machine_options(MachineClass *m)
                                   ap500_get_dimm_type, ap500_set_dimm_type);
     object_class_property_set_description(OBJECT_CLASS(m), "dimm-type",
         "SPD module type: registered-ecc (default), ecc or unbuffered");
+    object_class_property_add_str(OBJECT_CLASS(m), "eeprom",
+                                  ap500_get_eeprom, ap500_set_eeprom);
+    object_class_property_set_description(OBJECT_CLASS(m), "eeprom",
+        "drive id or block node holding the 8 KiB system EEPROM (serial "
+        "number, configuration); none = blank each run");
+    object_class_property_add_str(OBJECT_CLASS(m), "cmos",
+                                  ap500_get_cmos, ap500_set_cmos);
+    object_class_property_set_description(OBJECT_CLASS(m), "cmos",
+        "drive id or block node holding the battery-backed CMOS (128 "
+        "bytes, or 256 with the PIIX4's upper bank); none = defaults each "
+        "run");
 }
 
 DEFINE_PC_MACHINE(ap500, "ap500", pc_ap500_init, pc_ap500_machine_options);

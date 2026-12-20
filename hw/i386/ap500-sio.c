@@ -298,7 +298,8 @@ struct AP500AsicState {
     I2CBus *bus;
     bitbang_i2c_interface bitbang;
     int sda_in;
-    char *eeprom_drive;     /* -drive id backing the EEPROM, or NULL */
+    DeviceState *eeprom;    /* the at24c, made at instance_init */
+    char *eeprom_drive;     /* legacy: -drive id backing the EEPROM */
     bool powered;           /* false until the first reset (power-on) */
     bool sec_latch_on;      /* x-sec-latch: C0h bit 0 at power-on */
     qemu_irq extsmi;        /* to PIIX4 EXTSMI# */
@@ -419,27 +420,43 @@ static void ap500_asic_realize(DeviceState *dev, Error **errp)
     qemu_register_powerdown_notifier(&s->powerdown);
     bitbang_i2c_init(&s->bitbang, s->bus);
     if (s->eeprom_drive) {
-        /* persistent: serial number and config survive between runs */
         BlockBackend *blk = blk_by_name(s->eeprom_drive);
-        I2CSlave *ee;
 
         if (!blk) {
             error_setg(errp, "ap500-asic: no drive '%s' for eeprom-drive",
                        s->eeprom_drive);
             return;
         }
-        ee = i2c_slave_new("at24c-eeprom", AP500_EEPROM_ADDR);
-        qdev_prop_set_uint32(DEVICE(ee), "rom-size", AP500_EEPROM_SIZE);
-        if (!qdev_prop_set_drive_err(DEVICE(ee), "drive", blk, errp)) {
+        if (!qdev_prop_set_drive_err(s->eeprom, "drive", blk, errp)) {
             return;
         }
-        i2c_slave_realize_and_unref(ee, s->bus, errp);
-    } else {
-        at24c_eeprom_init(s->bus, AP500_EEPROM_ADDR, AP500_EEPROM_SIZE);
     }
+    qdev_realize(s->eeprom, BUS(s->bus), errp);
+}
+
+/*
+ * The 8 KiB EEPROM is made now so that "eeprom" can alias its drive: a
+ * -drive id or -blockdev node keeps the serial number and configuration
+ * between runs (-M ap500,eeprom=... sets it, like pc's pflash0=).
+ */
+static void ap500_asic_init(Object *obj)
+{
+    AP500AsicState *s = AP500_ASIC(obj);
+    Object *ee = object_new("at24c-eeprom");
+
+    s->eeprom = DEVICE(ee);
+    qdev_prop_set_uint8(s->eeprom, "address", AP500_EEPROM_ADDR);
+    qdev_prop_set_uint32(s->eeprom, "rom-size", AP500_EEPROM_SIZE);
+    object_property_add_child(obj, "eeprom-chip", ee);
+    object_unref(ee);
+    object_property_add_alias(obj, "eeprom", ee, "drive");
+    object_property_set_description(obj, "eeprom",
+        "drive or block node holding the 8 KiB EEPROM (serial number, "
+        "configuration); none = blank each run");
 }
 
 static const Property ap500_asic_properties[] = {
+    /* legacy spelling of eeprom= for a -drive id */
     DEFINE_PROP_STRING("eeprom-drive", AP500AsicState, eeprom_drive),
     DEFINE_PROP_BOOL("x-sec-latch", AP500AsicState, sec_latch_on, true),
 };
@@ -458,6 +475,7 @@ static const TypeInfo ap500_asic_info = {
     .name          = TYPE_AP500_ASIC,
     .parent        = TYPE_ISA_DEVICE,
     .instance_size = sizeof(AP500AsicState),
+    .instance_init = ap500_asic_init,
     .class_init    = ap500_asic_class_init,
 };
 
