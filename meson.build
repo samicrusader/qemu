@@ -4124,6 +4124,13 @@ libsystem = static_library('system',
                            c_args: ['-DCONFIG_SOFTMMU',
                                     '-DCOMPILING_SYSTEM_VS_USER'],
                            dependencies: system_ss.all_dependencies(),
+                           # no -I. -I..: on a case-insensitive filesystem
+                           # (macOS) C++'s <version> would find VERSION.
+                           # That also drops the generated-header dirs, which
+                           # bare #include "qapi-types-char.h" etc. rely on.
+                           implicit_include_directories: false,
+                           include_directories: include_directories(
+                             'qapi', 'trace', 'ui', 'ui/shader'),
                            build_by_default: false)
 
 # Note that this library is never used directly (only through extract_objects)
