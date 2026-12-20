@@ -1,0 +1,17 @@
+ESFMu, the ESS ESFM (enhanced OPL3) synthesizer emulator by Kagamiin~,
+used by the ES1869 model (hw/audio/es1869.c).
+
+Upstream:  https://github.com/Kagamiin/ESFMu
+Commit:    5b2324ecac0964b610bca74b17b78668782e6d46 (2026-12-17)
+License:   LGPL-2.1-or-later (LICENSE)
+
+esfm.c, esfm_registers.c, esfm.h, LICENSE and README.md are copied
+unmodified. They are compiled through hw/audio/es1869-esfm-gen.c and
+es1869-esfm-regs.c, which only silence -Wmissing-prototypes for the
+library's internal helpers. To update, copy the same files from a new
+upstream commit and change the commit above.
+
+Known issue at this commit: ESFM_overflow_clip_sample(), used for
+ESFM_REV_ES1869_ES19XX_ESSSOLO, turns every in-range negative sample into
++32767. es1869.c therefore runs the chip as ESFM_REV_ES16XX_ES17XX_ES1868
+(the library default), which clips correctly.
