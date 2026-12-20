@@ -146,6 +146,16 @@ struct FDCtrl {
      */
     bool cmd01;
     uint8_t cmd01_params[4];
+    /*
+     * x-no-index: an empty drive gives no index pulses, so a command that
+     * has to find an ID address mark (READ/WRITE/VERIFY/SCAN, READ ID,
+     * FORMAT TRACK) never finishes: no result phase, no interrupt, until
+     * the guest resets the controller. That is a real PC drive (there is
+     * no READY line): the BIOS and Windows' floppy driver time out and
+     * report "not ready" (INT 13h AH=80h). Off: QEMU's immediate error,
+     * which guests read as a diskette that is present but unreadable.
+     */
+    bool no_index;
 };
 
 extern const FDFormat fd_formats[];

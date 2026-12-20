@@ -297,6 +297,7 @@ static const Property isa_fdc_properties[] = {
                         FLOPPY_DRIVE_TYPE_288, qdev_prop_fdc_drive_type,
                         FloppyDriveType),
     DEFINE_PROP_BOOL("x-cmd01", FDCtrlISABus, state.cmd01, false),
+    DEFINE_PROP_BOOL("x-no-index", FDCtrlISABus, state.no_index, false),
 };
 
 static void isabus_fdc_class_init(ObjectClass *klass, const void *data)

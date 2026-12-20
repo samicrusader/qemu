@@ -1467,6 +1467,22 @@ static void fdctrl_stop_transfer(FDCtrl *fdctrl, uint8_t status0,
 }
 
 /* Prepare a data transfer (either DMA or FIFO) */
+/*
+ * x-no-index: with no medium the command waits for index pulses that never
+ * come. Stay in the execution phase (busy, no data request, no interrupt);
+ * a DOR/DSR reset ends it.
+ */
+static bool fdctrl_wait_no_index(FDCtrl *fdctrl, FDrive *drv)
+{
+    if (!fdctrl->no_index || fd_media_present(drv)) {
+        return false;
+    }
+    FLOPPY_DPRINTF("no medium: waiting for an index pulse\n");
+    fdctrl->msr &= ~(FD_MSR_RQM | FD_MSR_DIO | FD_MSR_NONDMA);
+    fdctrl->msr |= FD_MSR_CMDBUSY;
+    return true;
+}
+
 static void fdctrl_start_transfer(FDCtrl *fdctrl, int direction)
 {
     FDrive *cur_drv;
@@ -1477,6 +1493,9 @@ static void fdctrl_start_transfer(FDCtrl *fdctrl, int direction)
     kt = fdctrl->fifo[2];
     kh = fdctrl->fifo[3];
     ks = fdctrl->fifo[4];
+    if (fdctrl_wait_no_index(fdctrl, cur_drv)) {
+        return;
+    }
     FLOPPY_DPRINTF("Start transfer at %d %d %02x %02x (%d)\n",
                    GET_CUR_DRV(fdctrl), kh, kt, ks,
                    fd_sector_calc(kh, kt, ks, cur_drv->last_sect,
@@ -1966,6 +1985,9 @@ static void fdctrl_handle_readid(FDCtrl *fdctrl, int direction)
     cur_drv = get_cur_drv(fdctrl);
 
     cur_drv->head = (fdctrl->fifo[1] >> 2) & 1;
+    if (fdctrl_wait_no_index(fdctrl, cur_drv)) {
+        return;
+    }
     timer_mod(fdctrl->result_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
              (NANOSECONDS_PER_SECOND / 50));
 }
@@ -1976,6 +1998,9 @@ static void fdctrl_handle_format_track(FDCtrl *fdctrl, int direction)
 
     SET_CUR_DRV(fdctrl, fdctrl->fifo[1] & FD_DOR_SELMASK);
     cur_drv = get_cur_drv(fdctrl);
+    if (fdctrl_wait_no_index(fdctrl, cur_drv)) {
+        return;
+    }
     fdctrl->data_state |= FD_STATE_FORMAT;
     if (fdctrl->fifo[0] & 0x80)
         fdctrl->data_state |= FD_STATE_MULTI;
