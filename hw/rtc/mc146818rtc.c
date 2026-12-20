@@ -42,6 +42,7 @@
 #include "migration/vmstate.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
+#include "qemu/main-loop.h"
 #include "system/block-backend.h"
 #include "qapi/qapi-events-misc.h"
 #include "qapi/visitor.h"
@@ -901,9 +902,60 @@ static int rtc_pre_save(void *opaque)
     return 0;
 }
 
+/*
+ * x-nvram after a snapshot or migration: the file takes the battery-backed
+ * bytes the guest had then, as a disk would revert, instead of keeping
+ * whatever was written since.  Not from post_load itself: loadvm has every
+ * drive drained (a write there never completes), and an incoming migration
+ * has them inactive until the VM starts.
+ */
+static void rtc_nvram_write_back(MC146818RtcState *s)
+{
+    if (!s->nvram_blk || !s->nvram_writeback) {
+        return;
+    }
+    s->nvram_writeback = false;
+    memcpy(&s->nvram[RTC_NVRAM_FIRST], &s->cmos_data[RTC_NVRAM_FIRST],
+           sizeof(s->nvram) - RTC_NVRAM_FIRST);
+    if (blk_pwrite(s->nvram_blk, RTC_NVRAM_FIRST,
+                   sizeof(s->nvram) - RTC_NVRAM_FIRST,
+                   &s->nvram[RTC_NVRAM_FIRST], 0) < 0) {
+        error_report_once("mc146818rtc: x-nvram write failed");
+    }
+    if (s->upper128 && blk_getlength(s->nvram_blk) >= 256 &&
+        blk_pwrite(s->nvram_blk, 0x80, sizeof(s->upper), s->upper, 0) < 0) {
+        error_report_once("mc146818rtc: x-nvram upper write failed");
+    }
+}
+
+static void rtc_nvram_write_back_bh(void *opaque)
+{
+    rtc_nvram_write_back(opaque);
+}
+
+static void rtc_nvram_vm_state(void *opaque, bool running, RunState state)
+{
+    if (running) {
+        rtc_nvram_write_back(opaque);
+    }
+}
+
 static int rtc_post_load(void *opaque, int version_id)
 {
     MC146818RtcState *s = opaque;
+
+    if (s->nvram_blk) {
+        s->nvram_writeback = true;
+        if (!runstate_check(RUN_STATE_INMIGRATE)) {
+            /*
+             * after loadvm's drained section ends: the iohandler context
+             * runs from the main loop only, never from the nested polls
+             * loadvm makes while it reads the state
+             */
+            aio_bh_schedule_oneshot(iohandler_get_aio_context(),
+                                    rtc_nvram_write_back_bh, s);
+        }
+    }
 
     if (version_id <= 2 || rtc_clock == QEMU_CLOCK_REALTIME) {
         rtc_set_time(s);
@@ -949,6 +1001,26 @@ static const VMStateDescription vmstate_rtc_irq_reinject_on_ack_count = {
     }
 };
 
+static bool rtc_upper128_needed(void *opaque)
+{
+    MC146818RtcState *s = opaque;
+
+    return s->upper128;
+}
+
+/* the PIIX4's extended bank (x-upper128), battery-backed like the rest */
+static const VMStateDescription vmstate_rtc_upper128 = {
+    .name = "mc146818rtc/upper128",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = rtc_upper128_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(upper_index, MC146818RtcState),
+        VMSTATE_BUFFER(upper, MC146818RtcState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_rtc = {
     .name = "mc146818rtc",
     .version_id = 3,
@@ -973,6 +1045,7 @@ static const VMStateDescription vmstate_rtc = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_rtc_irq_reinject_on_ack_count,
+        &vmstate_rtc_upper128,
         NULL
     }
 };
@@ -1062,6 +1135,8 @@ static void rtc_realizefn(DeviceState *dev, Error **errp)
             error_setg(errp, "mc146818rtc: x-nvram read failed");
             return;
         }
+        s->nvram_vmse = qemu_add_vm_change_state_handler(rtc_nvram_vm_state,
+                                                         s);
     }
 
     s->cmos_data[RTC_REG_A] = 0x26;

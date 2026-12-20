@@ -70,6 +70,8 @@ struct MC146818RtcState {
     MemoryRegion upper_io;
     BlockBackend *nvram_blk;    /* x-nvram: persistent CMOS 0Eh-7Fh */
     uint8_t nvram[128];
+    bool nvram_writeback;       /* a loaded state still to go to the file */
+    VMChangeStateEntry *nvram_vmse;
     uint32_t irq_coalesced;
     uint32_t period;
     QEMUTimer *coalesced_timer;
