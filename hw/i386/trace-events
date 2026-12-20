@@ -132,6 +132,39 @@ x86_pic_interrupt(int irqn, int level) "PIC interrupt #%d level:%d"
 port92_read(uint8_t val) "port92: read 0x%02x"
 port92_write(uint8_t val) "port92: write 0x%02x"
 
+# msntv2-i830m.c
+msntv2_i830m_read(uint32_t addr, uint32_t val, int len) "0x%02x -> 0x%x (%d)"
+msntv2_i830m_write(uint32_t addr, uint32_t val, int len) "0x%02x <- 0x%x (%d)"
+
+# msntv2-ich4.c
+msntv2_ich4_lpc_write(uint32_t addr, uint32_t val, int len) "0x%02x <- 0x%x (%d)"
+msntv2_ich4_pm_read(uint64_t addr, uint64_t val, unsigned size) "PM+0x%02" PRIx64 " -> 0x%" PRIx64 " (%u)"
+msntv2_ich4_pm_write(uint64_t addr, uint64_t val, unsigned size) "PM+0x%02" PRIx64 " <- 0x%" PRIx64 " (%u)"
+msntv2_ich4_gpio_read(uint64_t addr, uint64_t val, unsigned size) "GPIO+0x%02" PRIx64 " -> 0x%" PRIx64 " (%u)"
+msntv2_ich4_gpio_write(uint64_t addr, uint64_t val, unsigned size) "GPIO+0x%02" PRIx64 " <- 0x%" PRIx64 " (%u)"
+msntv2_ich4_io_delay(uint64_t val) "0x%"PRIx64
+msntv2_ich4_pirq(int pirq, int level) "PIRQ %d (0 = A) level %d"
+msntv2_ich4_smb_irq(int level) "%d"
+msntv2_ich4_reset(uint64_t val) "CF9 <- 0x%02" PRIx64
+msntv2_post(uint64_t code) "POST 0x%02" PRIx64
+
+# msntv2-i830.c
+msntv2_i830_read(uint64_t addr, uint32_t val) "0x%05" PRIx64 " -> 0x%08x"
+msntv2_i830_runs(int n, uint64_t ram) "%d aperture runs (RAM 0x%" PRIx64 ")"
+msntv2_i830_cmd_unimp(uint32_t cmd) "0x%08x"
+msntv2_i830_write(uint64_t addr, uint32_t val) "0x%05" PRIx64 " <- 0x%08x"
+msntv2_cx25873_read(uint8_t reg, uint8_t val) "reg 0x%02x -> 0x%02x"
+msntv2_cx25873_write(uint8_t reg, uint8_t val) "reg 0x%02x <- 0x%02x"
+
+# msntv2-modem.c
+msntv2_modem_command(const char *cmd) "%s"
+
+# msntv2-sio.c
+msntv2_sio_read(uint8_t ldn, uint8_t idx, uint8_t val) "ldn 0x%02x reg 0x%02x -> 0x%02x"
+msntv2_sio_write(uint8_t ldn, uint8_t idx, uint64_t val) "ldn 0x%02x reg 0x%02x <- 0x%02" PRIx64
+msntv2_sio_rt_read(uint64_t addr, uint8_t val) "runtime+0x%02" PRIx64 " -> 0x%02x"
+msntv2_sio_rt_write(uint64_t addr, uint64_t val) "runtime+0x%02" PRIx64 " <- 0x%02" PRIx64
+
 # vmmouse.c
 vmmouse_get_status(void) ""
 vmmouse_queue_event(int x, int y, int dz, int buttons_state) "event: x=%d y=%d dz=%d state=%d"
