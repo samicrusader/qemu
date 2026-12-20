@@ -139,6 +139,8 @@ struct SCSIReqOps {
 
 struct SCSIBusInfo {
     int tcq;
+    /* a Wide parallel bus: emulated targets report 16-bit transfers */
+    bool wide;
     int max_channel, max_target, max_lun;
     int (*parse_cdb)(SCSIDevice *dev, SCSICommand *cmd, uint8_t *buf,
                      size_t buf_len, void *hba_private);
