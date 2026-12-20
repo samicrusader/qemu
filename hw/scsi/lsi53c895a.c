@@ -1898,7 +1898,12 @@ static uint8_t lsi_reg_readb_(LSIState *s, int offset)
         break;
     CASE_GET_REG32(dsa, 0x10)
     case 0x14: /* ISTAT0 */
-        ret = s->istat0;
+        /*
+         * CON is read-only and follows the SCSI connection, set from
+         * (re)selection until disconnect; drivers check it in their phase
+         * mismatch handlers.
+         */
+        ret = s->istat0 | (s->scntl1 & LSI_SCNTL1_CON ? LSI_ISTAT0_CON : 0);
         break;
     case 0x15: /* ISTAT1 */
         ret = s->no_istat1 ? 0xff : s->istat1;
@@ -2248,7 +2253,12 @@ static void lsi_reg_writeb_(LSIState *s, int offset, uint8_t val)
         s->ctest2 = val & LSI_CTEST2_PCICIE;
         break;
     case 0x1b: /* CTEST3 */
-        s->ctest3 = val & 0x0f;
+        /*
+         * CLF (bit 2) clears the DMA FIFO, which this model never fills,
+         * and clears itself once done; drivers poll for that. FLF stays
+         * set until software clears it.
+         */
+        s->ctest3 = val & 0x0b;
         break;
     CASE_SET_REG32(temp, 0x1c)
     case 0x21: /* CTEST4 */
@@ -2364,7 +2374,8 @@ static void lsi_reg_writeb_(LSIState *s, int offset, uint8_t val)
             qemu_log_mask(LOG_UNIMP,
                           "lsi_scsi: SCSI FIFO test mode not implemented\n");
         }
-        s->stest3 = val;
+        /* CSF (bit 1), clear SCSI FIFO, is self-clearing */
+        s->stest3 = val & ~0x02;
         break;
     case 0x46: /* MACNTL */
         s->macntl = val & 0x0f;
