@@ -12,6 +12,8 @@ es1869_dsp_reset(int fifo) "DSP reset (fifo %d)"
 es1869_overrun(int ch, unsigned bytes) "audio %d overrun, dropped %u bytes"
 es1869_underrun(int chan, unsigned frames) "audio %d underrun, %u output frames short"
 es1869_io(const char *dev, uint64_t off, uint64_t val, int write) "%s +0x%"PRIx64" val 0x%02"PRIx64" write %d"
+es1869_fm_write(uint64_t sample, unsigned off, uint8_t val, unsigned latch, int native) "FM @%"PRIu64" port %u <- 0x%02x (address 0x%03x, native %d)"
+es1869_fm_state(int on) "FM synthesizer running %d"
 
 # cs4231.c
 cs4231_mem_readl_dreg(uint32_t reg, uint32_t ret) "read dreg %d: 0x%02x"

@@ -40,7 +40,10 @@
  *   bit 3. Drivers' MPU-401 init waits for that FEh: the Windows Me ESS.SYS
  *   MPU miniport fails without it and disconnects the card's shared IRQ.
  *   MIDI output is discarded; there is no MIDI input yet.
- * Not yet: ESPCM/ADPCM, FM (ESFM), MIDI out, hardware volume.
+ * FM is ESFMu (hw/audio/esfmu, LGPL-2.1-or-later), clocked by the
+ * virtual clock.
+ *
+ * Not yet: ESPCM/ADPCM, MIDI out, hardware volume.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -61,6 +64,7 @@
 #include "qom/object.h"
 #include "system/memory.h"
 #include "trace.h"
+#include "esfmu/esfm.h"
 
 #define TYPE_ES1869 "es1869"
 OBJECT_DECLARE_SIMPLE_TYPE(ES1869State, ES1869)
@@ -73,6 +77,16 @@ enum {
 };
 
 #define ES_OUT_RATE     44100
+#define ES_FM_RATE      49716   /* 14.31818 MHz / 288 */
+#define ES_FM_RING      16384   /* stereo frames, a power of two */
+#define ES_FM_IDLE_NS   (5 * NANOSECONDS_PER_SECOND)
+/*
+ * Not ESFM_REV_ES1869_ES19XX_ESSSOLO: at commit 5b2324e its overflow
+ * emulation (ESFM_overflow_clip_sample) maps every in-range negative
+ * sample to +32767, and the chip list in its comment does not name the
+ * ES1869 anyway. The older revision clips properly.
+ */
+#define ES_FM_REV       ESFM_REV_ES16XX_ES17XX_ES1868
 #define ES_RING         65536   /* per channel, a power of two */
 #define ES_PACE_NS      (NANOSECONDS_PER_SECOND / 1000)
 #define ES_FIFO_SIZE    256     /* the chip's Audio 1 FIFO, for status */
@@ -121,6 +135,21 @@ struct ES1869State {
     SWVoiceOut *voice;
     int16_t out_pend[2 * 512];  /* rendered, not yet taken */
     uint32_t out_pend_pos, out_pend_len;   /* bytes */
+
+    /* ESFM, run on the virtual clock; see es_fm_catchup() */
+    esfm_chip *fm;
+    bool fm_on;                 /* generating samples */
+    bool fm_primed;
+    int64_t fm_t0;              /* virtual ns of sample 0 */
+    uint64_t fm_done;           /* samples generated since fm_t0 */
+    int64_t fm_last_io;
+    uint64_t fm_quiet;          /* consecutive silent samples */
+    int16_t fm_ring[ES_FM_RING][2];
+    uint32_t fm_rd, fm_fill, fm_phase;
+    int16_t fm_prev[2], fm_cur[2];
+    uint8_t fm_emu[0x200];      /* emulation-mode registers, for loadvm */
+    uint8_t fm_native[0x800];   /* native-mode registers, filled at save */
+    uint8_t fm_native_mode;
     qemu_irq irq;
     int irq_num;
     IsaDma *isa_dma[4];
@@ -863,12 +892,161 @@ static uint8_t es_mixer_read(ES1869State *s)
 
 /* ---- output ------------------------------------------------------------- */
 
+/* ---- FM (ESFM through ESFMu) --------------------------------------------- */
+
+/*
+ * The synthesizer runs on the virtual clock: before every FM port access
+ * and every host callback it is brought up to "now". Timer status reads
+ * (AdLib detection) and register writes land at the right sample whether
+ * or not the host is pulling audio. It sleeps after ES_FM_IDLE_NS of
+ * silence with no port access and no timer running.
+ */
+static void es_fm_wake(ES1869State *s)
+{
+    if (!s->fm_on) {
+        trace_es1869_fm_state(1);
+        s->fm_on = true;
+        s->fm_primed = false;
+        s->fm_t0 = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        s->fm_done = 0;
+        s->fm_quiet = 0;
+        s->fm_rd = s->fm_fill = 0;
+        s->fm_phase = 0x10000;  /* load a frame before the first output */
+        s->fm_prev[0] = s->fm_prev[1] = s->fm_cur[0] = s->fm_cur[1] = 0;
+        es_voice_active(s);
+    }
+}
+
+static void es_fm_catchup(ES1869State *s)
+{
+    int64_t now, el;
+    uint64_t due, n;
+
+    if (!s->fm_on) {
+        return;
+    }
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    el = MAX(0, now - s->fm_t0);
+    due = muldiv64(el, ES_FM_RATE, NANOSECONDS_PER_SECOND);
+    if (due <= s->fm_done) {
+        return;
+    }
+    n = due - s->fm_done;
+    if (n > ES_FM_RATE) {
+        /* a long stall (VM stopped): skip ahead rather than catch up */
+        s->fm_done = due - ES_FM_RATE;
+        n = ES_FM_RATE;
+    }
+    s->fm_done += n;
+    while (n--) {
+        uint32_t wr;
+        int16_t f[2];
+
+        ESFM_generate(s->fm, f);
+        if (s->fm_fill == ES_FM_RING) {
+            s->fm_rd = (s->fm_rd + 1) & (ES_FM_RING - 1);
+            s->fm_fill--;
+        }
+        wr = (s->fm_rd + s->fm_fill) & (ES_FM_RING - 1);
+        s->fm_ring[wr][0] = f[0];
+        s->fm_ring[wr][1] = f[1];
+        s->fm_fill++;
+        s->fm_quiet = (f[0] | f[1]) ? 0 : s->fm_quiet + 1;
+    }
+    if (s->fm_quiet > ES_FM_RATE && now - s->fm_last_io > ES_FM_IDLE_NS &&
+        !s->fm->timer_enable[0] && !s->fm->timer_enable[1]) {
+        trace_es1869_fm_state(0);
+        s->fm_on = false;
+        s->fm_fill = 0;
+        es_voice_active(s);
+    }
+}
+
+static void es_fm_reset(ES1869State *s)
+{
+    ESFM_init_with_rev(s->fm, ES_FM_REV);
+    memset(s->fm_emu, 0, sizeof(s->fm_emu));
+    memset(s->fm_native, 0, sizeof(s->fm_native));
+    s->fm_native_mode = 0;
+    s->fm_on = false;
+    s->fm_fill = 0;
+}
+
+/* @off is the chip's own port: 0/1 low bank, 2/3 high bank */
+static void es_fm_write(ES1869State *s, unsigned off, uint8_t v)
+{
+    if (s->power & 0x20) {
+        return;                 /* held in reset (Audio_Base+7h bit 5) */
+    }
+    es_fm_wake(s);
+    es_fm_catchup(s);
+    trace_es1869_fm_write(s->fm_done, off, v, s->fm->addr_latch,
+                          s->fm->native_mode);
+    s->fm_last_io = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (!s->fm->native_mode && (off == 1 || off == 3)) {
+        s->fm_emu[s->fm->addr_latch & 0x1ff] = v;
+    }
+    ESFM_write_port(s->fm, off, v);
+}
+
+static uint8_t es_fm_read(ES1869State *s, unsigned off)
+{
+    if (s->fm_on) {
+        es_fm_catchup(s);
+        s->fm_last_io = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    }
+    return ESFM_read_port(s->fm, off);
+}
+
+/* mix @frames output frames of FM into @acc, resampled to ES_OUT_RATE */
+static void es_fm_render(ES1869State *s, int32_t *acc, unsigned frames)
+{
+    const uint32_t step = ((uint64_t)ES_FM_RATE << 16) / ES_OUT_RATE;
+    int gl = es_vol4(s->mixer[0x36] >> 4), gr = es_vol4(s->mixer[0x36]);
+
+    if (!s->fm_on) {
+        return;
+    }
+    if (!s->fm_primed) {
+        if (s->fm_fill < ES_FM_RATE * 3 / 100) {
+            return;             /* about 30 ms in hand first */
+        }
+        s->fm_primed = true;
+    }
+    for (unsigned i = 0; i < frames; i++) {
+        uint32_t fr = s->fm_phase & 0xffff;
+
+        while (s->fm_phase >= 0x10000) {
+            if (!s->fm_fill) {
+                s->fm_primed = false;
+                return;
+            }
+            s->fm_prev[0] = s->fm_cur[0];
+            s->fm_prev[1] = s->fm_cur[1];
+            s->fm_cur[0] = s->fm_ring[s->fm_rd][0];
+            s->fm_cur[1] = s->fm_ring[s->fm_rd][1];
+            s->fm_rd = (s->fm_rd + 1) & (ES_FM_RING - 1);
+            s->fm_fill--;
+            s->fm_phase -= 0x10000;
+            fr = s->fm_phase & 0xffff;
+        }
+        for (int ch = 0; ch < 2; ch++) {
+            int32_t v = s->fm_prev[ch] +
+                        (((s->fm_cur[ch] - s->fm_prev[ch]) * (int32_t)fr) >> 16);
+
+            acc[2 * i + ch] += (v * (ch ? gr : gl)) >> 8;
+        }
+        s->fm_phase += step;
+    }
+}
+
 static void es_audio_callback(void *opaque, int avail)
 {
     ES1869State *s = opaque;
     int32_t acc[2 * 512];
     int16_t *out = s->out_pend;
 
+    es_fm_catchup(s);
     /* what the backend did not take last time goes first */
     while (s->out_pend_len && avail > 0) {
         size_t wrote = audio_be_write(s->audio_be, s->voice,
@@ -896,6 +1074,7 @@ static void es_audio_callback(void *opaque, int avail)
         }
         es_chan_render(s, &s->a2, acc, frames,
                        es_vol4(s->mixer[0x7c] >> 4), es_vol4(s->mixer[0x7c]));
+        es_fm_render(s, acc, frames);
         for (unsigned i = 0; i < frames; i++) {
             int32_t l = (acc[2 * i] * ml) >> 8;
             int32_t r = (acc[2 * i + 1] * mr) >> 8;
@@ -922,7 +1101,7 @@ static void es_voice_active(ES1869State *s)
     if (s->voice) {
         audio_be_set_active_out(s->audio_be, s->voice,
                                 s->a1.running || s->a2.running ||
-                                s->a1.fill || s->a2.fill);
+                                s->a1.fill || s->a2.fill || s->fm_on);
     }
 }
 
@@ -1304,9 +1483,10 @@ static uint64_t es_audio_read_(void *opaque, hwaddr a, unsigned size)
     ES1869State *s = opaque;
 
     switch (a) {
-    case 0x0 ... 0x3:
-    case 0x8 ... 0x9:
-        return 0x00;            /* FM: status idle */
+    case 0x0 ... 0x3:           /* 20-voice FM, as FM_Base */
+        return es_fm_read(s, a);
+    case 0x8 ... 0x9:           /* 11-voice FM: the low bank */
+        return es_fm_read(s, a - 8);
     case 0x4:
         return s->mixer_index;
     case 0x5:
@@ -1346,8 +1526,11 @@ static void es_audio_write_(void *opaque, hwaddr a, uint64_t v, unsigned size)
 
     switch (a) {
     case 0x0 ... 0x3:
+        es_fm_write(s, a, v);
+        break;
     case 0x8 ... 0x9:
-        break;                  /* FM: next step */
+        es_fm_write(s, a - 8, v);
+        break;
     case 0x4:
         s->mixer_index = v;
         s->mixer_id_pos = 0;
@@ -1364,6 +1547,9 @@ static void es_audio_write_(void *opaque, hwaddr a, uint64_t v, unsigned size)
         }
         break;
     case 0x7:
+        if ((v & 0x20) && !(s->power & 0x20)) {
+            es_fm_reset(s);     /* bit 5: hold the FM synthesizer in reset */
+        }
         s->power = v & ~0x84;   /* request bits are pulses */
         break;
     case 0xc:
@@ -1402,19 +1588,20 @@ static const MemoryRegionOps es_audio_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
-/* FM alias: present but silent for now */
-static uint64_t es_fm_read(void *opaque, hwaddr a, unsigned size)
+/* FM_Base (388h): the same 20-voice FM as Audio_Base+0h-3h */
+static uint64_t es_fm_io_read(void *opaque, hwaddr a, unsigned size)
 {
-    return 0x00;
+    return es_fm_read(opaque, a);
 }
 
-static void es_fm_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
+static void es_fm_io_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
 {
+    es_fm_write(opaque, a, v);
 }
 
 static const MemoryRegionOps es_fm_ops = {
-    .read = es_fm_read,
-    .write = es_fm_write,
+    .read = es_fm_io_read,
+    .write = es_fm_io_write,
     .impl = { .min_access_size = 1, .max_access_size = 1 },
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
@@ -1674,7 +1861,77 @@ static void es1869_reset_hold(Object *obj, ResetType type)
     es_chan_flush(&s->a2);
     es_dsp_soft_reset(s, true);
     es_out_reset(s);            /* no AAh after a hardware reset */
+    es_fm_reset(s);
 }
+
+/*
+ * esfm_chip points into itself, so it is not saved as is: emulation mode
+ * keeps a shadow of every register written, native mode is read back from
+ * the chip at save time, and loading replays them into a fresh chip.
+ */
+static int es1869_fm_pre_save(void *opaque)
+{
+    ES1869State *s = opaque;
+
+    s->fm_native_mode = s->fm->native_mode;
+    if (s->fm_native_mode) {
+        for (unsigned a = 0; a < sizeof(s->fm_native); a++) {
+            s->fm_native[a] = ESFM_readback_reg(s->fm, a);
+        }
+    }
+    return 0;
+}
+
+static bool es_fm_key_reg(unsigned r)
+{
+    r &= 0xff;
+    return (r >= 0xb0 && r <= 0xb8) || r == 0xbd;
+}
+
+static int es1869_fm_post_load(void *opaque, int version_id)
+{
+    ES1869State *s = opaque;
+    bool on = s->fm_on;
+
+    ESFM_init_with_rev(s->fm, ES_FM_REV);
+    s->fm_on = false;
+    s->fm_fill = 0;
+    if (s->fm_native_mode) {
+        ESFM_write_reg(s->fm, 0x105, 0x80);     /* into native mode */
+        for (unsigned a = 0; a < sizeof(s->fm_native); a++) {
+            ESFM_write_reg(s->fm, a, s->fm_native[a]);
+        }
+    } else {
+        /* 105h (OPL3 mode) first, the key-on registers last */
+        ESFM_write_reg(s->fm, 0x105, s->fm_emu[0x105] & 0x7f);
+        for (int pass = 0; pass < 2; pass++) {
+            for (unsigned a = 0; a < sizeof(s->fm_emu); a++) {
+                if (a != 0x105 && es_fm_key_reg(a) == pass) {
+                    ESFM_write_reg(s->fm, a, s->fm_emu[a]);
+                }
+            }
+        }
+    }
+    if (on) {
+        es_fm_wake(s);
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_es1869_fm = {
+    .name = "es1869/fm",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save = es1869_fm_pre_save,
+    .post_load = es1869_fm_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BUFFER(fm_emu, ES1869State),
+        VMSTATE_BUFFER(fm_native, ES1869State),
+        VMSTATE_UINT8(fm_native_mode, ES1869State),
+        VMSTATE_BOOL(fm_on, ES1869State),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static int es1869_post_load(void *opaque, int version_id)
 {
@@ -1718,6 +1975,8 @@ static void es1869_realize(DeviceState *dev, Error **errp)
                                  es_audio_callback, &as);
     s->silence_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, es_silence_timer, s);
     s->pace_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, es_pace_timer, s);
+    s->fm = g_new0(esfm_chip, 1);
+    es_fm_reset(s);
     s->irq_num = 0;
     s->a1.dma = s->a2.dma = -1;
 
@@ -1816,6 +2075,10 @@ static const VMStateDescription vmstate_es1869 = {
         VMSTATE_UINT8(mpu_rx_pos, ES1869State),
         VMSTATE_BOOL(mpu_uart, ES1869State),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_es1869_fm,
+        NULL
     }
 };
 
