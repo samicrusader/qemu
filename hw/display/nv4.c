@@ -17,7 +17,10 @@
  *                 0x700000 PRAMIN = the last 1 MiB of VRAM; 0x800000 USER =
  *                 the PFIFO channel submission area.
  *   BAR1  16 MiB  framebuffer = the VGA core's VRAM.
- *   ROM           the STB VBIOS (romfile=).
+ *   ROM           the board's VBIOS: nv4/<card>.rom in the firmware
+ *                 folders (-L), card= naming the board (default the STB
+ *                 Velocity 4400, VBIOS 1.10); romfile= overrides it.  The
+ *                 subsystem ID comes from the VBIOS, as on the chip.
  *   I/O 3D0-3D3   real-mode access (RMA) to BAR0, register picked by CR38.
  *   CR3E/CR3F     DDC: bit-banged I2C to an EDID (i2c-ddc at 0x50).
  *
@@ -41,6 +44,7 @@
 #include "vga_int.h"
 #include "ui/console.h"
 #include "qemu/timer.h"
+#include "qemu/datadir.h"
 #include "qom/object.h"
 #include "trace.h"
 
@@ -563,10 +567,52 @@ static const MemoryRegionOps nv4_rma_ops = {
     .impl.unaligned = true,
 };
 
+/*
+ * The NV4 was on many boards (STB, Diamond, Creative, Canopus, ELSA...),
+ * each with its own VBIOS and so its own subsystem ID.  card= picks one:
+ * nv4/<card>.rom, looked up like any other firmware.  An explicit
+ * romfile= (empty for none) wins.
+ */
+#define NV4_DEFAULT_CARD "stb-velocity4400-1.10"   /* the AP500's card */
+
+static bool nv4_find_vbios(NV4State *s, Error **errp)
+{
+    PCIDevice *pd = PCI_DEVICE(s);
+    g_autofree char *name = NULL;
+    g_autofree char *path = NULL;
+
+    if (pd->romfile) {
+        return true;
+    }
+    if (!s->card) {
+        s->card = g_strdup(NV4_DEFAULT_CARD);
+    }
+    if (!*s->card || strchr(s->card, '/') || strchr(s->card, '\\')) {
+        error_setg(errp, "nv4-vga: card= must name a VBIOS, e.g. "
+                   "card=stb-velocity4400-1.10");
+        return false;
+    }
+    name = g_strdup_printf("nv4/%s.rom", s->card);
+    path = qemu_find_file(QEMU_FILE_TYPE_BIOS, name);
+    if (!path) {
+        error_setg(errp, "nv4-vga: no VBIOS for card '%s'", s->card);
+        error_append_hint(errp, "Put it in a firmware folder (-L) as %s, "
+                          "or give romfile=<file> (romfile= for none).\n",
+                          name);
+        return false;
+    }
+    pd->romfile = g_strdup(name);
+    return true;
+}
+
 static void nv4_realize(PCIDevice *dev, Error **errp)
 {
     NV4State *s = NV4_VGA(dev);
     VGACommonState *vga = &s->vga;
+
+    if (!nv4_find_vbios(s, errp)) {
+        return;
+    }
 
     s->reg = g_malloc0(NV4_REGFILE);
 
@@ -688,6 +734,8 @@ static const Property nv4_properties[] = {
      * behind a bridge (the AGP slot) rather than on the root bus.
      */
     DEFINE_PROP_UINT32("straps", NV4State, straps, UINT32_MAX),
+    /* the board, i.e. which VBIOS: nv4/<card>.rom (nv4_find_vbios) */
+    DEFINE_PROP_STRING("card", NV4State, card),
     /* PFB_BOOT_0: 16 MiB (1:0 = 3), 128-bit (2) */
     DEFINE_PROP_UINT32("pfb-boot0", NV4State, pfb_boot0, 0x00000007),
     DEFINE_EDID_PROPERTIES(NV4State, ddc.edid_info),
@@ -704,10 +752,9 @@ static void nv4_class_init(ObjectClass *klass, const void *data)
     k->device_id = 0x0020;
     k->revision = 0x04;
     k->class_id = PCI_CLASS_DISPLAY_VGA;
-    k->romfile = "";
     device_class_set_legacy_reset(dc, nv4_reset);
     device_class_set_props(dc, nv4_properties);
-    dc->desc = "NVIDIA RIVA TNT (NV4) (STB Velocity 4400)";
+    dc->desc = "NVIDIA RIVA TNT (NV4); card= picks the board's VBIOS";
     set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
 }
 

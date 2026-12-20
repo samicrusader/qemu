@@ -2559,7 +2559,7 @@ SRST
 ERST
 
 DEF("vga", HAS_ARG, QEMU_OPTION_vga,
-    "-vga [std|cirrus|vmware|qxl|xenfb|tcx|cg3|virtio|none]\n"
+    "-vga [std|cirrus|vmware|qxl|xenfb|tcx|cg3|virtio|nv4|none]\n"
     "                select video card type\n", QEMU_ARCH_ALL)
 SRST
 ``-vga type``
@@ -2602,6 +2602,14 @@ SRST
 
     ``virtio``
         Virtio VGA card.
+
+    ``nv4``
+        NVIDIA RIVA TNT (``nv4-vga``) with a board's own VBIOS, looked up
+        in the firmware folders (``-L``) as ``nv4/``\ *card*\ ``.rom``.
+        The card defaults to ``stb-velocity4400-1.10`` (the STB Velocity
+        4400, VBIOS 1.10); ``-global nv4-vga.card=``\ *card* picks
+        another board and ``-global nv4-vga.romfile=``\ *file* any file.
+        The default on ``-M ap500``.
 
     ``none``
         Disable VGA card.

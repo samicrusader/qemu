@@ -123,6 +123,8 @@ typedef struct NV4Chan {
 struct NV4State {
     PCIDevice parent_obj;
 
+    char *card;             /* VBIOS nv4/<card>.rom in the firmware folders */
+
     VGACommonState vga;
     MemoryRegion mmio;
     MemoryRegion rma_io;
