@@ -24,6 +24,7 @@
 
 #include "qemu/osdep.h"
 #include "hw/pci/pci_bus.h"
+#include "hw/pci/pci_bridge.h"
 #include CONFIG_DEVICES
 
 #include "qemu/units.h"
@@ -104,6 +105,15 @@ static void piix_intx_routing_notifier_xen(PCIDevice *dev)
 }
 
 /* PC hardware initialisation */
+/*
+ * A board's fixed PCI devices (bridges, embedded controllers, its own NIC),
+ * made before the default VGA and pc_nic_init() take the first free slots
+ * and before the remaining -nic/-net nic configurations become add-in
+ * cards.  Returns the bus for the default VGA, or NULL for the root bus.
+ * pc_ap500_init sets it.
+ */
+static PCIBus *(*pc_board_pci_init)(PCIBus *bus);
+
 static void pc_init1(MachineState *machine, const char *pci_type,
                      int south_bridge_devfn,
                      const uint8_t *spd, int spd_size)
@@ -297,7 +307,18 @@ static void pc_init1(MachineState *machine, const char *pci_type,
         x86_register_ferr_irq(x86ms->gsi[13]);
     }
 
-    pc_vga_init(isa_bus, pcms->pcibus);
+    {
+        PCIBus *vga_bus = pcms->pcibus;
+
+        if (pc_board_pci_init && pcms->pcibus) {
+            PCIBus *b = pc_board_pci_init(pcms->pcibus);
+
+            if (b) {
+                vga_bus = b;
+            }
+        }
+        pc_vga_init(isa_bus, vga_bus);
+    }
 
     /* init basic PC hardware */
     pc_basic_device_init(pcms, isa_bus, x86ms->gsi, x86ms->rtc,
@@ -677,6 +698,77 @@ static const MemoryRegionOps ap500_master_abort_ops = {
     .valid.max_access_size = 8,
 };
 
+/*
+ * The embedded Compaq NC3161 Fast Ethernet: an Intel 82558 (rev 05, set at
+ * machine-done) at 00:0c, wired to I/O APIC pin 20, with no option ROM of
+ * its own.  Its EEPROM gives subsystem 0E11:B0C6, which Compaq's N100NT.SYS
+ * needs (ap500_pci_ids).  It takes the first -nic/-net nic with no model=
+ * (QEMU's default NIC included), or one given model=i82558b or
+ * model=nc3161; any others become add-in cards in the free slots.  With
+ * -nodefaults and no such -nic the slot is left for an explicit -device.
+ */
+static void ap500_nic_init(PCIBus *bus)
+{
+    NICInfo *nd = qemu_find_nic_info("i82558b", true, "nc3161");
+    PCIDevice *nic;
+
+    if (!nd) {
+        return;
+    }
+    nic = pci_new(PCI_DEVFN(12, 0), "i82558b");
+    qdev_set_nic_properties(DEVICE(nic), nd);
+    qdev_prop_set_uint32(DEVICE(nic), "x-ssvid", 0x0e11);
+    qdev_prop_set_uint32(DEVICE(nic), "x-ssid", 0xb0c6);
+    qdev_prop_set_string(DEVICE(nic), "romfile", "");
+    pci_realize_and_unref(nic, bus, &error_fatal);
+}
+
+/*
+ * The device numbers the board has (the ROM's $PIR table, ap500_pirq_table):
+ * host bridge, AGP bridge, embedded SCSI and NIC, the four PCI slots and the
+ * PIIX4.  The rest are reserved, so a device with no addr= goes in a real
+ * slot (13 = slot 3, 14 = slot 2, 15 = slot 1, 16 = slot 5, in that order)
+ * where the ROM routes its interrupts, not at 00:02 with none.
+ */
+#define AP500_PCI_SLOTS ((1u << 0) | (1u << 1) | (1u << 11) | (1u << 12) | \
+                         (1u << 13) | (1u << 14) | (1u << 15) | (1u << 16) | \
+                         (1u << 20))
+
+/*
+ * The board's own PCI devices, ahead of the default VGA and NICs.  The
+ * default VGA goes on the AGP bus, as the units' STB Velocity 4400 did.
+ */
+static PCIBus *ap500_board_pci_init(PCIBus *bus)
+{
+    /* 82443BX AGP bridge at 00:01; its bus is "agp" for -device ...,bus=agp */
+    PCIDevice *agp = pci_new(PCI_DEVFN(1, 0), TYPE_I440BX_AGP_BRIDGE);
+    PCIBus *agp_bus;
+
+    pci_bus_set_slot_reserved_mask(bus, ~AP500_PCI_SLOTS);
+    qdev_set_id(DEVICE(agp), g_strdup("agp"), &error_fatal);
+    pci_realize_and_unref(agp, bus, &error_fatal);
+    agp_bus = pci_bridge_get_sec_bus(PCI_BRIDGE(agp));
+    pci_bus_set_slot_reserved_mask(agp_bus, ~1u);   /* one AGP card */
+
+    /*
+     * The embedded Wide-Ultra SCSI controller every AP500 has (QuickSpecs:
+     * "integrated Wide-Ultra SCSI and integrated EIDE on all models"):
+     * a Symbios 53C875 at 00:0b, whose option ROM is in the System ROM.
+     * It is the machine's if=scsi bus.  Made with QEMU's defaults, or
+     * when there are if=scsi drives; with -nodefaults and no such
+     * drive the slot is left for an explicit -device (the hollywood
+     * profiles add it themselves as scsi0 at addr=0x0b).
+     */
+    if (defaults_enabled() || drive_get_max_bus(IF_SCSI) >= 0) {
+        PCIDevice *scsi = pci_new(PCI_DEVFN(11, 0), "lsi53c875");
+        qdev_set_id(DEVICE(scsi), g_strdup("scsi0"), &error_fatal);
+        pci_realize_and_unref(scsi, bus, &error_fatal);
+        lsi53c8xx_handle_legacy_cmdline(DEVICE(scsi));
+    }
+    ap500_nic_init(bus);
+    return agp_bus;
+}
+
 static void pc_ap500_init(MachineState *machine)
 {
     uint8_t spd[4 * AP500_SPD_SIZE];
@@ -755,6 +847,7 @@ static void pc_ap500_init(MachineState *machine)
             ap500_spd_fill(spd + i * AP500_SPD_SIZE, slot_mb[i], type);
         }
     }
+    pc_board_pci_init = ap500_board_pci_init;
     pc_init1(machine, TYPE_I440BX_PCI_DEVICE, AP500_SOUTH_BRIDGE_DEVFN,
              spd, nmod * AP500_SPD_SIZE);
     {
@@ -766,27 +859,6 @@ static void pc_ap500_init(MachineState *machine)
         ap500_irq.gsi = X86_MACHINE(machine)->gsi;
         pci_bus_irqs(bus, ap500_set_pci_irq, &ap500_irq, AP500_NUM_LINES);
         pci_bus_map_irqs(bus, ap500_pci_slot_get_pirq);
-
-        /* 82443BX AGP bridge at 00:01; its bus is "agp" for -device ...,bus=agp */
-        PCIDevice *agp = pci_new(PCI_DEVFN(1, 0), TYPE_I440BX_AGP_BRIDGE);
-        qdev_set_id(DEVICE(agp), g_strdup("agp"), &error_fatal);
-        pci_realize_and_unref(agp, bus, &error_fatal);
-
-        /*
-         * The embedded Wide-Ultra SCSI controller every AP500 has (QuickSpecs:
-         * "integrated Wide-Ultra SCSI and integrated EIDE on all models"):
-         * a Symbios 53C875 at 00:0b, whose option ROM is in the System ROM.
-         * It is the machine's if=scsi bus.  Made with QEMU's defaults, or
-         * when there are if=scsi drives; with -nodefaults and no such
-         * drive the slot is left for an explicit -device (the hollywood
-         * profiles add it themselves as scsi0 at addr=0x0b).
-         */
-        if (defaults_enabled() || drive_get_max_bus(IF_SCSI) >= 0) {
-            PCIDevice *scsi = pci_new(PCI_DEVFN(11, 0), "lsi53c875");
-            qdev_set_id(DEVICE(scsi), g_strdup("scsi0"), &error_fatal);
-            pci_realize_and_unref(scsi, bus, &error_fatal);
-            lsi53c8xx_handle_legacy_cmdline(DEVICE(scsi));
-        }
 
         qemu_add_machine_init_done_notifier(&ap500_machine_done_notifier);
     }
@@ -1191,6 +1263,8 @@ static void pc_ap500_machine_options(MachineClass *m)
     m->desc = "Compaq Professional Workstation AP500 (440BX + PIIX4, 1998)";
     m->default_machine_opts = NULL;
     m->default_cpu_type = X86_CPU_TYPE_NAME("pentium2");
+    /* the embedded NC3161 (ap500_nic_init); further NICs are 82558s too */
+    m->default_nic = "i82558b";
 
     object_class_property_add_str(OBJECT_CLASS(m), "dimms",
                                   ap500_get_dimms, ap500_set_dimms);
