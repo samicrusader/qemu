@@ -113,7 +113,9 @@ struct AP500SioState {
  * (index 0). POST deactivates them all before its security setup probes
  * 3F0h/3F8h/2F8h for an empty bus (F000:8D9A), and activates what the
  * stored configuration enables; the PnP BIOS's Set Device Node does it for
- * a PnP OS. Off (the default for now) leaves them always decoding.
+ * a PnP OS. On by default, together with the ASIC's x-sec-latch=off: with
+ * the latch set POST skips that setup and nothing would activate them. Off
+ * leaves them always decoding, the old behaviour.
  */
 static ISADevice *ap500_sio_dev(const char *type, int index)
 {
@@ -287,7 +289,7 @@ static int ap500_sio_post_load(void *opaque, int version_id)
 }
 
 static const Property ap500_sio_properties[] = {
-    DEFINE_PROP_BOOL("x-decode", AP500SioState, decode, false),
+    DEFINE_PROP_BOOL("x-decode", AP500SioState, decode, true),
 };
 
 static const VMStateDescription vmstate_ap500_sio = {
@@ -367,15 +369,18 @@ static const TypeInfo ap500_sio_info = {
  * setup has run (image 0x6EB23, after the 0C06h/0C07h password device).
  * POST runs that setup (4000:10F0, from 0x60EA8) only while the bit is
  * clear, and a diskette boot asks for the Setup password whenever it is
- * set (F000:9D73 from D000:6A08). It is kept across warm resets; its
- * power-on value is the property x-sec-latch: on (default, = the old FFh)
- * skips that setup, so POST is clean, but a diskette boot (ROMPaq) asks for
- * the Setup password; off = the real power-on state, no prompt, but the
- * setup's port probes (F000:8D9A: 3F0h, 3F8h, 2F8h must read FFh) then see
- * QEMU's always-decoding FDC/UARTs and POST logs 1151/1152/611 and waits at
- * F1. The Super I/O never sets its UART/FDC activate bits (LDN 5/6/3 read 0
- * while NT uses COM1/COM2), so gating decode on them is not right either
- * (TULSA 229).
+ * set (F000:9D73 from D000:6A08). The bit is only ever set at F000:EAF4,
+ * from the Setup-password check (F000:EBF3), so it means "a Setup password
+ * was entered and Setup is locked". It is kept across warm resets; its
+ * power-on value is the property x-sec-latch: off (the default) is the real
+ * power-on state - POST runs the setup, whose port probes (F000:8D9A: 3F0h,
+ * 3F8h, 2F8h must read FFh) need the Super I/O's x-decode, and then
+ * activates the UARTs, parallel port and FDC through the PC87307. It also
+ * lets the PnP BIOS's Set Device Node work (F000:AF34 refuses with 85h
+ * while the bit is set), which Windows 9x needs to start BIOS devnodes.
+ * On (the old FFh) skips the setup: with x-decode=on nothing then
+ * activates the UARTs/FDC (TULSA 229 saw LDN 5/6/3 read 0 that way), and a
+ * diskette boot asks for the Setup password.
  */
 #define AP500_ASIC_SECLATCH 0xc0
 #define AP500_ASIC_SECDONE  0x01
@@ -560,7 +565,7 @@ static void ap500_asic_init(Object *obj)
 static const Property ap500_asic_properties[] = {
     /* legacy spelling of eeprom= for a -drive id */
     DEFINE_PROP_STRING("eeprom-drive", AP500AsicState, eeprom_drive),
-    DEFINE_PROP_BOOL("x-sec-latch", AP500AsicState, sec_latch_on, true),
+    DEFINE_PROP_BOOL("x-sec-latch", AP500AsicState, sec_latch_on, false),
 };
 
 static void ap500_asic_class_init(ObjectClass *klass, const void *data)
