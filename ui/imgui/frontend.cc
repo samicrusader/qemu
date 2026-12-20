@@ -169,6 +169,15 @@ static bool os_reduce_motion()
 
 static float dpi_scale()
 {
+#ifdef __APPLE__
+    /*
+     * macOS works in points and the Retina backing scale is applied
+     * under us (ALLOW_HIGHDPI and DisplayFramebufferScale), so the UI
+     * is already the right size; SDL's DPI is in pixels and would
+     * scale it a second time.
+     */
+    return 1.0f;
+#else
     float ddpi = 0;
     int d = g_state.win ? SDL_GetWindowDisplayIndex(g_state.win) : 0;
 
@@ -177,6 +186,7 @@ static float dpi_scale()
         return std::round(ddpi / 96.0f * 4.0f) / 4.0f;
     }
     return 1.0f;
+#endif
 }
 
 void apply_scale()
@@ -1586,7 +1596,12 @@ extern "C" bool qimgui_ui_init(const QImguiOptions *o)
     s.win = SDL_CreateWindow("qemu", SDL_WINDOWPOS_CENTERED,
                              SDL_WINDOWPOS_CENTERED, 640, 480,
                              SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE |
-                             SDL_WINDOW_HIDDEN);
+                             SDL_WINDOW_HIDDEN
+#ifdef __APPLE__
+                             /* a Retina drawable, not a 1x one blown up */
+                             | SDL_WINDOW_ALLOW_HIGHDPI
+#endif
+                             );
     if (!s.win) {
         fprintf(stderr, "imgui: window: %s\n", SDL_GetError());
         return false;
@@ -1769,7 +1784,9 @@ void qimgui_draw_frame()
     qimgui_unlock();
 
     if (!s.minimized) {
-        glViewport(0, 0, (int)io.DisplaySize.x, (int)io.DisplaySize.y);
+        glViewport(0, 0,
+                   (int)(io.DisplaySize.x * io.DisplayFramebufferScale.x),
+                   (int)(io.DisplaySize.y * io.DisplayFramebufferScale.y));
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT);
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
