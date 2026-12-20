@@ -47,6 +47,7 @@ typedef struct NV4Obj {
     int sx, sy;                 /* position inside SIZE_IN */
     uint32_t lut[256];
     bool notify_armed;
+    bool notify_awaken;         /* NOTIFY 1: write, then awaken the RM */
     /* line */
     int32_t lx, ly;
     bool lhave;
@@ -1019,8 +1020,17 @@ static void nv4_gr_method(NV4State *s, int chid, NV4Obj *o, uint32_t m,
     if (m == 0x100) {                           /* NOP */
         return;
     }
-    if (m == 0x104) {                           /* NOTIFY: work is done */
-        nv4_notify(s, o->ctx[0], 0);
+    if (m == 0x104) {
+        /*
+         * NOTIFY 0 writes the notifier, done here at once since the work
+         * before it is; NOTIFY 1 (write then awaken) is the RM's to do
+         * after the object's next operation (nv4_gr_awaken).
+         */
+        if (v & 1) {
+            o->notify_awaken = true;
+        } else {
+            nv4_notify(s, o->ctx[0], 0);
+        }
         return;
     }
     if (m >= 0x180 && m < 0x1c0) {              /* SetContext* (handles) */
@@ -1313,6 +1323,41 @@ static void nv4_fifo_trap(NV4State *s, int chid, uint32_t subc, uint32_t m,
     nv4_update_irq(s);
 }
 
+/*
+ * NOTIFY 1 on an object: after its next operation PGRAPH raises its
+ * NOTIFY interrupt and holds the puller for the RM (3.90 nvcore.vxd
+ * C0029704). The RM reads the object back from CTX_SWITCH (0x400160 word
+ * 0, 0x400164 the notifier instance in the high half, 0x40016C the
+ * object, both in 16-byte units), the method from TRAPPED_ADDR (channel
+ * in bits 24..27) and TRAPPED_DATA, pending and awaken from NOTIFY bits
+ * 16 and 20 (C00387A6), writes the notifier and wakes the waiting client,
+ * then re-enables FIFO access (0x400720 = 1), which lets the puller go on.
+ * A client sleeping on that wake-up holds the Win16 lock in 9x DirectDraw.
+ */
+static void nv4_gr_awaken(NV4State *s, int chid, uint32_t subc, NV4Obj *o,
+                          uint32_t m, uint32_t v)
+{
+    uint32_t w1 = nv4_ramin_rd32(s, o->inst + 4);
+    uint32_t notify = o->ctx[0] ? o->ctx[0] >> 4 : w1 >> 16;
+
+    o->notify_awaken = false;
+    nv4_wreg(s, 0x400160, nv4_ramin_rd32(s, o->inst));
+    nv4_wreg(s, 0x400164, (notify << 16) | (w1 & 0xffff));
+    nv4_wreg(s, 0x400168, nv4_ramin_rd32(s, o->inst + 8));
+    nv4_wreg(s, 0x40016c, (o->inst >> 4) & 0xffff);
+    nv4_wreg(s, 0x400704, (uint32_t)chid << 24 | subc << 13 | m);
+    nv4_wreg(s, 0x400708, v);
+    nv4_wreg(s, 0x400714, 0x110000);            /* pending | awaken */
+    nv4_wreg(s, NV_PGRAPH_NSOURCE, 1);          /* notification */
+    s->pgraph_intr |= 1;                        /* NOTIFY */
+    s->gr_notify_stall = true;
+    s->fifo_stalled = true;
+    if (s->fifo_busy) {
+        s->dma_resume_chid = chid;
+    }
+    nv4_update_irq(s);
+}
+
 /* returns false when the method went to the RM (pusher must stop) */
 static bool nv4_pull(NV4State *s, int chid, uint32_t subc, uint32_t m,
                      uint32_t v)
@@ -1358,6 +1403,8 @@ static bool nv4_pull(NV4State *s, int chid, uint32_t subc, uint32_t m,
     }
     {
         NV4Obj *o = nv4_obj(s, c->subc_inst[subc]);
+        bool awaken = o->notify_awaken && m != 0x104 &&
+                      !(m >= 0x180 && m < 0x200);
 
         trace_nv4_gr_method(chid, o->cls, o->inst, m, v);
         if (o->cls == 0x4a && m >= 0x400 && m < 0x500) {
@@ -1365,6 +1412,10 @@ static bool nv4_pull(NV4State *s, int chid, uint32_t subc, uint32_t m,
             s->gr_methods++;
         } else {
             nv4_gr_method(s, chid, o, m, v);
+        }
+        if (awaken) {
+            nv4_gr_awaken(s, chid, subc, o, m, v);
+            return false;
         }
     }
     return true;
@@ -1557,7 +1608,7 @@ void nv4_fifo_reg_written(NV4State *s, hwaddr a4)
 {
     uint32_t get, put;
 
-    if (!s->fifo_stalled) {
+    if (!s->fifo_stalled || s->gr_notify_stall) {
         return;
     }
     switch (a4) {
@@ -1584,6 +1635,21 @@ void nv4_fifo_reg_written(NV4State *s, hwaddr a4)
     nv4_push_pending(s);
 }
 
+/* the RM is done with a PGRAPH NOTIFY: let the puller carry on */
+void nv4_fifo_gr_access(NV4State *s, uint32_t val)
+{
+    if (!s->gr_notify_stall || !(val & 1)) {
+        return;
+    }
+    s->gr_notify_stall = false;
+    s->fifo_stalled = false;
+    nv4_pioq_drain(s);
+    if (!s->fifo_stalled && s->dma_resume_chid >= 0) {
+        nv4_push_run(s, s->dma_resume_chid);
+    }
+    nv4_push_pending(s);
+}
+
 static void nv4_obj_free(gpointer p)
 {
     g_free(p);
@@ -1599,6 +1665,7 @@ void nv4_fifo_reset(NV4State *s)
 {
     memset(s->chan, 0, sizeof(s->chan));
     s->fifo_stalled = false;
+    s->gr_notify_stall = false;
     s->fifo_busy = false;
     s->pull0_status = 0;
     s->pioq_head = s->pioq_n = 0;

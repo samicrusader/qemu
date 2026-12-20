@@ -357,6 +357,9 @@ static void nv4_write32(NV4State *s, hwaddr a4, uint32_t val)
     if (a4 >= 0x2000 && a4 < 0x4000) {
         nv4_fifo_reg_written(s, a4);
     }
+    if (a4 == 0x400720) {                       /* PGRAPH FIFO access */
+        nv4_fifo_gr_access(s, val);
+    }
 }
 
 static uint64_t nv4_mmio_read(void *opaque, hwaddr addr, unsigned size)

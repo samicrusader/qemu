@@ -172,6 +172,7 @@ struct NV4State {
     bool fifo_stall_dma;        /* the stalled method came from the pusher */
     int dma_resume_chid;        /* DMA channel parked mid-buffer, or -1 */
     bool fifo_busy;             /* re-entry guard */
+    bool gr_notify_stall;       /* PGRAPH waits for the RM to take a NOTIFY */
     uint32_t pull0_status;
     /* PIO writes that arrive while the puller is stalled on a trap */
 #define NV4_PIOQ 32
@@ -247,6 +248,7 @@ uint32_t nv4_fifo_user_read(NV4State *s, hwaddr off);
 void nv4_fifo_user_write(NV4State *s, hwaddr off, uint32_t val);
 bool nv4_fifo_reg_read(NV4State *s, hwaddr a4, uint32_t *val);
 void nv4_fifo_reg_written(NV4State *s, hwaddr a4);
+void nv4_fifo_gr_access(NV4State *s, uint32_t val);
 
 /* nv4-disp.c */
 extern const GraphicHwOps nv4_hw_ops;
