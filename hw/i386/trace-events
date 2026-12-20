@@ -132,16 +132,6 @@ x86_pic_interrupt(int irqn, int level) "PIC interrupt #%d level:%d"
 port92_read(uint8_t val) "port92: read 0x%02x"
 port92_write(uint8_t val) "port92: write 0x%02x"
 
-# vmmouse.c
-vmmouse_get_status(void) ""
-vmmouse_queue_event(int x, int y, int dz, int buttons_state) "event: x=%d y=%d dz=%d state=%d"
-vmmouse_init(void) ""
-vmmouse_read_id(void) ""
-vmmouse_request_relative(void) ""
-vmmouse_request_absolute(void) ""
-vmmouse_disable(void) ""
-vmmouse_data(uint32_t size) "data: size=%" PRIu32
-
 # msntv2-i830m.c
 msntv2_i830m_read(uint32_t addr, uint32_t val, int len) "0x%02x -> 0x%x (%d)"
 msntv2_i830m_write(uint32_t addr, uint32_t val, int len) "0x%02x <- 0x%x (%d)"
@@ -174,3 +164,13 @@ msntv2_sio_read(uint8_t ldn, uint8_t idx, uint8_t val) "ldn 0x%02x reg 0x%02x ->
 msntv2_sio_write(uint8_t ldn, uint8_t idx, uint64_t val) "ldn 0x%02x reg 0x%02x <- 0x%02" PRIx64
 msntv2_sio_rt_read(uint64_t addr, uint8_t val) "runtime+0x%02" PRIx64 " -> 0x%02x"
 msntv2_sio_rt_write(uint64_t addr, uint64_t val) "runtime+0x%02" PRIx64 " <- 0x%02" PRIx64
+
+# vmmouse.c
+vmmouse_get_status(void) ""
+vmmouse_queue_event(int x, int y, int dz, int buttons_state) "event: x=%d y=%d dz=%d state=%d"
+vmmouse_init(void) ""
+vmmouse_read_id(void) ""
+vmmouse_request_relative(void) ""
+vmmouse_request_absolute(void) ""
+vmmouse_disable(void) ""
+vmmouse_data(uint32_t size) "data: size=%" PRIu32
