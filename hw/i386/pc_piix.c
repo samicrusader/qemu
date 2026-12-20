@@ -1294,6 +1294,8 @@ static void pc_ap500_machine_options(MachineClass *m)
     static GlobalProperty ap500_props[] = {
         { TYPE_PIIX4_PM, "x-glb-regs", "on" },
         { TYPE_ISA_FDC, "x-cmd01", "on" },
+        /* an empty drive times out ("not ready"), it does not fail */
+        { TYPE_ISA_FDC, "x-no-index", "on" },
         /* POST codes go to 84h (F000:4A13 out 84h,B0h, first after reset);
          * 80h only takes I/O delay writes carrying whatever is in AL */
         { "post-card", "iobase", "0x84" },
