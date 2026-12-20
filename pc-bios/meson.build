@@ -38,6 +38,7 @@ blobs = [
   'vgabios-ramfb.bin',
   'vgabios-bochs-display.bin',
   'vgabios-ati.bin',
+  'vgabios-intel.bin',
   'openbios-sparc32',
   'openbios-sparc64',
   'openbios-ppc',

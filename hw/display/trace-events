@@ -237,3 +237,22 @@ nv4_gr_method(int chid, uint32_t cls, uint32_t inst, uint32_t m, uint32_t v) "ch
 nv4_push_kick(int chid, uint32_t get, uint32_t put, uint32_t limit) "ch %d get 0x%08x put 0x%08x limit 0x%08x"
 nv4_push_jump(int chid, uint32_t at, uint32_t target) "ch %d at 0x%08x jump 0x%08x"
 nv4_push_cmd(int chid, uint32_t at, uint32_t w, uint32_t subc, uint32_t m, uint32_t count) "ch %d at 0x%08x 0x%08x subc %u m 0x%04x count %u"
+# intel-igd.c
+intel_igd_mmio_read(uint64_t addr, unsigned size, uint32_t val) "0x%05"PRIx64" size %u -> 0x%08x"
+intel_igd_mmio_write(uint64_t addr, unsigned size, uint64_t val) "0x%05"PRIx64" size %u <- 0x%08"PRIx64
+intel_igd_gtt_fault(uint32_t gaddr, int is_write) "unmapped GTT address 0x%08x write %d"
+intel_igd_map(uint32_t page, uint32_t n, int64_t us) "page 0x%x: %u mapped in %"PRId64" us"
+intel_igd_map_flush(uint32_t n, int64_t us) "%u pages remapped in %"PRId64" us"
+intel_igd_pipe(int pipe, int on) "pipe %d enable %d"
+
+# intel-igd-cs.c
+intel_igd_batch(uint32_t addr) "batch at 0x%08x"
+intel_igd_ring_slice(int64_t us, int more) "ran %"PRId64" us more %d"
+intel_igd_cmd_slow(uint32_t cmd, int64_t us) "command 0x%08x took %"PRId64" us"
+intel_igd_mi(uint32_t op, uint32_t len) "MI 0x%02x len %u"
+intel_igd_blt(uint32_t op, uint32_t len) "2D 0x%02x len %u"
+intel_igd_blt_rect(uint32_t op, uint32_t base, int x, int y, int w, int h, unsigned rop) "2D 0x%02x dst 0x%08x %d,%d %dx%d rop 0x%02x"
+intel_igd_3d(uint32_t op, const char *name, uint32_t len) "3D 0x%04x %s len %u"
+
+# intel-igd-render.c
+intel_igd_render(int kind, int proj, uint32_t dst, uint32_t fmt, uint32_t vertices) "composite kind %d projective %d dst 0x%08x format 0x%x vertices %u"
