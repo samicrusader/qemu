@@ -17,20 +17,50 @@
  * configuration device without PnP isolation; ports +0/+1 of that device
  * then reach the PnP register file directly.
  *
+ * Audio:
+ * - The DSP: Sound Blaster Pro command set (compatibility mode: 8-bit and
+ *   16-bit unsigned DMA, normal/auto-initialize/high-speed, the 40h/41h
+ *   time constant, mixer 0Eh stereo with the right channel first for
+ *   8-bit), C6h/C7h extended mode with the A0h-BFh controller registers
+ *   (A1h rate, A4h/A5h two's complement transfer count, A8h mono/stereo,
+ *   B1h/B2h IRQ/DRQ enables, B7h format, B8h direction/auto-init/run),
+ *   C0h register read, D0h/D4h pause, D1h/D3h/D8h Audio 1 DAC enable.
+ * - Audio 2: a second DAC run from mixer registers 70h-7Ah on the second
+ *   DMA channel, with its own interrupt latch (7Ah bit 7, masked by bit 6).
+ * - The ESS mixer with SB Pro register emulation, mixed in software into
+ *   one 44.1 kHz stereo voice; each channel is resampled linearly from its
+ *   own rate. DMA is paced by the virtual clock at the programmed rate,
+ *   ahead of it by no more than the chip's FIFO (256 bytes for Audio 1 in
+ *   extended mode, 64 otherwise), so block interrupts and the DMA position
+ *   the driver reads come when they would on the chip; a ring between that
+ *   timeline and the host's audio clock absorbs the difference.
+ * - Recording returns silence at the programmed rate.
+ * - MPU-401: reset (FFh) and enter-UART (3Fh) acknowledged with FEh in the
+ *   receive buffer; its receive interrupt is mixer 64h bit 6 / config +6
+ *   bit 3. Drivers' MPU-401 init waits for that FEh: the Windows Me ESS.SYS
+ *   MPU miniport fails without it and disconnects the card's shared IRQ.
+ *   MIDI output is discarded; there is no MIDI input yet.
+ * Not yet: ESPCM/ADPCM, FM (ESFM), MIDI out, hardware volume.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 #include "qemu/osdep.h"
+#include <math.h>
 #include "qemu/log.h"
+#include "qemu/timer.h"
 #include "qapi/error.h"
 #include "hw/isa/isa.h"
 #include "hw/isa/isapnp.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
 #include "hw/audio/model.h"
+#include "qemu/audio.h"
 #include "migration/vmstate.h"
 #include "qom/object.h"
 #include "system/memory.h"
+#include "trace.h"
 
 #define TYPE_ES1869 "es1869"
 OBJECT_DECLARE_SIMPLE_TYPE(ES1869State, ES1869)
@@ -42,10 +72,39 @@ enum {
     ES_NLDN,
 };
 
+#define ES_OUT_RATE     44100
+#define ES_RING         65536   /* per channel, a power of two */
+#define ES_PACE_NS      (NANOSECONDS_PER_SECOND / 1000)
+#define ES_FIFO_SIZE    256     /* the chip's Audio 1 FIFO, for status */
+
 typedef struct ESPortMap {
     MemoryRegion mr;
     uint16_t base;              /* 0 = not mapped */
 } ESPortMap;
+
+/* One DMA-fed DAC (or ADC) channel: Audio 1 or Audio 2. */
+typedef struct ESChan {
+    uint8_t ring[ES_RING];
+    uint32_t rd, fill;
+    bool running;               /* transfer enabled */
+    bool paused;                /* D0h */
+    bool autoinit;
+    bool adc;                   /* record: DMA writes memory */
+    bool bits16, is_signed, stereo, swap;  /* swap: right sample first */
+    uint32_t rate;              /* frames per second */
+    uint32_t block;             /* bytes per block (counter period) */
+    uint32_t left;              /* bytes left in this block */
+    uint32_t phase;             /* resampler position, 16.16 frames */
+    int16_t prev[2], cur[2];
+    int8_t dma;                 /* ISA channel, -1 none */
+    bool dreq;
+    bool primed;                /* enough buffered to start output */
+    uint32_t lead;              /* FIFO depth: bytes DMA may run ahead */
+    int64_t t0;                 /* virtual ns the pacing counts from */
+    uint64_t x0;                /* bytes moved before t0 */
+    uint64_t xfer;              /* bytes moved since the transfer began */
+    int64_t paused_at;
+} ESChan;
 
 struct ES1869State {
     ISADevice parent_obj;
@@ -58,6 +117,16 @@ struct ES1869State {
     ESPortMap mpu_io;
     ESPortMap joy_io;
 
+    AudioBackend *audio_be;
+    SWVoiceOut *voice;
+    int16_t out_pend[2 * 512];  /* rendered, not yet taken */
+    uint32_t out_pend_pos, out_pend_len;   /* bytes */
+    qemu_irq irq;
+    int irq_num;
+    IsaDma *isa_dma[4];
+    QEMUTimer *silence_timer;
+    QEMUTimer *pace_timer;
+
     /* configuration device */
     uint8_t cfg_index;
     uint8_t irq_mask;
@@ -66,10 +135,8 @@ struct ES1869State {
     uint8_t bkey_pos;           /* 0..31 key bytes, 32/33 address bytes */
     uint8_t bkey_addr_lo;
 
-    /* audio: the small part needed for detection, grown in later steps */
-    uint8_t reset_state;        /* 0 idle, 1 reset bit written */
-    uint8_t mixer_index;
-    uint8_t mixer_id_pos;
+    /* DSP */
+    uint8_t reset_state;        /* reset bit written, waiting for 0 */
     uint8_t out_fifo[16];
     uint8_t out_len;
     uint8_t out_pos;
@@ -78,6 +145,31 @@ struct ES1869State {
     uint8_t cmd_have;
     uint8_t cmd_args[4];
     bool extended;
+    bool speaker;               /* Audio 1 DAC input to the mixer */
+    uint8_t ctl[32];            /* controller registers A0h-BFh */
+    uint8_t tconst;             /* compatibility mode time constant */
+    bool tconst_15;             /* 41h: 1.5 MHz base */
+    uint16_t blksize;           /* 48h: block size - 1 */
+    uint8_t gain;               /* DCh/DDh */
+    uint8_t test_reg;           /* E4h/E8h */
+    uint8_t pm_gpo;             /* CEh/CFh */
+    uint8_t power;              /* Audio_Base+7h */
+    bool a1_irq_compat;         /* +Ch bit 2 */
+    bool a1_irq_ext;            /* +Ch bit 0 */
+
+    /* mixer */
+    uint8_t mixer_index;
+    uint8_t mixer_id_pos;
+    uint8_t mixer[256];
+
+    ESChan a1, a2;
+
+    /* MPU-401 (UART mode only, like the chip) */
+    uint8_t mpu_rx[16];
+    uint8_t mpu_rx_len;
+    uint8_t mpu_rx_pos;
+    bool mpu_uart;
+
 
     /* properties */
     uint8_t e7_version;         /* low nibble of DSP E7h's second byte */
@@ -169,7 +261,34 @@ static const uint8_t es_resources[] = {
     0x79, 0x00,                                     /* end, checksum ok */
 };
 
-/* ---- port mapping ----------------------------------------------------- */
+/* ---- IRQ ----------------------------------------------------------- */
+
+static uint8_t es_irq_status(ES1869State *s)
+{
+    uint8_t st = 0;
+
+    if (s->a1_irq_compat || s->a1_irq_ext) {
+        st |= 0x01;
+    }
+    if ((s->mixer[0x7a] & 0xc0) == 0xc0) {
+        st |= 0x02;
+    }
+    if (s->mpu_rx_pos < s->mpu_rx_len && (s->mixer[0x64] & 0x40)) {
+        st |= 0x08;
+    }
+    return st;
+}
+
+static void es_update_irq(ES1869State *s)
+{
+    bool level = es_irq_status(s) & s->irq_mask;
+
+    if (s->irq) {
+        qemu_set_irq(s->irq, level);
+    }
+}
+
+/* ---- port, IRQ and DMA mapping ----------------------------------------- */
 
 static void es_map(ES1869State *s, ESPortMap *m, uint16_t base)
 {
@@ -187,6 +306,46 @@ static void es_map(ES1869State *s, ESPortMap *m, uint16_t base)
     }
 }
 
+static int es_dma_handler(void *opaque, int nchan, int pos, int len);
+
+static void es_chan_set_dreq(ES1869State *s, ESChan *c, bool on)
+{
+    IsaDmaClass *k;
+
+    if (c->dma < 0 || !s->isa_dma[c->dma] || c->dreq == on) {
+        c->dreq = on;
+        return;
+    }
+    k = ISADMA_GET_CLASS(s->isa_dma[c->dma]);
+    if (on) {
+        k->hold_DREQ(s->isa_dma[c->dma], c->dma);
+    } else {
+        k->release_DREQ(s->isa_dma[c->dma], c->dma);
+    }
+    c->dreq = on;
+}
+
+static void es_chan_set_dma(ES1869State *s, ESChan *c, uint8_t ch)
+{
+    int8_t n = (ch < 4) ? ch : -1;
+    ISABus *bus = isa_bus_from_device(ISA_DEVICE(s));
+
+    if (c->dma == n) {
+        return;
+    }
+    es_chan_set_dreq(s, c, false);
+    c->dma = n;
+    if (n >= 0) {
+        if (!s->isa_dma[n]) {
+            s->isa_dma[n] = isa_bus_get_dma(bus, n);
+        }
+        if (s->isa_dma[n]) {
+            ISADMA_GET_CLASS(s->isa_dma[n])->register_channel(
+                s->isa_dma[n], n, es_dma_handler, s);
+        }
+    }
+}
+
 static void es_remap(ES1869State *s, int ldn)
 {
     ISAPnPCard *c = &s->pnp;
@@ -196,16 +355,1154 @@ static void es_remap(ES1869State *s, int ldn)
     case ES_LDN_CONFIG:
         es_map(s, &s->cfg_io, on ? isapnp_ldn_io(c, ldn, 0x60) & 0xff8 : 0);
         break;
-    case ES_LDN_AUDIO:
+    case ES_LDN_AUDIO: {
+        int irq = on ? isapnp_ldn_reg(c, ldn, 0x70) & 0x0f : 0;
+
         es_map(s, &s->audio_io, on ? isapnp_ldn_io(c, ldn, 0x60) & 0xff0 : 0);
         es_map(s, &s->fm_io, on ? isapnp_ldn_io(c, ldn, 0x62) & 0xffc : 0);
         es_map(s, &s->mpu_io, on ? isapnp_ldn_io(c, ldn, 0x64) & 0xffe : 0);
+        if (irq != s->irq_num) {
+            if (s->irq) {
+                qemu_set_irq(s->irq, 0);
+            }
+            s->irq_num = irq;
+            s->irq = (irq && irq != 2) ?
+                isa_bus_get_irq(isa_bus_from_device(ISA_DEVICE(s)), irq) :
+                NULL;
+            es_update_irq(s);
+        }
+        es_chan_set_dma(s, &s->a1, on ? isapnp_ldn_reg(c, ldn, 0x74) : 4);
+        es_chan_set_dma(s, &s->a2, on ? isapnp_ldn_reg(c, ldn, 0x75) : 4);
         break;
+    }
     case ES_LDN_JOY:
         es_map(s, &s->joy_io, on ? isapnp_ldn_io(c, ldn, 0x60) & 0xfff : 0);
         break;
     }
 }
+
+/* ---- channels ------------------------------------------------------- */
+
+static unsigned es_frame_bytes(ESChan *c)
+{
+    return (c->bits16 ? 2 : 1) * (c->stereo ? 2 : 1);
+}
+
+static void es_chan_flush(ESChan *c)
+{
+    c->rd = c->fill = 0;
+    c->phase = 0;
+    c->prev[0] = c->prev[1] = c->cur[0] = c->cur[1] = 0;
+}
+
+static void es_voice_active(ES1869State *s);
+
+/* bytes this channel may move now: the clock's position plus the FIFO */
+static uint32_t es_chan_allow(ESChan *c)
+{
+    int64_t now, el;
+    uint64_t due;
+
+    if (!c->running || c->paused || !c->rate) {
+        return 0;
+    }
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    el = MAX(0, now - c->t0);
+    due = c->x0 + muldiv64(el, (uint64_t)c->rate * es_frame_bytes(c),
+                           NANOSECONDS_PER_SECOND) + c->lead;
+    if (due <= c->xfer) {
+        return 0;
+    }
+    /*
+     * Whole frames only: the guest can stop the channel between any two
+     * calls and restart it without reloading the 8237, and a stop in the
+     * middle of a frame would leave every later sample byte-shifted.
+     */
+    due = MIN(due - c->xfer, (uint64_t)ES_RING / 2);
+    return (uint32_t)(due - due % es_frame_bytes(c));
+}
+
+/* restart the pacing from now, e.g. after a rate change */
+static void es_chan_rebase(ESChan *c)
+{
+    c->t0 = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    c->x0 = c->xfer;
+}
+
+static void es_chan_kick(ES1869State *s, ESChan *c)
+{
+    bool want = c->dma >= 0 && es_chan_allow(c) > 0;
+
+    es_chan_set_dreq(s, c, want);
+    if (c->running && !c->paused && !timer_pending(s->pace_timer)) {
+        timer_mod(s->pace_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ES_PACE_NS);
+    }
+}
+
+static void es_pace_timer(void *opaque)
+{
+    ES1869State *s = opaque;
+
+    es_chan_kick(s, &s->a1);
+    es_chan_kick(s, &s->a2);
+}
+
+static void es_chan_start(ES1869State *s, ESChan *c, uint32_t block,
+                          bool autoinit, bool adc)
+{
+    c->block = block ? block : 0x10000;
+    c->left = c->block;
+    c->autoinit = autoinit;
+    c->adc = adc;
+    c->running = true;
+    c->paused = false;
+    c->primed = false;
+    /* the FIFO starts empty: nothing from an earlier transfer carries over */
+    c->rd = 0;
+    c->fill = 0;
+    c->phase = 0;
+    c->xfer = 0;
+    c->x0 = 0;
+    c->t0 = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    c->lead = (c == &s->a1 && s->extended) ? ES_FIFO_SIZE : 64;
+    trace_es1869_chan_start(c == &s->a1 ? 1 : 2, c->block, c->rate, autoinit,
+                            adc, c->bits16, c->is_signed, c->stereo, c->dma);
+    es_voice_active(s);
+    es_chan_kick(s, c);
+}
+
+static void es_chan_stop(ES1869State *s, ESChan *c)
+{
+    if (c->running) {
+        trace_es1869_chan_stop(c == &s->a1 ? 1 : 2);
+    }
+    c->running = false;
+    es_chan_set_dreq(s, c, false);
+    es_voice_active(s);
+}
+
+/*
+ * A transfer count reload register (A4h/A5h, 74h/76h) as a block length in
+ * bytes. The counter steps once per sample (a word in 16-bit mode) and the
+ * Windows driver loads 10001h minus the samples it wants per interrupt.
+ */
+static uint32_t es_count_bytes(uint16_t reload, bool bits16)
+{
+    return (0x10001u - reload) << (bits16 ? 1 : 0);
+}
+
+/* the counter rolled over: interrupt, and stop unless auto-initializing */
+static void es_block_done(ES1869State *s, ESChan *c)
+{
+    if (c == &s->a1) {
+        if (s->extended) {
+            if (s->ctl[0x11] & 0x40) {      /* B1h: IRQ on counter ovf */
+                s->a1_irq_ext = true;
+            }
+        } else {
+            s->a1_irq_compat = true;
+        }
+    } else {
+        s->mixer[0x7a] |= 0x80;
+        if (!c->autoinit) {
+            s->mixer[0x78] &= ~0x02;
+        }
+    }
+    trace_es1869_block_done(c == &s->a1 ? 1 : 2, es_irq_status(s));
+    if (c->autoinit) {
+        c->left = c->block;
+    } else {
+        es_chan_stop(s, c);
+    }
+    es_update_irq(s);
+}
+
+/* move @n bytes between the guest buffer at @pos and the channel */
+static uint32_t es_dma_move(ES1869State *s, ESChan *c, int nchan, int pos,
+                            uint32_t n)
+{
+    IsaDma *dma = s->isa_dma[nchan];
+    IsaDmaClass *k = ISADMA_GET_CLASS(dma);
+    uint32_t done = 0;
+
+    if (c->adc) {
+        static const uint8_t zero[256];
+        uint8_t sil[256];
+
+        if (!c->is_signed) {
+            for (unsigned i = 0; i < sizeof(sil); i++) {
+                sil[i] = (!c->bits16 || (i & 1)) ? 0x80 : 0x00;
+            }
+        }
+        while (done < n) {
+            uint32_t chunk = MIN(n - done, 256u);
+
+            k->write_memory(dma, nchan, c->is_signed ? (void *)zero : sil,
+                            pos + done, chunk);
+            done += chunk;
+        }
+        return done;
+    }
+    if (c->fill + n > ES_RING) {
+        /*
+         * The host fell behind: drop the oldest audio, keep the timing.
+         * Whole frames only, or every later sample comes out byte-swapped.
+         */
+        unsigned fb = es_frame_bytes(c);
+        uint32_t drop = QEMU_ALIGN_UP(c->fill + n - ES_RING, fb);
+
+        drop = MIN(drop, c->fill - c->fill % fb);
+        trace_es1869_overrun(c == &s->a1 ? 1 : 2, drop);
+
+        c->rd = (c->rd + drop) & (ES_RING - 1);
+        c->fill -= drop;
+    }
+    while (done < n) {
+        uint32_t wr = (c->rd + c->fill) & (ES_RING - 1);
+        uint32_t chunk = MIN(n - done, ES_RING - wr);
+        int got = k->read_memory(dma, nchan, c->ring + wr, pos + done, chunk);
+
+        if (got <= 0) {
+            break;
+        }
+        c->fill += got;
+        done += got;
+    }
+    return done;
+}
+
+/*
+ * The i8257 calls this while DREQ is held. QEMU's 8237 leaves the
+ * auto-initialize wrap to the device: at the end of the buffer go back to
+ * the start if the channel was programmed for auto-initialize, else stop
+ * at terminal count until the guest reprograms it.
+ */
+static int es_dma_handler(void *opaque, int nchan, int pos, int len)
+{
+    ES1869State *s = opaque;
+    ESChan *c = (s->a1.dma == nchan) ? &s->a1 :
+                (s->a2.dma == nchan) ? &s->a2 : NULL;
+    IsaDmaClass *k;
+    bool autoinit;
+    uint32_t budget, total = 0;
+
+    if (!c || !c->running || c->paused || !s->isa_dma[nchan]) {
+        if (c) {
+            es_chan_set_dreq(s, c, false);
+        }
+        return pos;
+    }
+    k = ISADMA_GET_CLASS(s->isa_dma[nchan]);
+    autoinit = k->has_autoinitialization(s->isa_dma[nchan], nchan);
+    if (pos >= len) {
+        if (!autoinit) {
+            es_chan_set_dreq(s, c, false);
+            return pos;
+        }
+        pos = 0;
+    }
+    budget = es_chan_allow(c);
+    while (budget && c->running && !c->paused) {
+        uint32_t n = MIN(budget, MIN((uint32_t)(len - pos), c->left));
+        uint32_t moved = es_dma_move(s, c, nchan, pos, n);
+
+        if (!moved) {
+            break;
+        }
+        pos += moved;
+        budget -= moved;
+        total += moved;
+        c->xfer += moved;
+        c->left -= moved;
+        if (!c->left) {
+            es_block_done(s, c);
+        }
+        if (pos >= len) {
+            if (!autoinit) {
+                break;
+            }
+            pos = 0;
+        }
+    }
+    trace_es1869_dma(nchan, pos, len, total);
+    es_chan_kick(s, c);
+    return pos;
+}
+
+static int16_t es_sample(ESChan *c, uint32_t at)
+{
+    uint8_t lo = c->ring[at & (ES_RING - 1)];
+
+    if (c->bits16) {
+        uint16_t v = lo | (c->ring[(at + 1) & (ES_RING - 1)] << 8);
+
+        return c->is_signed ? (int16_t)v : (int16_t)(v ^ 0x8000);
+    }
+    return c->is_signed ? (int16_t)((int8_t)lo << 8) :
+                          (int16_t)((lo ^ 0x80) << 8);
+}
+
+/* next frame from the ring into c->cur; false on underrun */
+static bool es_next_frame(ESChan *c)
+{
+    unsigned fb = es_frame_bytes(c);
+    unsigned sb = c->bits16 ? 2 : 1;
+
+    if (c->fill < fb) {
+        return false;
+    }
+    c->prev[0] = c->cur[0];
+    c->prev[1] = c->cur[1];
+    if (c->stereo) {
+        int16_t a = es_sample(c, c->rd), b = es_sample(c, c->rd + sb);
+
+        c->cur[0] = c->swap ? b : a;
+        c->cur[1] = c->swap ? a : b;
+    } else {
+        c->cur[0] = c->cur[1] = es_sample(c, c->rd);
+    }
+    c->rd = (c->rd + fb) & (ES_RING - 1);
+    c->fill -= fb;
+    return true;
+}
+
+/* mix @frames output frames of channel @c into @acc (L, R interleaved) */
+static void es_chan_render(ES1869State *s, ESChan *c, int32_t *acc,
+                           unsigned frames, int gl, int gr)
+{
+    uint32_t step;
+
+    if (!c->rate) {
+        return;
+    }
+    step = (uint32_t)(((uint64_t)c->rate << 16) / ES_OUT_RATE);
+    if (c->adc || (!c->running && !c->fill)) {
+        return;
+    }
+    if (!c->primed) {
+        /*
+         * Start output, and restart it after an underrun, with about 60 ms
+         * in hand: host backends take large chunks at a time, and the
+         * guest's DMA arrives in bursts of the DMA engine's schedule.
+         */
+        uint32_t want = MAX(c->rate * es_frame_bytes(c) * 3 / 50, c->lead);
+
+        if (c->fill < want && c->running) {
+            return;
+        }
+        c->primed = true;
+    }
+    for (unsigned i = 0; i < frames; i++) {
+        int32_t f = c->phase & 0xffff;
+        int32_t l = c->prev[0] + (((c->cur[0] - c->prev[0]) * f) >> 16);
+        int32_t r = c->prev[1] + (((c->cur[1] - c->prev[1]) * f) >> 16);
+
+        acc[2 * i] += (l * gl) >> 8;
+        acc[2 * i + 1] += (r * gr) >> 8;
+        c->phase += step;
+        while (c->phase >= 0x10000) {
+            c->phase -= 0x10000;
+            if (!es_next_frame(c)) {
+                /* underrun: hold the last value, and re-prime */
+                c->prev[0] = c->cur[0];
+                c->prev[1] = c->cur[1];
+                c->phase &= 0xffff;
+                if (c->running) {
+                    trace_es1869_underrun(c == &s->a1 ? 1 : 2, frames - i);
+                    c->primed = false;
+                    return;
+                }
+                break;
+            }
+        }
+    }
+}
+
+/* ---- mixer -------------------------------------------------------------- */
+
+/* 4-bit ESS volume step (about 2 dB) as gain/256; 0 mutes */
+static int es_vol4(unsigned v)
+{
+    static const uint16_t g[16] = {
+        0, 13, 16, 20, 26, 32, 40, 51, 64, 81, 102, 128, 161, 203, 256, 256,
+    };
+    return g[v & 15];
+}
+
+/* 6-bit master volume (60h/62h): 63 = 0 dB, about 1.5 dB a step; bit 6 mutes */
+static int es_vol6(uint8_t v)
+{
+    unsigned atten = 63 - (v & 0x3f);
+
+    if (v & 0x40) {
+        return 0;
+    }
+    return (int)(256.0 * pow(10.0, -1.5 * atten / 20.0));
+}
+
+static void es_mixer_reset(ES1869State *s)
+{
+    memset(s->mixer, 0, sizeof(s->mixer));
+    s->mixer[0x14] = 0x88;
+    s->mixer[0x32] = 0x88;
+    s->mixer[0x36] = 0x88;
+    s->mixer[0x60] = 0x2c;
+    s->mixer[0x62] = 0x2c;
+    s->mixer[0x7d] = 0x08;
+}
+
+static uint8_t es_sbpro_reg(uint8_t r)
+{
+    switch (r) {
+    case 0x04: return 0x14;
+    case 0x0a: return 0x1a;
+    case 0x22: return 0x32;
+    case 0x26: return 0x36;
+    case 0x28: return 0x38;
+    case 0x2e: return 0x3e;
+    }
+    return 0;
+}
+
+static void es_mixer_write(ES1869State *s, uint8_t r, uint8_t v)
+{
+    uint8_t ess = es_sbpro_reg(r);
+
+    trace_es1869_mixer_write(r, v);
+    if (ess) {
+        /* SB Pro's 3-bit volumes in bits 7:5 and 3:1 */
+        es_mixer_write(s, ess, (v & 0xee) | ((v >> 3) & 0x11));
+        return;
+    }
+    switch (r) {
+    case 0x00:
+        es_mixer_reset(s);
+        return;
+    case 0x0e:
+        s->mixer[r] = v;
+        return;
+    case 0x32:
+        s->mixer[r] = v;
+        if (!(s->mixer[0x64] & 0x01)) {
+            s->mixer[0x60] = ((v >> 4) * 4) | ((v >> 4) ? 3 : 0x40);
+            s->mixer[0x62] = ((v & 15) * 4) | ((v & 15) ? 3 : 0x40);
+        }
+        return;
+    case 0x40:
+        return;                 /* identification, read-only */
+    case 0x66:
+        s->mixer[0x64] &= ~0x10;    /* clear hardware volume IRQ */
+        return;
+    case 0x70:
+        s->mixer[r] = v;
+        s->a2.rate = (v & 0x80) ? 768000 / (256 - v) : 793800 / (128 - v);
+        es_chan_rebase(&s->a2);
+        return;
+    case 0x78: {
+        uint8_t old = s->mixer[r];
+
+        s->mixer[r] = v;
+        if ((v & 0x03) == 0x03 && !((old & 0x03) == 0x03)) {
+            uint32_t cnt;
+
+            s->a2.stereo = s->mixer[0x7a] & 0x02;
+            s->a2.bits16 = s->mixer[0x7a] & 0x01;
+            s->a2.is_signed = s->mixer[0x7a] & 0x04;
+            s->a2.swap = false;
+            cnt = es_count_bytes(s->mixer[0x74] | (s->mixer[0x76] << 8),
+                                 s->a2.bits16);
+            es_chan_start(s, &s->a2, cnt, v & 0x10, false);
+        } else if ((old & 0x03) == 0x03 && (v & 0x03) != 0x03) {
+            es_chan_stop(s, &s->a2);
+        } else {
+            s->a2.autoinit = v & 0x10;
+        }
+        return;
+    }
+    case 0x7a:
+        /* bit 7 is a latch: writing 0 clears it, writing 1 sets it */
+        s->mixer[r] = v;
+        if (s->a2.running) {
+            s->a2.stereo = v & 0x02;
+            s->a2.bits16 = v & 0x01;
+            s->a2.is_signed = v & 0x04;
+        }
+        es_update_irq(s);
+        return;
+    }
+    s->mixer[r] = v;
+}
+
+static uint8_t es_mixer_read(ES1869State *s)
+{
+    uint8_t r = s->mixer_index, ess = es_sbpro_reg(r);
+
+    if (ess) {
+        return (s->mixer[ess] & 0xee) | 0x11;
+    }
+    if (r == 0x40) {
+        uint16_t cfg = s->cfg_io.base;
+
+        switch (s->mixer_id_pos++ & 3) {
+        case 0:
+            return 0x18;
+        case 1:
+            return 0x69;
+        case 2:
+            return cfg >> 8;
+        default:
+            return cfg & 0xff;
+        }
+    }
+    if (r == 0x32 && !(s->mixer[0x64] & 0x01)) {
+        return ((s->mixer[0x60] & 0x3c) << 2) | ((s->mixer[0x62] & 0x3c) >> 2);
+    }
+    return s->mixer[r];
+}
+
+/* ---- output ------------------------------------------------------------- */
+
+static void es_audio_callback(void *opaque, int avail)
+{
+    ES1869State *s = opaque;
+    int32_t acc[2 * 512];
+    int16_t *out = s->out_pend;
+
+    /* what the backend did not take last time goes first */
+    while (s->out_pend_len && avail > 0) {
+        size_t wrote = audio_be_write(s->audio_be, s->voice,
+                                      (uint8_t *)out + s->out_pend_pos,
+                                      s->out_pend_len);
+        if (!wrote) {
+            goto done;
+        }
+        s->out_pend_pos += wrote;
+        s->out_pend_len -= wrote;
+        avail -= wrote;
+    }
+    while (avail >= 4) {
+        unsigned frames = MIN((unsigned)avail / 4, 512u);
+        int ml = es_vol6(s->mixer[0x60]), mr = es_vol6(s->mixer[0x62]);
+        size_t wrote;
+
+        memset(acc, 0, frames * 2 * sizeof(acc[0]));
+        if (s->speaker) {
+            es_chan_render(s, &s->a1, acc, frames,
+                           es_vol4(s->mixer[0x14] >> 4),
+                           es_vol4(s->mixer[0x14]));
+        } else {
+            es_chan_render(s, &s->a1, acc, frames, 0, 0);
+        }
+        es_chan_render(s, &s->a2, acc, frames,
+                       es_vol4(s->mixer[0x7c] >> 4), es_vol4(s->mixer[0x7c]));
+        for (unsigned i = 0; i < frames; i++) {
+            int32_t l = (acc[2 * i] * ml) >> 8;
+            int32_t r = (acc[2 * i + 1] * mr) >> 8;
+
+            out[2 * i] = MAX(-32768, MIN(32767, l));
+            out[2 * i + 1] = MAX(-32768, MIN(32767, r));
+        }
+        wrote = audio_be_write(s->audio_be, s->voice, out, frames * 4);
+        avail -= wrote;
+        if (wrote < frames * 4) {
+            /* keep the rest: these frames are already gone from the FIFO */
+            s->out_pend_pos = wrote;
+            s->out_pend_len = frames * 4 - wrote;
+            break;
+        }
+    }
+done:
+    es_chan_kick(s, &s->a1);
+    es_chan_kick(s, &s->a2);
+}
+
+static void es_voice_active(ES1869State *s)
+{
+    if (s->voice) {
+        audio_be_set_active_out(s->audio_be, s->voice,
+                                s->a1.running || s->a2.running ||
+                                s->a1.fill || s->a2.fill);
+    }
+}
+
+/* ---- DSP ---------------------------------------------------------------- */
+
+static void es_out_reset(ES1869State *s)
+{
+    s->out_len = 0;
+    s->out_pos = 0;
+}
+
+static void es_out(ES1869State *s, uint8_t v)
+{
+    if (s->out_len < sizeof(s->out_fifo)) {
+        s->out_fifo[s->out_len++] = v;
+    }
+}
+
+/* the rate for Audio 1: extended mode A1h, else the SB time constant */
+static void es_a1_rate(ES1869State *s)
+{
+    uint8_t v = s->ctl[0x01];
+
+    es_chan_rebase(&s->a1);
+    if (s->extended) {
+        if (s->mixer[0x71] & 0x20) {
+            s->a1.rate = (v & 0x80) ? 768000 / (256 - v) : 793800 / (128 - v);
+        } else {
+            s->a1.rate = (v & 0x80) ? 795500 / (256 - v) : 397700 / (128 - v);
+        }
+    } else {
+        uint32_t base = s->tconst_15 ? 1500000 : 1000000;
+
+        s->a1.rate = base / (256 - s->tconst);
+        if (s->a1.stereo) {
+            s->a1.rate /= 2;
+        }
+    }
+}
+
+static void es_dsp_soft_reset(ES1869State *s, bool fifo)
+{
+    trace_es1869_dsp_reset(fifo);
+    es_chan_stop(s, &s->a1);
+    if (fifo) {
+        es_chan_flush(&s->a1);
+    }
+    es_out_reset(s);
+    s->cmd_need = 0;
+    s->cmd_have = 0;
+    s->extended = false;
+    s->speaker = false;
+    s->a1_irq_compat = s->a1_irq_ext = false;
+    s->tconst = 256 - 125;      /* 8 kHz */
+    s->tconst_15 = false;
+    s->blksize = 0x7ff;         /* counters to 2048 bytes */
+    s->ctl[0x01] = 128 - 397700 / 8000;
+    s->ctl[0x04] = 0x00;
+    s->ctl[0x05] = 0xf8;
+    s->ctl[0x18] = 0x00;        /* B8h: DAC, stopped */
+    s->gain = 8;
+    s->mixer[0x7a] = 0;
+    s->mixer[0x78] &= ~0x03;
+    es_chan_stop(s, &s->a2);
+    es_a1_rate(s);
+    es_update_irq(s);
+    es_out(s, 0xaa);
+}
+
+/* compatibility mode transfer: 8 or 16-bit unsigned, SB Pro stereo */
+static void es_compat_start(ES1869State *s, uint32_t bytes, bool autoinit,
+                            bool bits16, bool adc)
+{
+    s->a1.bits16 = bits16;
+    s->a1.is_signed = false;
+    s->a1.stereo = (s->mixer[0x0e] & 0x02) && !adc;
+    s->a1.swap = s->a1.stereo && !bits16;
+    es_a1_rate(s);
+    es_chan_start(s, &s->a1, bytes, autoinit, adc);
+}
+
+/* B8h written in extended mode */
+static void es_ext_control(ES1869State *s, uint8_t old, uint8_t v)
+{
+    if ((v & 1) && !(old & 1)) {
+        uint8_t b7 = s->ctl[0x17];
+        uint32_t cnt = es_count_bytes(s->ctl[0x04] | (s->ctl[0x05] << 8),
+                                      b7 & 0x04);
+
+        s->a1.bits16 = b7 & 0x04;
+        s->a1.is_signed = b7 & 0x20;
+        s->a1.stereo = (s->ctl[0x08] & 0x03) == 0x01;
+        s->a1.swap = false;
+        es_a1_rate(s);
+        es_chan_start(s, &s->a1, cnt, v & 0x04, v & 0x08);
+    } else if (!(v & 1) && (old & 1)) {
+        es_chan_stop(s, &s->a1);
+    } else {
+        s->a1.autoinit = v & 0x04;
+    }
+}
+
+static void es_silence_timer(void *opaque)
+{
+    ES1869State *s = opaque;
+
+    s->a1_irq_compat = true;
+    es_update_irq(s);
+}
+
+static uint8_t es_ctl_read(ES1869State *s, uint8_t reg)
+{
+    static const uint8_t irqbits[16] = {
+        [5] = 0x5, [7] = 0xa, [10] = 0xf,
+    };
+    static const uint8_t drqbits[4] = { 0x5, 0xa, 0x0, 0xf };
+    uint8_t v = s->ctl[reg & 0x1f];
+
+    switch (reg) {
+    case 0xb1:
+        return (v & 0xf0) | irqbits[s->irq_num & 15];
+    case 0xb2:
+        return (v & 0xf0) | (s->a1.dma >= 0 ? drqbits[s->a1.dma] : 0);
+    }
+    return v;
+}
+
+static void es_ctl_write(ES1869State *s, uint8_t reg, uint8_t v)
+{
+    uint8_t old = s->ctl[reg & 0x1f];
+
+    trace_es1869_ctl_write(reg, v);
+    s->ctl[reg & 0x1f] = v;
+    switch (reg) {
+    case 0xa1:
+        es_a1_rate(s);
+        break;
+    case 0xb7:
+        s->ctl[0x17] = v & ~0x01;   /* the load bit self-clears */
+        break;
+    case 0xb8:
+        es_ext_control(s, old, v);
+        break;
+    }
+}
+
+static void es_dsp_command(ES1869State *s)
+{
+    uint8_t *a = s->cmd_args;
+    uint16_t w = a[0] | (a[1] << 8);
+
+    trace_es1869_dsp_cmd(s->cmd, a[0], a[1]);
+
+    if (s->extended && s->cmd >= 0xa0 && s->cmd <= 0xbf) {
+        es_ctl_write(s, s->cmd, a[0]);
+        return;
+    }
+    switch (s->cmd) {
+    case 0x10:                  /* direct 8-bit DAC */
+    case 0x11:
+        break;
+    case 0x14:
+        es_compat_start(s, w + 1, false, false, false);
+        break;
+    case 0x15:
+        es_compat_start(s, w + 1, false, true, false);
+        break;
+    case 0x1c:
+    case 0x90:
+        es_compat_start(s, s->blksize + 1, true, false, false);
+        break;
+    case 0x1d:
+        es_compat_start(s, s->blksize + 1, true, true, false);
+        break;
+    case 0x91:
+        es_compat_start(s, s->blksize + 1, false, false, false);
+        break;
+    case 0x20:                  /* direct ADC: silence */
+        es_out(s, 0x80);
+        break;
+    case 0x21:
+        es_out(s, 0x00);
+        es_out(s, 0x80);
+        break;
+    case 0x24:
+        es_compat_start(s, w + 1, false, false, true);
+        break;
+    case 0x25:
+        es_compat_start(s, w + 1, false, true, true);
+        break;
+    case 0x2c:
+    case 0x98:
+        es_compat_start(s, s->blksize + 1, true, false, true);
+        break;
+    case 0x2d:
+        es_compat_start(s, s->blksize + 1, true, true, true);
+        break;
+    case 0x99:
+        es_compat_start(s, s->blksize + 1, false, false, true);
+        break;
+    case 0x40:
+        s->tconst = a[0];
+        s->tconst_15 = false;
+        es_a1_rate(s);
+        break;
+    case 0x41:
+        s->tconst = a[0];
+        s->tconst_15 = true;
+        es_a1_rate(s);
+        break;
+    case 0x42:                  /* filter clock */
+        break;
+    case 0x48:
+        s->blksize = w;
+        break;
+    case 0x80: {                /* silence period, then an interrupt */
+        uint32_t rate = s->a1.rate ? s->a1.rate : 8000;
+
+        timer_mod(s->silence_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  (int64_t)(w + 1) * NANOSECONDS_PER_SECOND / rate);
+        break;
+    }
+    case 0xc0:
+        es_out(s, es_ctl_read(s, a[0]));
+        break;
+    case 0xc1:                  /* resume after suspend */
+        break;
+    case 0xc6:
+        s->extended = true;
+        break;
+    case 0xc7:
+        s->extended = false;
+        break;
+    case 0xce:
+        es_out(s, s->pm_gpo);
+        break;
+    case 0xcf:
+        s->pm_gpo = a[0];
+        break;
+    case 0xd0:
+        if (!s->a1.paused) {
+            s->a1.paused_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        }
+        s->a1.paused = true;
+        es_chan_kick(s, &s->a1);
+        break;
+    case 0xd1:
+        s->speaker = true;
+        break;
+    case 0xd3:
+        s->speaker = false;
+        break;
+    case 0xd4:
+        if (s->a1.paused) {
+            s->a1.t0 += qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
+                        s->a1.paused_at;
+        }
+        s->a1.paused = false;
+        es_chan_kick(s, &s->a1);
+        break;
+    case 0xd8:
+        es_out(s, s->speaker ? 0xff : 0x00);
+        break;
+    case 0xdc:
+        es_out(s, s->gain);
+        break;
+    case 0xdd:
+        s->gain = a[0] & 15;
+        break;
+    case 0xe0:                  /* DSP identification: complement */
+        es_out(s, ~a[0]);
+        break;
+    case 0xe1:                  /* version: SB Pro 3.01 */
+        es_out(s, 3);
+        es_out(s, 1);
+        break;
+    case 0xe4:
+        s->test_reg = a[0];
+        break;
+    case 0xe7:                  /* ESS identify */
+        es_out(s, 0x68);
+        es_out(s, 0x80 | (s->e7_version & 0x0f));
+        break;
+    case 0xe8:
+        es_out(s, s->test_reg);
+        break;
+    case 0xf2:                  /* interrupt test */
+        s->a1_irq_compat = true;
+        es_update_irq(s);
+        break;
+    case 0xfd:                  /* force power-down */
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "es1869: DSP command %02x\n", s->cmd);
+    }
+}
+
+static uint8_t es_dsp_args(ES1869State *s, uint8_t cmd)
+{
+    if (s->extended && cmd >= 0xa0 && cmd <= 0xbf) {
+        return 1;
+    }
+    switch (cmd) {
+    case 0x10:
+    case 0x38:
+    case 0x40:
+    case 0x41:
+    case 0x42:
+    case 0xc0:
+    case 0xcf:
+    case 0xdd:
+    case 0xe0:
+    case 0xe4:
+        return 1;
+    case 0x11:
+    case 0x14:
+    case 0x15:
+    case 0x16:
+    case 0x17:
+    case 0x24:
+    case 0x25:
+    case 0x48:
+    case 0x64 ... 0x6f:
+    case 0x74 ... 0x7b:
+    case 0x80:
+        return 2;
+    }
+    return 0;
+}
+
+static void es_dsp_write(ES1869State *s, uint8_t v)
+{
+    if (s->cmd_need) {
+        s->cmd_args[s->cmd_have++] = v;
+        if (s->cmd_have < s->cmd_need) {
+            return;
+        }
+        s->cmd_need = 0;
+        es_dsp_command(s);
+        return;
+    }
+    s->cmd = v;
+    s->cmd_have = 0;
+    s->cmd_need = es_dsp_args(s, v);
+    if (!s->cmd_need) {
+        es_dsp_command(s);
+    }
+}
+
+/* ---- audio device ports ------------------------------------------------- */
+
+static uint8_t es_status(ES1869State *s)
+{
+    uint8_t st = 0;
+
+    if (s->out_pos < s->out_len) {
+        st |= 0x40;
+    }
+    if (s->a1.fill >= ES_FIFO_SIZE) {
+        st |= 0x20;
+    }
+    if (!s->a1.fill) {
+        st |= 0x10;
+    }
+    if (s->a1.fill < ES_FIFO_SIZE / 2) {
+        st |= 0x08;
+    }
+    if (s->a1_irq_compat) {
+        st |= 0x04;
+    }
+    if (s->a1_irq_ext) {
+        st |= 0x01;
+    }
+    return st;
+}
+
+static uint64_t es_audio_read_(void *opaque, hwaddr a, unsigned size)
+{
+    ES1869State *s = opaque;
+
+    switch (a) {
+    case 0x0 ... 0x3:
+    case 0x8 ... 0x9:
+        return 0x00;            /* FM: status idle */
+    case 0x4:
+        return s->mixer_index;
+    case 0x5:
+        return es_mixer_read(s);
+    case 0x6:                   /* activity flags */
+        return 0xe0;
+    case 0x7:
+        return s->power;
+    case 0xa:
+        if (s->out_pos < s->out_len) {
+            uint8_t v = s->out_fifo[s->out_pos++];
+
+            if (s->out_pos == s->out_len) {
+                es_out_reset(s);
+            }
+            return v;
+        }
+        return 0xff;
+    case 0xc:
+        return es_status(s);
+    case 0xe:
+        /* any read here acknowledges the Audio 1 interrupt */
+        if (s->a1_irq_compat || s->a1_irq_ext) {
+            s->a1_irq_compat = s->a1_irq_ext = false;
+            es_update_irq(s);
+        }
+        return (s->out_pos < s->out_len) ? 0xff : 0x7f;
+    case 0xf:
+        return 0x00;
+    }
+    return 0xff;
+}
+
+static void es_audio_write_(void *opaque, hwaddr a, uint64_t v, unsigned size)
+{
+    ES1869State *s = opaque;
+
+    switch (a) {
+    case 0x0 ... 0x3:
+    case 0x8 ... 0x9:
+        break;                  /* FM: next step */
+    case 0x4:
+        s->mixer_index = v;
+        s->mixer_id_pos = 0;
+        break;
+    case 0x5:
+        es_mixer_write(s, s->mixer_index, v);
+        break;
+    case 0x6:
+        if (v & 1) {
+            s->reset_state = (v & 2) ? 3 : 1;
+        } else if (s->reset_state) {
+            es_dsp_soft_reset(s, s->reset_state & 2);
+            s->reset_state = 0;
+        }
+        break;
+    case 0x7:
+        s->power = v & ~0x84;   /* request bits are pulses */
+        break;
+    case 0xc:
+        es_dsp_write(s, v);
+        break;
+    case 0xf:                   /* programmed I/O into the Audio 1 FIFO */
+        if (s->a1.fill < ES_RING) {
+            s->a1.ring[(s->a1.rd + s->a1.fill) & (ES_RING - 1)] = v;
+            s->a1.fill++;
+        }
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "es1869: audio +%x <- %02x\n",
+                      (unsigned)a, (unsigned)v);
+    }
+}
+
+static uint64_t es_audio_read(void *opaque, hwaddr a, unsigned size)
+{
+    uint64_t v = es_audio_read_(opaque, a, size);
+
+    trace_es1869_io("audio", a, v, 0);
+    return v;
+}
+
+static void es_audio_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
+{
+    trace_es1869_io("audio", a, v, 1);
+    es_audio_write_(opaque, a, v, size);
+}
+
+static const MemoryRegionOps es_audio_ops = {
+    .read = es_audio_read,
+    .write = es_audio_write,
+    .impl = { .min_access_size = 1, .max_access_size = 1 },
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+/* FM alias: present but silent for now */
+static uint64_t es_fm_read(void *opaque, hwaddr a, unsigned size)
+{
+    return 0x00;
+}
+
+static void es_fm_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
+{
+}
+
+static const MemoryRegionOps es_fm_ops = {
+    .read = es_fm_read,
+    .write = es_fm_write,
+    .impl = { .min_access_size = 1, .max_access_size = 1 },
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+static void es_mpu_put(ES1869State *s, uint8_t v)
+{
+    if (s->mpu_rx_pos == s->mpu_rx_len) {
+        s->mpu_rx_pos = s->mpu_rx_len = 0;
+    }
+    if (s->mpu_rx_len < sizeof(s->mpu_rx)) {
+        s->mpu_rx[s->mpu_rx_len++] = v;
+    }
+    es_update_irq(s);
+}
+
+/*
+ * +0 data, +1 status (read) / command (write). Status bit 7 clear = data in
+ * the receive buffer (DSR), bit 6 clear = ready for a command or data (DRR).
+ */
+static uint64_t es_mpu_read(void *opaque, hwaddr a, unsigned size)
+{
+    ES1869State *s = opaque;
+    bool rx = s->mpu_rx_pos < s->mpu_rx_len;
+
+    if (a) {
+        return rx ? 0x3f : 0xbf;
+    }
+    if (!rx) {
+        return 0xff;
+    }
+    {
+        uint8_t v = s->mpu_rx[s->mpu_rx_pos++];
+
+        es_update_irq(s);
+        return v;
+    }
+}
+
+static void es_mpu_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
+{
+    ES1869State *s = opaque;
+
+    if (!a) {
+        return;                 /* MIDI out: nowhere to send it yet */
+    }
+    switch (v) {
+    case 0xff:                  /* reset: back to intelligent mode, ACK */
+        s->mpu_uart = false;
+        s->mpu_rx_pos = s->mpu_rx_len = 0;
+        es_mpu_put(s, 0xfe);
+        break;
+    case 0x3f:                  /* enter UART mode, ACK */
+        if (!s->mpu_uart) {
+            s->mpu_uart = true;
+            es_mpu_put(s, 0xfe);
+        }
+        break;
+    default:
+        /* intelligent-mode commands are not supported by the chip; ACK */
+        if (!s->mpu_uart) {
+            es_mpu_put(s, 0xfe);
+        }
+    }
+}
+
+static const MemoryRegionOps es_mpu_ops = {
+    .read = es_mpu_read,
+    .write = es_mpu_write,
+    .impl = { .min_access_size = 1, .max_access_size = 1 },
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+/* Game port: no joystick - buttons up, every axis one-shot timed out */
+static uint64_t es_joy_read(void *opaque, hwaddr a, unsigned size)
+{
+    return 0xf0;
+}
+
+static void es_joy_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
+{
+}
+
+static const MemoryRegionOps es_joy_ops = {
+    .read = es_joy_read,
+    .write = es_joy_write,
+    .impl = { .min_access_size = 1, .max_access_size = 1 },
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
 
 /* ---- PnP card callbacks ---------------------------------------------- */
 
@@ -292,7 +1589,7 @@ static const ISAPnPCardOps es_pnp_ops = {
 
 /* ---- configuration device -------------------------------------------- */
 
-static uint64_t es_cfg_read(void *opaque, hwaddr a, unsigned size)
+static uint64_t es_cfg_read_(void *opaque, hwaddr a, unsigned size)
 {
     ES1869State *s = opaque;
 
@@ -304,14 +1601,14 @@ static uint64_t es_cfg_read(void *opaque, hwaddr a, unsigned size)
     case 5:                     /* status: state, PNPOK, internal ROM */
         return (s->pnp.state << 2) | 0x02;
     case 6:                     /* interrupt status */
-        return 0;
+        return es_irq_status(s);
     case 7:
         return s->irq_mask;
     }
     return 0x00;
 }
 
-static void es_cfg_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
+static void es_cfg_write_(void *opaque, hwaddr a, uint64_t v, unsigned size)
 {
     ES1869State *s = opaque;
 
@@ -324,6 +1621,7 @@ static void es_cfg_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
         break;
     case 7:
         s->irq_mask = v;
+        es_update_irq(s);
         break;
     default:
         qemu_log_mask(LOG_UNIMP, "es1869: config +%u <- %02x\n",
@@ -331,233 +1629,23 @@ static void es_cfg_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
     }
 }
 
+static uint64_t es_cfg_read(void *opaque, hwaddr a, unsigned size)
+{
+    uint64_t v = es_cfg_read_(opaque, a, size);
+
+    trace_es1869_io("config", a, v, 0);
+    return v;
+}
+
+static void es_cfg_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
+{
+    trace_es1869_io("config", a, v, 1);
+    es_cfg_write_(opaque, a, v, size);
+}
+
 static const MemoryRegionOps es_cfg_ops = {
     .read = es_cfg_read,
     .write = es_cfg_write,
-    .impl = { .min_access_size = 1, .max_access_size = 1 },
-    .endianness = DEVICE_LITTLE_ENDIAN,
-};
-
-/* ---- audio device ------------------------------------------------------ */
-
-static void es_out_reset(ES1869State *s)
-{
-    s->out_len = 0;
-    s->out_pos = 0;
-}
-
-static void es_out(ES1869State *s, uint8_t v)
-{
-    if (s->out_len < sizeof(s->out_fifo)) {
-        s->out_fifo[s->out_len++] = v;
-    }
-}
-
-static void es_dsp_reset(ES1869State *s)
-{
-    es_out_reset(s);
-    s->cmd_need = 0;
-    s->cmd_have = 0;
-    s->extended = false;
-    es_out(s, 0xaa);
-}
-
-static void es_dsp_command(ES1869State *s)
-{
-    switch (s->cmd) {
-    case 0xe1:                  /* version: SB Pro 3.01 */
-        es_out(s, 3);
-        es_out(s, 1);
-        break;
-    case 0xe7:                  /* ESS identify */
-        es_out(s, 0x68);
-        es_out(s, 0x80 | (s->e7_version & 0x0f));
-        break;
-    case 0xc6:                  /* enable extended mode */
-        s->extended = true;
-        break;
-    case 0xc7:
-        s->extended = false;
-        break;
-    default:
-        qemu_log_mask(LOG_UNIMP, "es1869: DSP command %02x\n", s->cmd);
-    }
-}
-
-static uint8_t es_dsp_args(uint8_t cmd)
-{
-    switch (cmd) {
-    case 0xe0:
-    case 0xe4:
-    case 0x40:
-    case 0x10:
-        return 1;
-    case 0x14:
-    case 0x16:
-    case 0x17:
-    case 0x48:
-    case 0x74:
-    case 0x75:
-    case 0x76:
-    case 0x77:
-    case 0x80:
-        return 2;
-    }
-    return 0;
-}
-
-static void es_dsp_write(ES1869State *s, uint8_t v)
-{
-    if (s->cmd_need) {
-        s->cmd_args[s->cmd_have++] = v;
-        if (s->cmd_have < s->cmd_need) {
-            return;
-        }
-        s->cmd_need = 0;
-        es_dsp_command(s);
-        return;
-    }
-    s->cmd = v;
-    s->cmd_have = 0;
-    s->cmd_need = es_dsp_args(v);
-    if (!s->cmd_need) {
-        es_dsp_command(s);
-    }
-}
-
-static uint8_t es_mixer_read(ES1869State *s)
-{
-    if (s->mixer_index == 0x40) {
-        uint16_t cfg = s->cfg_io.base;
-        uint8_t v;
-
-        switch (s->mixer_id_pos++ & 3) {
-        case 0:
-            v = 0x18;
-            break;
-        case 1:
-            v = 0x69;
-            break;
-        case 2:
-            v = cfg >> 8;
-            break;
-        default:
-            v = cfg & 0xff;
-        }
-        return v;
-    }
-    return 0x00;
-}
-
-static uint64_t es_audio_read(void *opaque, hwaddr a, unsigned size)
-{
-    ES1869State *s = opaque;
-
-    switch (a) {
-    case 0x4:
-        return s->mixer_index;
-    case 0x5:
-        return es_mixer_read(s);
-    case 0xa:                   /* read data */
-        if (s->out_pos < s->out_len) {
-            uint8_t v = s->out_fifo[s->out_pos++];
-
-            if (s->out_pos == s->out_len) {
-                es_out_reset(s);
-            }
-            return v;
-        }
-        return 0xff;
-    case 0xc:                   /* write status: bit 7 = busy */
-        return 0x00;
-    case 0xe:                   /* read data available */
-        return (s->out_pos < s->out_len) ? 0x80 : 0x00;
-    }
-    return 0xff;
-}
-
-static void es_audio_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
-{
-    ES1869State *s = opaque;
-
-    switch (a) {
-    case 0x4:
-        s->mixer_index = v;
-        s->mixer_id_pos = 0;
-        break;
-    case 0x5:
-        break;
-    case 0x6:
-        if (v & 1) {
-            s->reset_state = 1;
-        } else if (s->reset_state) {
-            s->reset_state = 0;
-            es_dsp_reset(s);
-        }
-        break;
-    case 0xc:
-        es_dsp_write(s, v);
-        break;
-    default:
-        qemu_log_mask(LOG_UNIMP, "es1869: audio +%x <- %02x\n",
-                      (unsigned)a, (unsigned)v);
-    }
-}
-
-static const MemoryRegionOps es_audio_ops = {
-    .read = es_audio_read,
-    .write = es_audio_write,
-    .impl = { .min_access_size = 1, .max_access_size = 1 },
-    .endianness = DEVICE_LITTLE_ENDIAN,
-};
-
-/* FM alias and MPU-401: present but silent for now */
-static uint64_t es_fm_read(void *opaque, hwaddr a, unsigned size)
-{
-    return 0x00;
-}
-
-static void es_fm_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
-{
-}
-
-static const MemoryRegionOps es_fm_ops = {
-    .read = es_fm_read,
-    .write = es_fm_write,
-    .impl = { .min_access_size = 1, .max_access_size = 1 },
-    .endianness = DEVICE_LITTLE_ENDIAN,
-};
-
-static uint64_t es_mpu_read(void *opaque, hwaddr a, unsigned size)
-{
-    /* status: bit 7 = no data to read, bit 6 = ready for a command */
-    return a ? 0x80 : 0xfe;
-}
-
-static void es_mpu_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
-{
-}
-
-static const MemoryRegionOps es_mpu_ops = {
-    .read = es_mpu_read,
-    .write = es_mpu_write,
-    .impl = { .min_access_size = 1, .max_access_size = 1 },
-    .endianness = DEVICE_LITTLE_ENDIAN,
-};
-
-/* Game port: no joystick - buttons up, every axis one-shot timed out */
-static uint64_t es_joy_read(void *opaque, hwaddr a, unsigned size)
-{
-    return 0xf0;
-}
-
-static void es_joy_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
-{
-}
-
-static const MemoryRegionOps es_joy_ops = {
-    .read = es_joy_read,
-    .write = es_joy_write,
     .impl = { .min_access_size = 1, .max_access_size = 1 },
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
@@ -574,9 +1662,18 @@ static void es1869_reset_hold(Object *obj, ResetType type)
     s->reset_state = 0;
     s->mixer_index = 0;
     s->mixer_id_pos = 0;
-    es_out_reset(s);
-    s->cmd_need = 0;
-    s->extended = false;
+    s->power = 0x02;            /* GPO1 high */
+    s->mpu_rx_pos = s->mpu_rx_len = 0;
+    s->mpu_uart = false;
+    s->out_pend_pos = s->out_pend_len = 0;
+    memset(s->ctl, 0, sizeof(s->ctl));
+    es_mixer_reset(s);
+    timer_del(s->silence_timer);
+    timer_del(s->pace_timer);
+    es_chan_flush(&s->a1);
+    es_chan_flush(&s->a2);
+    es_dsp_soft_reset(s, true);
+    es_out_reset(s);            /* no AAh after a hardware reset */
 }
 
 static int es1869_post_load(void *opaque, int version_id)
@@ -586,9 +1683,15 @@ static int es1869_post_load(void *opaque, int version_id)
 
     s->cfg_io.base = s->audio_io.base = s->fm_io.base = 0;
     s->mpu_io.base = s->joy_io.base = 0;
+    s->irq_num = -1;
+    s->a1.dma = s->a2.dma = -1;
+    s->a1.dreq = s->a2.dreq = false;
     for (ldn = 0; ldn < ES_NLDN; ldn++) {
         es_remap(s, ldn);
     }
+    es_voice_active(s);
+    es_chan_kick(s, &s->a1);
+    es_chan_kick(s, &s->a2);
     return 0;
 }
 
@@ -596,11 +1699,27 @@ static void es1869_realize(DeviceState *dev, Error **errp)
 {
     ES1869State *s = ES1869(dev);
     ISADevice *isa = ISA_DEVICE(dev);
+    struct audsettings as = {
+        .freq = ES_OUT_RATE,
+        .nchannels = 2,
+        .fmt = AUDIO_FORMAT_S16,
+        .big_endian = false,
+    };
     static const uint8_t id[9] = {
         0x16, 0x73, 0x18, 0x69,         /* ESS1869 */
         0xff, 0xff, 0xff, 0xff,         /* no serial number */
         0x00,
     };
+
+    if (!audio_be_check(&s->audio_be, errp)) {
+        return;
+    }
+    s->voice = audio_be_open_out(s->audio_be, NULL, "es1869", s,
+                                 es_audio_callback, &as);
+    s->silence_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, es_silence_timer, s);
+    s->pace_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, es_pace_timer, s);
+    s->irq_num = 0;
+    s->a1.dma = s->a2.dma = -1;
 
     memory_region_init_io(&s->cfg_io.mr, OBJECT(s), &es_cfg_ops, s,
                           "es1869-config", 8);
@@ -622,6 +1741,38 @@ static void es1869_realize(DeviceState *dev, Error **errp)
     isapnp_register_card(isa_bus_from_device(isa), &s->pnp);
 }
 
+static const VMStateDescription vmstate_es_chan = {
+    .name = "es1869-chan",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BUFFER(ring, ESChan),
+        VMSTATE_UINT32(rd, ESChan),
+        VMSTATE_UINT32(fill, ESChan),
+        VMSTATE_BOOL(running, ESChan),
+        VMSTATE_BOOL(paused, ESChan),
+        VMSTATE_BOOL(autoinit, ESChan),
+        VMSTATE_BOOL(adc, ESChan),
+        VMSTATE_BOOL(bits16, ESChan),
+        VMSTATE_BOOL(is_signed, ESChan),
+        VMSTATE_BOOL(stereo, ESChan),
+        VMSTATE_BOOL(swap, ESChan),
+        VMSTATE_UINT32(rate, ESChan),
+        VMSTATE_UINT32(block, ESChan),
+        VMSTATE_UINT32(left, ESChan),
+        VMSTATE_UINT32(phase, ESChan),
+        VMSTATE_INT16_ARRAY(prev, ESChan, 2),
+        VMSTATE_INT16_ARRAY(cur, ESChan, 2),
+        VMSTATE_BOOL(primed, ESChan),
+        VMSTATE_UINT32(lead, ESChan),
+        VMSTATE_INT64(t0, ESChan),
+        VMSTATE_UINT64(x0, ESChan),
+        VMSTATE_UINT64(xfer, ESChan),
+        VMSTATE_INT64(paused_at, ESChan),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_es1869 = {
     .name = "es1869",
     .version_id = 1,
@@ -634,8 +1785,6 @@ static const VMStateDescription vmstate_es1869 = {
         VMSTATE_UINT8(bkey_pos, ES1869State),
         VMSTATE_UINT8(bkey_addr_lo, ES1869State),
         VMSTATE_UINT8(reset_state, ES1869State),
-        VMSTATE_UINT8(mixer_index, ES1869State),
-        VMSTATE_UINT8(mixer_id_pos, ES1869State),
         VMSTATE_BUFFER(out_fifo, ES1869State),
         VMSTATE_UINT8(out_len, ES1869State),
         VMSTATE_UINT8(out_pos, ES1869State),
@@ -644,11 +1793,34 @@ static const VMStateDescription vmstate_es1869 = {
         VMSTATE_UINT8(cmd_have, ES1869State),
         VMSTATE_BUFFER(cmd_args, ES1869State),
         VMSTATE_BOOL(extended, ES1869State),
+        VMSTATE_BOOL(speaker, ES1869State),
+        VMSTATE_BUFFER(ctl, ES1869State),
+        VMSTATE_UINT8(tconst, ES1869State),
+        VMSTATE_BOOL(tconst_15, ES1869State),
+        VMSTATE_UINT16(blksize, ES1869State),
+        VMSTATE_UINT8(gain, ES1869State),
+        VMSTATE_UINT8(test_reg, ES1869State),
+        VMSTATE_UINT8(pm_gpo, ES1869State),
+        VMSTATE_UINT8(power, ES1869State),
+        VMSTATE_BOOL(a1_irq_compat, ES1869State),
+        VMSTATE_BOOL(a1_irq_ext, ES1869State),
+        VMSTATE_UINT8(mixer_index, ES1869State),
+        VMSTATE_UINT8(mixer_id_pos, ES1869State),
+        VMSTATE_BUFFER(mixer, ES1869State),
+        VMSTATE_STRUCT(a1, ES1869State, 1, vmstate_es_chan, ESChan),
+        VMSTATE_STRUCT(a2, ES1869State, 1, vmstate_es_chan, ESChan),
+        VMSTATE_TIMER_PTR(silence_timer, ES1869State),
+        VMSTATE_TIMER_PTR(pace_timer, ES1869State),
+        VMSTATE_BUFFER(mpu_rx, ES1869State),
+        VMSTATE_UINT8(mpu_rx_len, ES1869State),
+        VMSTATE_UINT8(mpu_rx_pos, ES1869State),
+        VMSTATE_BOOL(mpu_uart, ES1869State),
         VMSTATE_END_OF_LIST()
     }
 };
 
 static const Property es1869_properties[] = {
+    DEFINE_AUDIO_PROPERTIES(ES1869State, audio_be),
     DEFINE_PROP_UINT8("x-e7-version", ES1869State, e7_version, 0x0b),
 };
 
