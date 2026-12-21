@@ -117,11 +117,29 @@ jobs:
           # libsndio.so.7 couldn't start it), except the ones the host has to
           # provide for itself: glibc, the C++ runtime, and the graphics,
           # sound-server and session stacks that talk to its drivers/daemons.
-          HOST='/(ld-linux[^/]*|lib(c|m|dl|rt|pthread|resolv|util|anl|gcc_s|stdc\+\+)|libGL[^/]*|libEGL|libOpenGL|libgbm|libdrm[^/]*|libvulkan|libX11[^/]*|libxcb[^/]*|libXau|libXdmcp|libwayland[^/]*|libasound|libpulse[^/]*|libpipewire[^/]*|libdbus-1|libsystemd|libudev|libfontconfig|libfreetype|libexpat|libz)\.so'
-          for f in dist/libexec/*; do ldd "$f"; done | awk '$3 ~ /^\// {print $3}' | sort -u | grep -Ev "$HOST" | xargs -r cp -L -t dist/lib/
+          # Never shipped: glibc and the C++ runtime (lib/runtime/ has those, for
+          # old hosts) and the GPU's own libraries, which must be the host's.
+          # The rest of what a desktop supplies goes in lib/fallback/<soname>/,
+          # used only where the host lacks it: a host's GPU drivers need its
+          # own (newer) X11, xcb and Wayland libraries.
+          NEVER='/(ld-linux[^/]*|lib(c|m|dl|rt|pthread|resolv|util|anl|gcc_s|stdc\+\+)|libGL[^/]*|libEGL|libOpenGL|libvulkan)\.so'
+          HOST='/(libgbm|libdrm[^/]*|libX11[^/]*|libxcb[^/]*|libXau|libXdmcp|libwayland[^/]*|libasound|libpulse[^/]*|libpipewire[^/]*|libdbus-1|libsystemd|libudev|libfontconfig|libfreetype|libexpat|libz)\.so'
+          for f in dist/libexec/*; do ldd "$f"; done | awk '$3 ~ /^\// {print $3}' | sort -u | grep -Ev "$NEVER" > libs.txt
+          grep -Ev "$HOST" libs.txt | xargs -r cp -L -t dist/lib/
+          grep -E "$HOST" libs.txt | while read -r l; do
+            mkdir -p "dist/lib/fallback/${l##*/}" && cp -L "$l" "dist/lib/fallback/${l##*/}/"
+            r=$(readlink -f "$l") && echo "${r##*/}" > "dist/lib/fallback/${l##*/}/.version"
+          done
           patchelf --set-rpath '$ORIGIN/../lib' dist/libexec/*
           find dist/lib -maxdepth 1 -type f -exec patchelf --set-rpath '$ORIGIN' {} \;
-          ls dist/lib
+          find dist/lib/fallback -type f -exec patchelf --set-rpath '$ORIGIN/../..' {} \;
+          # each fallback's own glibc need, which the launcher adds when it uses it
+          # (.version, from above: the file name with its full version, which it
+          # compares with the host's)
+          for d in dist/lib/fallback/*; do
+            objdump -T "$d"/* | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n1 > "$d/.glibc"
+          done
+          ls dist/lib dist/lib/fallback
           # For hosts older than the glibc this needs: Debian 12's loader, glibc
           # and C++ runtime, which bin/'s launcher uses only there (a newer host
           # keeps its own, so its newer GPU drivers still load)
