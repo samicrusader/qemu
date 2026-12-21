@@ -93,6 +93,13 @@ if host_os == 'darwin' and \
   all_languages += ['objc']
   objc = meson.get_compiler('objc')
 endif
+# the ImGui display's Metal renderer (ui/imgui/*.mm)
+if host_os == 'darwin' and 'cpp' in all_languages and \
+   not get_option('imgui').disabled() and \
+   add_languages('objcpp', required: false, native: false)
+  all_languages += ['objcpp']
+  objcpp = meson.get_compiler('objcpp')
+endif
 
 have_rust = add_languages('rust', native: false,
     required: get_option('rust').disable_auto_if(not have_system))
@@ -789,6 +796,13 @@ if 'objc' in all_languages
   # Note sanitizer flags are not applied to Objective-C sources!
   add_project_arguments(objc.get_supported_arguments(qemu_common_flags + warn_flags),
                         native: false, language: 'objc')
+endif
+if 'objcpp' in all_languages
+  # ARC: the Metal objects are retained and released by the compiler
+  add_project_arguments(objcpp.get_supported_arguments(
+                          ['-std=gnu++17', '-fobjc-arc'] + qemu_common_flags +
+                          qemu_cxxflags + warn_flags),
+                        native: false, language: 'objcpp')
 endif
 if host_os == 'linux'
   add_project_arguments('-isystem', meson.current_source_dir() / 'linux-headers',

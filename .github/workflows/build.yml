@@ -5,7 +5,9 @@
 # bin/ on Linux/macOS, bin/qemu-bundle/share/ on Windows (each job asks the
 # binary with -L help, and fails if it would look anywhere else).
 # Linux and macOS come as a .tar.gz inside the artifact zip, which would drop
-# the executable bit.  Every platform carries the libraries it was built
+# the executable bit.  On Linux, bin/ holds launchers for libexec/'s binaries
+# that fall back to a bundled glibc on hosts older than Debian 12
+# (.github/linux/launcher.sh).  Every platform carries the libraries it was built
 # against in the folder (Windows next to the .exe, Linux/macOS in lib/), except
 # what the host OS must supply itself.
 name: build
@@ -84,37 +86,68 @@ jobs:
   linux:
     name: Linux x64
     runs-on: ubuntu-24.04
+    # Built in Debian 12, so the binaries ask for its glibc (2.36), not Ubuntu
+    # 24.04's 2.39.  Debian 11 (2.31) can't build this tree: its GCC 10 has
+    # no C++23, which meson.build asks for (cpp_std=gnu++23).
+    container: debian:12
     steps:
-      - uses: actions/checkout@v5
       - name: dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential ninja-build \
-            pkg-config python3-venv flex bison libglib2.0-dev libpixman-1-dev \
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ninja-build \
+            pkg-config flex bison git ca-certificates curl libglib2.0-dev libpixman-1-dev \
             libsdl2-dev libgtk-3-dev libslirp-dev libepoxy-dev libzstd-dev patchelf
+          # configure wants Python 3.12+ and Debian 12 has 3.11: a standalone
+          # one (uv), used only to build (meson, QAPI), never shipped
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          "$HOME/.local/bin/uv" python install 3.12
+          echo "PYTHON=$("$HOME/.local/bin/uv" python find 3.12)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v5
       - name: configure
         # no JACK: its client library has to match the host's JACK server
-        run: mkdir build && cd build && ../configure --target-list="$TARGETS" $COMMON --enable-gtk --enable-kvm --disable-jack
+        run: mkdir build && cd build && ../configure --python="$PYTHON" --target-list="$TARGETS" $COMMON --enable-gtk --enable-kvm --disable-jack
       - name: build
         run: ninja -C build qemu-system-i386 qemu-system-x86_64 qemu-img
       - name: collect
         run: |
-          mkdir -p dist/bin dist/lib pkg
-          cp build/qemu-system-i386 build/qemu-system-x86_64 build/qemu-img dist/bin/
+          mkdir -p dist/bin dist/libexec dist/lib/runtime/glibc dist/lib/runtime/cxx pkg
+          cp build/qemu-system-i386 build/qemu-system-x86_64 build/qemu-img dist/libexec/
           DATADIR=dist/share/qemu; eval "$SHARE"
-          # Ubuntu's libraries go along in lib/ (a distro without, say,
+          # Debian's libraries go along in lib/ (a distro without, say,
           # libsndio.so.7 couldn't start it), except the ones the host has to
           # provide for itself: glibc, the C++ runtime, and the graphics,
           # sound-server and session stacks that talk to its drivers/daemons.
-          # Still needs glibc 2.39+ (Ubuntu 24.04's).
           HOST='/(ld-linux[^/]*|lib(c|m|dl|rt|pthread|resolv|util|anl|gcc_s|stdc\+\+)|libGL[^/]*|libEGL|libOpenGL|libgbm|libdrm[^/]*|libvulkan|libX11[^/]*|libxcb[^/]*|libXau|libXdmcp|libwayland[^/]*|libasound|libpulse[^/]*|libpipewire[^/]*|libdbus-1|libsystemd|libudev|libfontconfig|libfreetype|libexpat|libz)\.so'
-          for f in dist/bin/*; do ldd "$f"; done | awk '$3 ~ /^\// {print $3}' | sort -u | grep -Ev "$HOST" | xargs -r cp -L -t dist/lib/
-          patchelf --set-rpath '$ORIGIN/../lib' dist/bin/*
-          for l in dist/lib/*; do patchelf --set-rpath '$ORIGIN' "$l"; done
+          for f in dist/libexec/*; do ldd "$f"; done | awk '$3 ~ /^\// {print $3}' | sort -u | grep -Ev "$HOST" | xargs -r cp -L -t dist/lib/
+          patchelf --set-rpath '$ORIGIN/../lib' dist/libexec/*
+          find dist/lib -maxdepth 1 -type f -exec patchelf --set-rpath '$ORIGIN' {} \;
           ls dist/lib
-          got=$(dist/bin/qemu-system-x86_64 -L help | tail -n1)
-          [ "$(realpath -m "$got")" = "$(realpath "$DATADIR")" ] || { echo "QEMU looks in $got"; exit 1; }
-          tar -C dist -czf pkg/qemu-linux-x64.tar.gz bin lib share
+          # For hosts older than the glibc this needs: Debian 12's loader, glibc
+          # and C++ runtime, which bin/'s launcher uses only there (a newer host
+          # keeps its own, so its newer GPU drivers still load)
+          for l in ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 \
+                   librt.so.1 libresolv.so.2 libutil.so.1 libanl.so.1; do
+            cp -L "/lib/x86_64-linux-gnu/$l" dist/lib/runtime/glibc/
+          done
+          cp -L /lib/x86_64-linux-gnu/libstdc++.so.6 /lib/x86_64-linux-gnu/libgcc_s.so.1 dist/lib/runtime/cxx/
+          libs=$(find dist/libexec dist/lib -maxdepth 1 -type f)
+          GLIBC=$(objdump -T $libs 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n1)
+          GLIBCXX=$(objdump -T $libs 2>/dev/null | grep -o 'GLIBCXX_[0-9.]*' | sed 's/GLIBCXX_//' | sort -uV | tail -n1)
+          echo "the host's own glibc is used from $GLIBC up, its libstdc++ from GLIBCXX_$GLIBCXX"
+          for b in dist/libexec/*; do
+            sed -e "s/@GLIBC@/$GLIBC/g" -e "s/@GLIBCXX@/$GLIBCXX/g" .github/linux/launcher.sh > "dist/bin/${b##*/}"
+            chmod 755 "dist/bin/${b##*/}"
+          done
+          # both ways must start and find the data files
+          want=$(realpath "$DATADIR")
+          for m in host bundled; do
+            QEMU_PORTABLE=$m dist/bin/qemu-img --version | head -n1
+            QEMU_PORTABLE=$m dist/bin/qemu-system-x86_64 -machine help > /dev/null
+            QEMU_PORTABLE=$m dist/bin/qemu-system-x86_64 -L help | while read -r d; do realpath -m "$d"; done | grep -qx "$want" \
+              || { echo "$m: QEMU doesn't look in $want"; QEMU_PORTABLE=$m dist/bin/qemu-system-x86_64 -L help; exit 1; }
+            echo "$m: ok"
+          done
+          tar -C dist -czf pkg/qemu-linux-x64.tar.gz bin libexec lib share
       - uses: actions/upload-artifact@v4
         with:
           name: qemu-linux-x64-${{ github.sha }}
@@ -166,6 +199,24 @@ jobs:
           dylibbundler -of -cd -b -d dist/lib -p @executable_path/../lib/ \
             -s /opt/homebrew/lib -s /opt/local/lib \
             -x dist/bin/qemu-system-i386 -x dist/bin/qemu-system-x86_64 -x dist/bin/qemu-img < /dev/null
+          # Homebrew's SDL2 is sdl2-compat, which dlopen()s libSDL3.0.dylib
+          # (from @loader_path first), so nothing above saw it
+          for d in /opt/homebrew/lib /opt/local/lib; do
+            if [ -f "$d/libSDL3.0.dylib" ]; then
+              cp "$d/libSDL3.0.dylib" dist/lib/ && chmod u+w dist/lib/libSDL3.0.dylib
+              install_name_tool -id @executable_path/../lib/libSDL3.0.dylib dist/lib/libSDL3.0.dylib
+              break
+            fi
+          done
+          # dylibbundler adds its rpath once per -x, and dyld refuses to load
+          # a binary with a duplicate LC_RPATH: keep one
+          for f in dist/bin/* dist/lib/*.dylib; do
+            n=$(otool -l "$f" | grep -c 'path @executable_path/../lib/ ' || true)
+            while [ "$n" -gt 1 ]; do
+              install_name_tool -delete_rpath @executable_path/../lib/ "$f"
+              n=$((n - 1))
+            done
+          done
           # rewriting broke the signatures (arm64 kills unsigned code): sign
           # ad hoc again, the system emulators with the HVF entitlement
           for l in dist/lib/*.dylib; do codesign --force -s - "$l"; done
