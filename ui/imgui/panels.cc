@@ -1563,6 +1563,12 @@ static void panel_settings()
             }
         }
         dashed_rule();
+        label("renderer");
+        cute(s.renderer.c_str(), ink_soft, px::body);
+#ifdef __APPLE__
+        cute("QEMU_IMGUI_RENDERER=gl or metal picks it", ink_soft, px::body);
+#endif
+        dashed_rule();
         label("fonts");
         {
             /* one line a face: its role, the file, and the path on hover */
