@@ -1,6 +1,9 @@
 # Build qemu-system-{i386,x86_64} on every push (no releases yet).
 # Windows x64 (MSYS2 UCRT64, the same toolchain as BoRyeon), Linux x64,
-# macOS arm64 and macOS x86_64. The binaries are kept as artifacts for 14 days.
+# macOS arm64 and macOS x86_64. The binaries are kept as artifacts for 14 days,
+# laid out as bin/ + share/qemu/ (QEMU finds its data files relative to bin/).
+# Linux and macOS come as a .tar.gz inside the artifact zip, which would drop
+# the executable bit; their shared libraries are not bundled.
 name: build
 
 on:
@@ -21,6 +24,13 @@ env:
   TARGETS: i386-softmmu,x86_64-softmmu
   # every platform: ImGui (the fork's default display) is required, not optional
   COMMON: --enable-imgui --enable-sdl --enable-slirp --disable-docs --disable-werror --disable-debug-info
+  # QEMU's own firmware and keymaps for share/qemu (not the EDK2 images, which
+  # are hundreds of MB the x86 targets don't use); the board ROMs the fork's
+  # machines want (AP500, NV4 VBIOS...) are the user's, given with -L.
+  SHARE: >-
+    mkdir -p dist/share/qemu &&
+    find pc-bios -maxdepth 1 -type f \( -name '*.bin' -o -name '*.rom' \) -exec cp {} dist/share/qemu/ \; &&
+    cp -R pc-bios/keymaps dist/share/qemu/
 
 jobs:
   windows:
@@ -45,10 +55,14 @@ jobs:
         run: ninja -C build qemu-system-i386.exe qemu-system-x86_64.exe qemu-img.exe
       - name: collect
         run: |
-          mkdir dist
-          cp build/qemu-system-i386.exe build/qemu-system-x86_64.exe build/qemu-img.exe dist/
-          # the UCRT64 DLLs the binaries load, so the folder runs on its own
-          for f in dist/*.exe; do ldd "$f"; done | awk '/ucrt64/ {print $3}' | sort -u | xargs -r cp -t dist/
+          mkdir -p dist/bin
+          cp build/qemu-system-i386.exe build/qemu-system-x86_64.exe build/qemu-img.exe dist/bin/
+          # the UCRT64 DLLs the binaries link, so the folder runs on its own
+          for f in dist/bin/*.exe; do ldd "$f"; done | awk '/ucrt64/ {print $3}' | sort -u | xargs -r cp -t dist/bin/
+          # MSYS2's SDL2.dll is sdl2-compat, which loads SDL3.dll at run time,
+          # so ldd never lists it ("Failed loading SDL3 library")
+          if [ -f /ucrt64/bin/SDL3.dll ]; then cp /ucrt64/bin/SDL3.dll dist/bin/; fi
+          eval "$SHARE"
       - uses: actions/upload-artifact@v4
         with:
           name: qemu-windows-x64-${{ github.sha }}
@@ -71,11 +85,15 @@ jobs:
       - name: build
         run: ninja -C build qemu-system-i386 qemu-system-x86_64 qemu-img
       - name: collect
-        run: mkdir dist && cp build/qemu-system-i386 build/qemu-system-x86_64 build/qemu-img dist/
+        run: |
+          mkdir -p dist/bin pkg
+          cp build/qemu-system-i386 build/qemu-system-x86_64 build/qemu-img dist/bin/
+          eval "$SHARE"
+          tar -C dist -czf pkg/qemu-linux-x64.tar.gz bin share
       - uses: actions/upload-artifact@v4
         with:
           name: qemu-linux-x64-${{ github.sha }}
-          path: dist/
+          path: pkg/
           retention-days: 14
 
   macos:
@@ -113,9 +131,13 @@ jobs:
       - name: build
         run: ninja -C build qemu-system-i386 qemu-system-x86_64 qemu-img
       - name: collect
-        run: mkdir dist && cp build/qemu-system-i386 build/qemu-system-x86_64 build/qemu-img dist/
+        run: |
+          mkdir -p dist/bin pkg
+          cp build/qemu-system-i386 build/qemu-system-x86_64 build/qemu-img dist/bin/
+          eval "$SHARE"
+          tar -C dist -czf pkg/qemu-macos-${{ matrix.arch }}.tar.gz bin share
       - uses: actions/upload-artifact@v4
         with:
           name: qemu-macos-${{ matrix.arch }}-${{ github.sha }}
-          path: dist/
+          path: pkg/
           retention-days: 14
