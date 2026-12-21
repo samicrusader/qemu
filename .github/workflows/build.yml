@@ -7,7 +7,8 @@
 # Linux and macOS come as a .tar.gz inside the artifact zip, which would drop
 # the executable bit.  On Linux, bin/ holds launchers for libexec/'s binaries
 # that fall back to a bundled glibc on hosts older than Debian 12
-# (.github/linux/launcher.sh).  Every platform carries the libraries it was built
+# (.github/linux/launcher.sh); the same tree also comes as QEMU-x86_64.AppImage
+# (.github/linux/AppRun.sh).  Every platform carries the libraries it was built
 # against in the folder (Windows next to the .exe, Linux/macOS in lib/), except
 # what the host OS must supply itself.
 name: build
@@ -80,6 +81,82 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: qemu-windows-x64-${{ github.sha }}
+          path: dist/
+          retention-days: 14
+
+  windows-static:
+    # One .exe per program that needs nothing beyond Windows itself: every
+    # library linked in. MSYS2's SDL2 is sdl2-compat, which always loads
+    # SDL3.dll at run time, so the real SDL2 is built here as a static
+    # library; GTK3's static archives need .github/windows/gtk-static.sh.
+    # MSYS2 has no static usbredir, and GnuTLS/nettle are left out as in the
+    # regular build (not installed there).
+    name: Windows x64 static (${{ matrix.ui }})
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { ui: imgui-sdl, gtk: --disable-gtk, pkgs: '' }
+          - { ui: imgui-sdl-gtk3, gtk: --enable-gtk, pkgs: 'gtk3:p' }
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      SDL2: 2.32.10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: git diffutils
+          pacboy: >-
+            toolchain:p ninja:p pkgconf:p python:p python-setuptools:p cmake:p
+            glib2:p pixman:p libslirp:p libepoxy:p zstd:p ${{ matrix.pkgs }}
+      - name: SDL2 (static, from source)
+        run: |
+          curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-$SDL2/SDL2-$SDL2.tar.gz" | tar -xz
+          cmake -S "SDL2-$SDL2" -B sdl2-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TEST=OFF -DCMAKE_INSTALL_PREFIX="$PWD/sdl2"
+          cmake --build sdl2-build
+          cmake --install sdl2-build
+      - name: GTK3 (static)
+        if: matrix.gtk == '--enable-gtk'
+        # MSYS2's static GTK archives call GLib & co. through DLL imports
+        run: sh .github/windows/gtk-static.sh gtk-imp
+      - name: configure
+        # (only GLib's .pc sets its *_STATIC_COMPILATION: without the others,
+        # GObject's, GIO's and GModule's headers declare DLL imports)
+        run: |
+          export PKG_CONFIG_PATH="$(cygpath -m "$PWD/sdl2/lib/pkgconfig")"
+          if [ -d gtk-imp ]; then PKG_CONFIG_PATH="$(cygpath -m "$PWD/gtk-imp/lib/pkgconfig");$PKG_CONFIG_PATH"; fi
+          mkdir build && cd build && ../configure --target-list="$TARGETS" $COMMON \
+            ${{ matrix.gtk }} --enable-whpx --static \
+            --disable-usb-redir --disable-gnutls --disable-nettle --disable-gcrypt \
+            --extra-cflags="-DGOBJECT_STATIC_COMPILATION -DGIO_STATIC_COMPILATION -DGMODULE_STATIC_COMPILATION"
+      - name: build
+        run: ninja -C build qemu-system-i386.exe qemu-system-x86_64.exe qemu-img.exe
+      - name: collect
+        run: |
+          mkdir -p dist/bin
+          cp build/qemu-system-i386.exe build/qemu-system-x86_64.exe build/qemu-img.exe dist/bin/
+          # nothing but Windows' own DLLs (and the UCRT, part of Windows 10+)
+          bad=$(for f in dist/bin/*.exe; do objdump -p "$f" | sed -n 's/^\s*DLL Name: //p'; done | sort -u |
+                grep -viE '^(api-ms-win-|kernel32|user32|gdi32|advapi32|shell32|ole32|oleaut32|comdlg32|comctl32|imm32|winmm|version|setupapi|ws2_32|iphlpapi|bcrypt|crypt32|secur32|wldap32|dwmapi|uxtheme|shlwapi|usp10|msimg32|winspool|dnsapi|ntdll|opengl32|hid|cfgmgr32|dxgi|d3d|d2d1|dwrite|gdiplus|windowscodecs|dinput8|xinput|mpr|netapi32|userenv|rpcrt4|powrprof)' || true)
+          [ -z "$bad" ] || { echo "linked to DLLs that don't come with Windows: $bad"; exit 1; }
+          # the data files, where the binary asks for them (as in the DLL build)
+          mkdir -p dist/bin/qemu-bundle
+          DATADIR=$(cygpath -u "$(dist/bin/qemu-system-x86_64.exe -L help | tail -n1 | tr -d '\r')")
+          case "$DATADIR" in */dist/bin/*) ;; *) echo "QEMU looks in $DATADIR"; exit 1 ;; esac
+          echo "data dir: $DATADIR"
+          eval "$SHARE"
+          # (GTK runs without gdk-pixbuf's loaders, schemas or an icon theme
+          # beside it: MSYS2's loaders are DLLs, which a static GTK can't use,
+          # so it decodes no PNG/JPEG theme icons; QEMU's window uses none)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qemu-windows-x64-static-${{ matrix.ui }}-${{ github.sha }}
           path: dist/
           retention-days: 14
 
@@ -166,6 +243,31 @@ jobs:
             echo "$m: ok"
           done
           tar -C dist -czf pkg/qemu-linux-x64.tar.gz bin libexec lib share
+      - name: AppImage
+        env:
+          APPIMAGETOOL: 1.9.0
+          # no FUSE in a container: appimagetool and the result unpack themselves
+          APPIMAGE_EXTRACT_AND_RUN: 1
+        run: |
+          # the same tree under usr/, entered through AppRun, which picks the
+          # program by the name it was started as or its first word
+          mkdir -p AppDir/usr
+          cp -a dist/. AppDir/usr/
+          cp .github/linux/AppRun.sh AppDir/AppRun && chmod 755 AppDir/AppRun
+          cp ui/icons/qemu_256x256.png AppDir/qemu.png
+          printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=QEMU' \
+            'Comment=Machine emulator' 'Exec=qemu-system-x86_64' 'Icon=qemu' \
+            'Categories=System;Emulator;' 'Terminal=false' > AppDir/qemu.desktop
+          curl -fsSL -o appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/$APPIMAGETOOL/appimagetool-x86_64.AppImage"
+          chmod 755 appimagetool
+          ARCH=x86_64 ./appimagetool --no-appstream AppDir pkg/QEMU-x86_64.AppImage
+          a=pkg/QEMU-x86_64.AppImage
+          [ "$($a --appimage-programs)" = "qemu-img qemu-system-i386 qemu-system-x86_64" ]
+          $a qemu-img --version
+          $a -machine help > /dev/null
+          $a -L help | while read -r d; do realpath -m "$d"; done | grep -q '/usr/share/qemu$' \
+            || { echo "AppImage: no data dir"; $a -L help; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
           name: qemu-linux-x64-${{ github.sha }}
@@ -217,15 +319,21 @@ jobs:
           dylibbundler -of -cd -b -d dist/lib -p @executable_path/../lib/ \
             -s /opt/homebrew/lib -s /opt/local/lib \
             -x dist/bin/qemu-system-i386 -x dist/bin/qemu-system-x86_64 -x dist/bin/qemu-img < /dev/null
-          # Homebrew's SDL2 is sdl2-compat, which dlopen()s libSDL3.0.dylib
-          # (from @loader_path first), so nothing above saw it
-          for d in /opt/homebrew/lib /opt/local/lib; do
-            if [ -f "$d/libSDL3.0.dylib" ]; then
-              cp "$d/libSDL3.0.dylib" dist/lib/ && chmod u+w dist/lib/libSDL3.0.dylib
-              install_name_tool -id @executable_path/../lib/libSDL3.0.dylib dist/lib/libSDL3.0.dylib
-              break
-            fi
-          done
+          # Homebrew's SDL2 is sdl2-compat, which dlopen()s SDL3, so nothing
+          # above saw it. It asks for @loader_path/libSDL3.dylib (no version
+          # in the name), and with no SDL3 it puts up a dialog and waits.
+          if strings dist/lib/libSDL2-2.0.0.dylib | grep -q 'libSDL3\.dylib'; then
+            for d in /opt/homebrew/lib /opt/local/lib; do
+              if [ -f "$d/libSDL3.dylib" ]; then
+                cp -L "$d/libSDL3.dylib" dist/lib/libSDL3.dylib && chmod u+w dist/lib/libSDL3.dylib
+                install_name_tool -id @executable_path/../lib/libSDL3.dylib dist/lib/libSDL3.dylib
+                break
+              fi
+            done
+            [ -f dist/lib/libSDL3.dylib ] || { echo "sdl2-compat without SDL3"; exit 1; }
+            otool -L dist/lib/libSDL3.dylib | tail -n +2 | grep -v '/System/\|/usr/lib/\|@executable_path' \
+              && { echo "SDL3 needs libraries not bundled"; exit 1; } || true
+          fi
           # dylibbundler adds its rpath once per -x, and dyld refuses to load
           # a binary with a duplicate LC_RPATH: keep one
           for f in dist/bin/* dist/lib/*.dylib; do
@@ -241,7 +349,8 @@ jobs:
           codesign --force -s - dist/bin/qemu-img
           for b in dist/bin/qemu-system-*; do codesign --force -s - --entitlements accel/hvf/entitlements.plist "$b"; done
           ls dist/lib
-          got=$(dist/bin/qemu-system-x86_64 -L help | tail -n1)
+          # (a watchdog: a library that waits on a dialog would hang the job)
+          got=$(perl -e 'alarm 120; exec @ARGV' dist/bin/qemu-system-x86_64 -L help | tail -n1)
           [ "$(cd "$got" && pwd -P)" = "$(cd "$DATADIR" && pwd -P)" ] || { echo "QEMU looks in $got"; exit 1; }
           tar -C dist -czf pkg/qemu-macos-${{ matrix.arch }}.tar.gz bin lib share
       - uses: actions/upload-artifact@v4
