@@ -178,7 +178,7 @@ jobs:
           apt-get install -y --no-install-recommends build-essential ninja-build \
             pkg-config flex bison git ca-certificates curl libglib2.0-dev libpixman-1-dev \
             libsdl2-dev libgtk-3-dev libslirp-dev libepoxy-dev libzstd-dev patchelf \
-            file
+            file desktop-file-utils
           # configure wants Python 3.12+ and Debian 12 has 3.11: a standalone
           # one (uv), used only to build (meson, QAPI), never shipped
           curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -268,7 +268,7 @@ jobs:
           chmod 755 appimagetool
           ARCH=x86_64 ./appimagetool --no-appstream AppDir pkg/QEMU-x86_64.AppImage
           a=pkg/QEMU-x86_64.AppImage
-          [ "$($a --appimage-programs)" = "qemu-img qemu-system-i386 qemu-system-x86_64" ]
+          [ "$($a --programs)" = "qemu-img qemu-system-i386 qemu-system-x86_64" ]
           $a qemu-img --version
           $a -machine help > /dev/null
           $a -L help | while read -r d; do realpath -m "$d"; done | grep -q '/usr/share/qemu$' \
