@@ -1,9 +1,13 @@
 # Build qemu-system-{i386,x86_64} on every push (no releases yet).
 # Windows x64 (MSYS2 UCRT64, the same toolchain as BoRyeon), Linux x64,
 # macOS arm64 and macOS x86_64. The binaries are kept as artifacts for 14 days,
-# laid out as bin/ + share/qemu/ (QEMU finds its data files relative to bin/).
+# with QEMU's data files where the binary looks for them: share/qemu/ beside
+# bin/ on Linux/macOS, bin/qemu-bundle/share/ on Windows (each job asks the
+# binary with -L help, and fails if it would look anywhere else).
 # Linux and macOS come as a .tar.gz inside the artifact zip, which would drop
-# the executable bit; their shared libraries are not bundled.
+# the executable bit.  Every platform carries the libraries it was built
+# against in the folder (Windows next to the .exe, Linux/macOS in lib/), except
+# what the host OS must supply itself.
 name: build
 
 on:
@@ -28,9 +32,9 @@ env:
   # are hundreds of MB the x86 targets don't use); the board ROMs the fork's
   # machines want (AP500, NV4 VBIOS...) are the user's, given with -L.
   SHARE: >-
-    mkdir -p dist/share/qemu &&
-    find pc-bios -maxdepth 1 -type f \( -name '*.bin' -o -name '*.rom' \) -exec cp {} dist/share/qemu/ \; &&
-    cp -R pc-bios/keymaps dist/share/qemu/
+    mkdir -p "$DATADIR" &&
+    find pc-bios -maxdepth 1 -type f \( -name '*.bin' -o -name '*.rom' \) -exec cp {} "$DATADIR"/ \; &&
+    cp -R pc-bios/keymaps "$DATADIR"/
 
 jobs:
   windows:
@@ -62,6 +66,14 @@ jobs:
           # MSYS2's SDL2.dll is sdl2-compat, which loads SDL3.dll at run time,
           # so ldd never lists it ("Failed loading SDL3 library")
           if [ -f /ucrt64/bin/SDL3.dll ]; then cp /ucrt64/bin/SDL3.dll dist/bin/; fi
+          # The default prefix here is c:/, which QEMU's relocation can't use
+          # (it wants share/ after a separator), so the binary looks in c:/share.
+          # A qemu-bundle/ folder next to the .exe takes precedence, as in a
+          # build tree: create it, ask QEMU where its data dir now is, fill it.
+          mkdir -p dist/bin/qemu-bundle
+          DATADIR=$(cygpath -u "$(dist/bin/qemu-system-x86_64.exe -L help | tail -n1 | tr -d '\r')")
+          case "$DATADIR" in */dist/bin/qemu-bundle/*) ;; *) echo "QEMU looks in $DATADIR"; exit 1 ;; esac
+          echo "data dir: $DATADIR"
           eval "$SHARE"
       - uses: actions/upload-artifact@v4
         with:
@@ -79,17 +91,30 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential ninja-build \
             pkg-config python3-venv flex bison libglib2.0-dev libpixman-1-dev \
-            libsdl2-dev libgtk-3-dev libslirp-dev libepoxy-dev libzstd-dev
+            libsdl2-dev libgtk-3-dev libslirp-dev libepoxy-dev libzstd-dev patchelf
       - name: configure
-        run: mkdir build && cd build && ../configure --target-list="$TARGETS" $COMMON --enable-gtk --enable-kvm
+        # no JACK: its client library has to match the host's JACK server
+        run: mkdir build && cd build && ../configure --target-list="$TARGETS" $COMMON --enable-gtk --enable-kvm --disable-jack
       - name: build
         run: ninja -C build qemu-system-i386 qemu-system-x86_64 qemu-img
       - name: collect
         run: |
-          mkdir -p dist/bin pkg
+          mkdir -p dist/bin dist/lib pkg
           cp build/qemu-system-i386 build/qemu-system-x86_64 build/qemu-img dist/bin/
-          eval "$SHARE"
-          tar -C dist -czf pkg/qemu-linux-x64.tar.gz bin share
+          DATADIR=dist/share/qemu; eval "$SHARE"
+          # Ubuntu's libraries go along in lib/ (a distro without, say,
+          # libsndio.so.7 couldn't start it), except the ones the host has to
+          # provide for itself: glibc, the C++ runtime, and the graphics,
+          # sound-server and session stacks that talk to its drivers/daemons.
+          # Still needs glibc 2.39+ (Ubuntu 24.04's).
+          HOST='/(ld-linux[^/]*|lib(c|m|dl|rt|pthread|resolv|util|anl|gcc_s|stdc\+\+)|libGL[^/]*|libEGL|libOpenGL|libgbm|libdrm[^/]*|libvulkan|libX11[^/]*|libxcb[^/]*|libXau|libXdmcp|libwayland[^/]*|libasound|libpulse[^/]*|libpipewire[^/]*|libdbus-1|libsystemd|libudev|libfontconfig|libfreetype|libexpat|libz)\.so'
+          for f in dist/bin/*; do ldd "$f"; done | awk '$3 ~ /^\// {print $3}' | sort -u | grep -Ev "$HOST" | xargs -r cp -L -t dist/lib/
+          patchelf --set-rpath '$ORIGIN/../lib' dist/bin/*
+          for l in dist/lib/*; do patchelf --set-rpath '$ORIGIN' "$l"; done
+          ls dist/lib
+          got=$(dist/bin/qemu-system-x86_64 -L help | tail -n1)
+          [ "$(realpath -m "$got")" = "$(realpath "$DATADIR")" ] || { echo "QEMU looks in $got"; exit 1; }
+          tar -C dist -czf pkg/qemu-linux-x64.tar.gz bin lib share
       - uses: actions/upload-artifact@v4
         with:
           name: qemu-linux-x64-${{ github.sha }}
@@ -113,7 +138,7 @@ jobs:
       - uses: actions/checkout@v5
       - name: dependencies (Homebrew)
         if: matrix.pkg == 'brew'
-        run: brew install ninja pkgconf glib pixman sdl2 libepoxy libslirp zstd
+        run: brew install ninja pkgconf glib pixman sdl2 libepoxy libslirp zstd dylibbundler
       - name: dependencies (MacPorts)
         if: matrix.pkg == 'macports'
         env:
@@ -124,7 +149,7 @@ jobs:
           echo /opt/local/sbin >> "$GITHUB_PATH"
           echo /opt/local/bin >> "$GITHUB_PATH"
           sudo /opt/local/bin/port -N selfupdate
-          sudo /opt/local/bin/port -N install pkgconfig ninja glib2 libpixman libsdl2 libepoxy libslirp zstd
+          sudo /opt/local/bin/port -N install pkgconfig ninja glib2 libpixman libsdl2 libepoxy libslirp zstd dylibbundler
       - name: configure
         # hvf stays auto: it accelerates x86 targets only on the Intel runner
         run: mkdir build && cd build && ../configure --target-list="$TARGETS" $COMMON --enable-cocoa
@@ -132,10 +157,24 @@ jobs:
         run: ninja -C build qemu-system-i386 qemu-system-x86_64 qemu-img
       - name: collect
         run: |
-          mkdir -p dist/bin pkg
+          mkdir -p dist/bin dist/lib pkg
           cp build/qemu-system-i386 build/qemu-system-x86_64 build/qemu-img dist/bin/
-          eval "$SHARE"
-          tar -C dist -czf pkg/qemu-macos-${{ matrix.arch }}.tar.gz bin share
+          DATADIR=dist/share/qemu; eval "$SHARE"
+          # Homebrew's/MacPorts' dylibs go along in lib/, rewritten to
+          # @executable_path/../lib (stdin closed: dylibbundler asks for paths
+          # it can't find, and should fail instead of waiting)
+          dylibbundler -of -cd -b -d dist/lib -p @executable_path/../lib/ \
+            -s /opt/homebrew/lib -s /opt/local/lib \
+            -x dist/bin/qemu-system-i386 -x dist/bin/qemu-system-x86_64 -x dist/bin/qemu-img < /dev/null
+          # rewriting broke the signatures (arm64 kills unsigned code): sign
+          # ad hoc again, the system emulators with the HVF entitlement
+          for l in dist/lib/*.dylib; do codesign --force -s - "$l"; done
+          codesign --force -s - dist/bin/qemu-img
+          for b in dist/bin/qemu-system-*; do codesign --force -s - --entitlements accel/hvf/entitlements.plist "$b"; done
+          ls dist/lib
+          got=$(dist/bin/qemu-system-x86_64 -L help | tail -n1)
+          [ "$(cd "$got" && pwd -P)" = "$(cd "$DATADIR" && pwd -P)" ] || { echo "QEMU looks in $got"; exit 1; }
+          tar -C dist -czf pkg/qemu-macos-${{ matrix.arch }}.tar.gz bin lib share
       - uses: actions/upload-artifact@v4
         with:
           name: qemu-macos-${{ matrix.arch }}-${{ github.sha }}
