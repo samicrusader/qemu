@@ -1,4 +1,4 @@
-# Build qemu-system-{i386,x86_64} on every push (no releases yet).
+# Build qemu-system-{i386,x86_64} on every push to next (no releases yet).
 # Windows x64 (MSYS2 UCRT64, the same toolchain as BoRyeon), Linux x64,
 # macOS arm64 and macOS x86_64. The binaries are kept as artifacts for 14 days,
 # with QEMU's data files where the binary looks for them: share/qemu/ beside
@@ -13,11 +13,15 @@
 # what the host OS must supply itself.
 name: build
 
+# Only next (the integration branch, where everything else ends up) builds
+# on its own: a batch of merges up the branch tree pushes five branches at
+# once. Any other branch builds when asked (Actions > build > Run workflow).
 on:
   push:
-    branches: ['**']
+    branches: [next]
     paths-ignore: ['**.md', 'docs/**', '.idea/**']
   pull_request:
+    branches: [next]
   workflow_dispatch:
 
 concurrency:
@@ -173,7 +177,8 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends build-essential ninja-build \
             pkg-config flex bison git ca-certificates curl libglib2.0-dev libpixman-1-dev \
-            libsdl2-dev libgtk-3-dev libslirp-dev libepoxy-dev libzstd-dev patchelf
+            libsdl2-dev libgtk-3-dev libslirp-dev libepoxy-dev libzstd-dev patchelf \
+            file
           # configure wants Python 3.12+ and Debian 12 has 3.11: a standalone
           # one (uv), used only to build (meson, QAPI), never shipped
           curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -269,6 +274,8 @@ jobs:
           $a -L help | while read -r d; do realpath -m "$d"; done | grep -q '/usr/share/qemu$' \
             || { echo "AppImage: no data dir"; $a -L help; exit 1; }
       - uses: actions/upload-artifact@v4
+        # (the tarball even if the AppImage failed)
+        if: ${{ !cancelled() }}
         with:
           name: qemu-linux-x64-${{ github.sha }}
           path: pkg/
