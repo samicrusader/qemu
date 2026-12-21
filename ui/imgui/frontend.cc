@@ -28,6 +28,9 @@
 #include "imgui_internal.h"     /* MovingWindow */
 #include "imgui_impl_opengl3.h"
 #include "imgui_impl_sdl2.h"
+#ifdef QIMGUI_METAL
+#include "render-metal.h"
+#endif
 
 #include "frontend.h"
 
@@ -408,19 +411,68 @@ void set_detached(int con, bool on)
 /* ------------------------------------------------------------------ */
 /* Textures                                                           */
 
+#ifdef QIMGUI_METAL
+/* upload() for the Metal renderer: the same textures, as MTLTextures */
+static bool upload_metal(int con)
+{
+    View &v = g_state.views[con];
+    QImguiFrame f;
+    QImguiCursor c;
+
+    if (qimgui_console_cursor(con, &c) && c.generation != v.cur_gen &&
+        c.pixels && c.width > 0 && c.height > 0) {
+        v.cur_tex = qimgui_metal_texture(v.cur_tex, c.width, c.height,
+                                         true, false);
+        qimgui_metal_texture_update(v.cur_tex, 0, 0, c.width, c.height,
+                                    c.pixels, c.width * 4);
+        v.cur_gen = c.generation;
+        v.cur_w = c.width;
+        v.cur_h = c.height;
+    }
+
+    if (!qimgui_console_take_frame(con, &f) || f.width <= 0 || f.height <= 0) {
+        return v.tex != 0;
+    }
+    if (f.generation != v.gen || f.width != v.w || f.height != v.h) {
+        /* the guest's X byte is junk: the texture reads alpha as 1 */
+        v.tex = qimgui_metal_texture(v.tex, f.width, f.height, f.bgra, true);
+        qimgui_metal_texture_update(v.tex, 0, 0, f.width, f.height,
+                                    f.pixels, f.stride);
+        v.last_update = ImGui::GetTime();
+        v.frames++;
+        v.w = f.width;
+        v.h = f.height;
+        v.gen = f.generation;
+    } else if (f.dirty_w > 0 && f.dirty_h > 0) {
+        qimgui_metal_texture_update(v.tex, f.dirty_x, f.dirty_y, f.dirty_w,
+                                    f.dirty_h, f.pixels, f.stride);
+        v.last_update = ImGui::GetTime();
+        v.frames++;
+    }
+    return true;
+}
+#endif
+
 bool upload(int con)
 {
     View &v = g_state.views[con];
     QImguiFrame f;
     QImguiCursor c;
     GLenum fmt;
+    GLuint name;
 
+#ifdef QIMGUI_METAL
+    if (g_state.metal) {
+        return upload_metal(con);
+    }
+#endif
     if (qimgui_console_cursor(con, &c) && c.generation != v.cur_gen &&
         c.pixels && c.width > 0 && c.height > 0) {
         if (!v.cur_tex) {
-            glGenTextures(1, &v.cur_tex);
+            glGenTextures(1, &name);
+            v.cur_tex = name;
         }
-        glBindTexture(GL_TEXTURE_2D, v.cur_tex);
+        glBindTexture(GL_TEXTURE_2D, (GLuint)v.cur_tex);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
@@ -441,9 +493,10 @@ bool upload(int con)
     glPixelStorei(GL_UNPACK_ROW_LENGTH, f.stride / 4);
     if (f.generation != v.gen || f.width != v.w || f.height != v.h) {
         if (!v.tex) {
-            glGenTextures(1, &v.tex);
+            glGenTextures(1, &name);
+            v.tex = name;
         }
-        glBindTexture(GL_TEXTURE_2D, v.tex);
+        glBindTexture(GL_TEXTURE_2D, (GLuint)v.tex);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -458,7 +511,7 @@ bool upload(int con)
         v.h = f.height;
         v.gen = f.generation;
     } else if (f.dirty_w > 0 && f.dirty_h > 0) {
-        glBindTexture(GL_TEXTURE_2D, v.tex);
+        glBindTexture(GL_TEXTURE_2D, (GLuint)v.tex);
         glPixelStorei(GL_UNPACK_SKIP_PIXELS, f.dirty_x);
         glPixelStorei(GL_UNPACK_SKIP_ROWS, f.dirty_y);
         glTexSubImage2D(GL_TEXTURE_2D, 0, f.dirty_x, f.dirty_y, f.dirty_w,
@@ -501,9 +554,12 @@ void draw_console(ImDrawList *dl, int con, ImVec2 a, ImVec2 b, bool smooth)
         dl->AddRectFilled(a, b, IM_COL32(0, 0, 0, 255));
         return;
     }
-    /* guests leave junk in the X byte: draw with blending off; the
-     * backend's sampler, not a texture parameter, picks the filter */
-    add_callback(dl, cb_blend_off);
+    /* guests leave junk in the X byte: draw with blending off (with
+     * Metal, the texture itself reads alpha as 1); the backend's
+     * sampler, not a texture parameter, picks the filter */
+    if (!g_state.metal) {
+        add_callback(dl, cb_blend_off);
+    }
     if (sampler) {
         add_callback(dl, sampler);
     }
@@ -1667,15 +1723,34 @@ extern "C" bool qimgui_ui_init(const QImguiOptions *o)
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
 
-    s.win = SDL_CreateWindow("qemu", SDL_WINDOWPOS_CENTERED,
-                             SDL_WINDOWPOS_CENTERED, 640, 480,
-                             SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE |
-                             SDL_WINDOW_HIDDEN
+    auto make_window = [&](Uint32 api) {
+        return SDL_CreateWindow("qemu", SDL_WINDOWPOS_CENTERED,
+                                SDL_WINDOWPOS_CENTERED, 640, 480,
+                                api | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN
 #ifdef __APPLE__
-                             /* a Retina drawable, not a 1x one blown up */
-                             | SDL_WINDOW_ALLOW_HIGHDPI
+                                /* a Retina drawable, not a 1x one blown up */
+                                | SDL_WINDOW_ALLOW_HIGHDPI
 #endif
-                             );
+                                );
+    };
+#ifdef QIMGUI_METAL
+    /* macOS: Metal when there is a device (QEMU_IMGUI_RENDERER=gl: GL) */
+    if (qimgui_metal_wanted()) {
+        s.win = make_window(SDL_WINDOW_METAL);
+        s.metal = s.win && qimgui_metal_create(s.win);
+        if (!s.metal) {
+            fprintf(stderr, "imgui: Metal: %s; using OpenGL\n",
+                    s.win ? "no layer" : SDL_GetError());
+            if (s.win) {
+                SDL_DestroyWindow(s.win);
+                s.win = nullptr;
+            }
+        }
+    }
+#endif
+    if (!s.win) {
+        s.win = make_window(SDL_WINDOW_OPENGL);
+    }
     if (!s.win) {
         fprintf(stderr, "imgui: window: %s\n", SDL_GetError());
         return false;
@@ -1683,7 +1758,8 @@ extern "C" bool qimgui_ui_init(const QImguiOptions *o)
 #ifdef _WIN32
     hook_install();
 #endif
-    s.gl = SDL_GL_CreateContext(s.win);
+    if (!s.metal) {
+        s.gl = SDL_GL_CreateContext(s.win);
     s.glsl = "#version 330 core";
     if (!s.gl) {
         /* an older driver: a 3.0 context with GLSL 1.30 */
@@ -1700,6 +1776,18 @@ extern "C" bool qimgui_ui_init(const QImguiOptions *o)
     }
     SDL_GL_MakeCurrent(s.win, s.gl);
     SDL_GL_SetSwapInterval(0);
+    {
+        const char *r = (const char *)glGetString(GL_RENDERER);
+        const char *ver = (const char *)glGetString(GL_VERSION);
+        s.renderer = std::string("OpenGL ") + (ver ? ver : "") +
+                     (r ? std::string(", ") + r : std::string());
+    }
+    }
+#ifdef QIMGUI_METAL
+    else {
+        s.renderer = std::string("Metal, ") + qimgui_metal_device_name();
+    }
+#endif
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -1718,8 +1806,16 @@ extern "C" bool qimgui_ui_init(const QImguiOptions *o)
     s.font_report = load_fonts(s.font_dir.empty() ? nullptr : s.font_dir.c_str(),
                                s.exe_dir.c_str(), s.set.ricky);
     apply_scale();
-    ImGui_ImplSDL2_InitForOpenGL(s.win, s.gl);
-    ImGui_ImplOpenGL3_Init(s.glsl.c_str());
+#ifdef QIMGUI_METAL
+    if (s.metal) {
+        ImGui_ImplSDL2_InitForMetal(s.win);
+        qimgui_metal_imgui_init();
+    } else
+#endif
+    {
+        ImGui_ImplSDL2_InitForOpenGL(s.win, s.gl);
+        ImGui_ImplOpenGL3_Init(s.glsl.c_str());
+    }
 #ifdef __APPLE__
     /* everything a frame needs is up now */
     qimgui_mac_keep_drawing(::qimgui_draw_frame);
@@ -1786,7 +1882,9 @@ void qimgui_draw_frame()
     if ((int)s.views.size() != qimgui_console_count()) {
         s.views.resize(qimgui_console_count());
     }
-    SDL_GL_MakeCurrent(s.win, s.gl);
+    if (!s.metal) {
+        SDL_GL_MakeCurrent(s.win, s.gl);
+    }
 
     /* upload what the guest drew; fit the window to a new mode */
     for (int i = 0; i < (int)s.views.size(); i++) {
@@ -1830,7 +1928,14 @@ void qimgui_draw_frame()
                                    s.exe_dir.c_str(), s.set.ricky);
         apply_scale();
     }
-    ImGui_ImplOpenGL3_NewFrame();
+#ifdef QIMGUI_METAL
+    if (s.metal) {
+        qimgui_metal_new_frame(!s.minimized);
+    } else
+#endif
+    {
+        ImGui_ImplOpenGL3_NewFrame();
+    }
     ImGui_ImplSDL2_NewFrame();
     ImGui::NewFrame();
 
@@ -1868,6 +1973,11 @@ void qimgui_draw_frame()
     }
     qimgui_unlock();
 
+#ifdef QIMGUI_METAL
+    if (s.metal) {
+        qimgui_metal_render(ImGui::GetDrawData());
+    } else
+#endif
     if (!s.minimized) {
         glViewport(0, 0,
                    (int)(io.DisplaySize.x * io.DisplayFramebufferScale.x),
@@ -1883,9 +1993,11 @@ void qimgui_draw_frame()
     hook_main_window();
 #endif
     ImGui::RenderPlatformWindowsDefault();
-    SDL_GL_MakeCurrent(s.win, s.gl);
-    if (!s.minimized) {
-        SDL_GL_SwapWindow(s.win);
+    if (!s.metal) {
+        SDL_GL_MakeCurrent(s.win, s.gl);
+        if (!s.minimized) {
+            SDL_GL_SwapWindow(s.win);
+        }
     }
     g_in_frame = false;
 }

@@ -197,6 +197,14 @@ if imgui.found()
                        'imgui/macos.m'),
                  dependency('appleframeworks',
                             modules: ['AppKit', 'UniformTypeIdentifiers']))
+    if 'objcpp' in all_languages
+      # Metal instead of Apple's OpenGL, which runs on top of it
+      imgui_ss.add(files('imgui/render-metal.mm',
+                         'imgui/imgui-backend-metal.mm'),
+                   declare_dependency(compile_args: ['-DQIMGUI_METAL']),
+                   dependency('appleframeworks',
+                              modules: ['Metal', 'QuartzCore']))
+    endif
   endif
   if host_os == 'windows'
     # IFileOpenDialog. The C++ files don't include qemu/osdep.h, so give them
