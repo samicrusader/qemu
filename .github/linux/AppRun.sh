@@ -6,6 +6,8 @@
 #   qemu-system-i386 -> QEMU.AppImage    (a link named after one: that one)
 #   QEMU.AppImage qemu-img info x.qcow2  (or the program as the first word)
 #   QEMU.AppImage -M hollywood ...       (otherwise qemu-system-x86_64)
+#   QEMU.AppImage --programs             (lists them; the AppImage runtime
+#                                         keeps every --appimage-* for itself)
 #
 # Without FUSE: QEMU.AppImage --appimage-extract-and-run [program] [args],
 # or APPIMAGE_EXTRACT_AND_RUN=1.
@@ -31,7 +33,7 @@ if ! name=$(pick "${ARGV0:-$0}"); then
 fi
 
 case $1 in
-    --appimage-programs)
+    --programs)
         echo "$progs"
         exit 0 ;;
 esac
