@@ -58,12 +58,13 @@ struct Settings {
     bool p_settings = false;
 };
 
-/* one console's GL state */
+/* one console's textures: a GL texture name, or a retained id<MTLTexture>
+ * with the Metal renderer (render-metal.h); 0 = none */
 struct View {
-    unsigned tex = 0;
+    uintptr_t tex = 0;
     int w = 0, h = 0;
     uint32_t gen = 0xffffffffu;
-    unsigned cur_tex = 0;
+    uintptr_t cur_tex = 0;
     uint32_t cur_gen = 0xffffffffu;
     int cur_w = 0, cur_h = 0;
     uint64_t frames = 0;        /* UI frames in which the guest drew   */
@@ -109,6 +110,8 @@ struct State {
     std::string glsl;
     SDL_Window *win = nullptr;
     void *gl = nullptr;
+    bool metal = false;         /* macOS: drawing with Metal, not GL    */
+    std::string renderer;       /* what draws, for the settings panel   */
     Settings set;
     float scale = 1.0f;
 
