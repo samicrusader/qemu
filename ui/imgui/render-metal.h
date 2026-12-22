@@ -29,10 +29,12 @@ bool qimgui_metal_create(SDL_Window *win);
 const char *qimgui_metal_device_name(void);
 /* ImGui's Metal backend; after ImGui_ImplSDL2_InitForMetal */
 bool qimgui_metal_imgui_init(void);
-/* before ImGui::NewFrame: the next drawable of the main window, unless
- * it isn't drawn this frame (minimised) */
+/* before ImGui::NewFrame (with the BQL): set ImGui's backend up for the
+ * main window, which this frame draws unless draw_main is false (minimised);
+ * this never waits */
 void qimgui_metal_new_frame(bool draw_main);
-/* the main window's draw data, presented; after ImGui::Render */
+/* after ImGui::Render, without the BQL: take the main window's next drawable
+ * (which can wait), draw draw_data into it and present it */
 void qimgui_metal_render(ImDrawData *draw_data);
 
 /*

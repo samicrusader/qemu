@@ -406,6 +406,8 @@ static void snapshots_menu()
 }
 
 /* the name box for a new snapshot: a small dialog of its own */
+static void center_on_main(ImGuiWindow *win, ImGuiCond cond);
+
 static void snapshot_name_dialog()
 {
     static int settle;
@@ -416,9 +418,8 @@ static void snapshot_name_dialog()
     }
     /* centred on the main window for the first few frames, while an
      * auto-sized window finds its size; movable after that */
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(),
-                            settle > 0 ? ImGuiCond_Always : ImGuiCond_Appearing,
-                            ImVec2(0.5f, 0.5f));
+    center_on_main(ImGui::FindWindowByName("save a snapshot##name"),
+                   settle > 0 ? ImGuiCond_Always : ImGuiCond_Appearing);
     if (ImGui::BeginPopupModal("save a snapshot##name", nullptr,
                                ImGuiWindowFlags_AlwaysAutoResize)) {
         label("name");
@@ -681,14 +682,35 @@ static bool glued(const char *name, ImGuiWindow **out)
     return g.glued;
 }
 
+/*
+ * In the middle of the main window, at a whole point. A window asked to be
+ * at x.5 is put at x by SDL, which reports the move; ImGui reads x back,
+ * and the next frame asks for x.5 again: on a Mac at a scaled resolution
+ * that was a move through the window server every frame for each centred
+ * panel (an auto-sizing one is often half a point off), which kept it
+ * busy and the UI waiting on it. So from the window's own size, rounded;
+ * only a window with no size yet (its first frame) goes by the pivot.
+ */
+static void center_on_main(ImGuiWindow *win, ImGuiCond cond)
+{
+    ImVec2 c = ImGui::GetMainViewport()->GetCenter();
+
+    if (win && win->Size.x > 0 && win->Size.y > 0) {
+        ImGui::SetNextWindowPos(ImVec2(std::round(c.x - win->Size.x * 0.5f),
+                                       std::round(c.y - win->Size.y * 0.5f)),
+                                cond);
+    } else {
+        ImGui::SetNextWindowPos(c, cond, ImVec2(0.5f, 0.5f));
+    }
+}
+
 static void place_center(const char *name, float w, float h)
 {
     ImGuiWindow *win;
 
     ImGui::SetNextWindowSize(ImVec2(S(w), S(h)), ImGuiCond_FirstUseEver);
     if (glued(name, &win)) {
-        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(),
-                                ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        center_on_main(win, ImGuiCond_Always);
     }
 }
 

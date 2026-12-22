@@ -933,6 +933,19 @@ static int find_isa_bus(Object *obj, void *opaque)
     return 0;
 }
 
+static bool post_card_lookup(void)
+{
+    bool ambiguous = false;
+
+    return object_resolve_path_type("", TYPE_POST_CARD, &ambiguous) ||
+           ambiguous;
+}
+
+/* a search of the whole QOM tree, which the menu bar's indicator asks for
+ * every frame: once a second is plenty for a card that only comes or goes
+ * with device_add/device_del (or the UI's own, below, which resets this) */
+static int64_t post_card_checked = INT64_MIN;
+
 bool qimgui_post_card_set(bool on)
 {
     Error *err = NULL;
@@ -941,6 +954,7 @@ bool qimgui_post_card_set(bool on)
         if (ui_post_card) {
             object_unparent(OBJECT(ui_post_card));
             ui_post_card = NULL;
+            post_card_checked = INT64_MIN;
         }
         return false;
     }
@@ -951,7 +965,7 @@ bool qimgui_post_card_set(bool on)
         if (!module_object_class_by_name(TYPE_POST_CARD)) {
             return false;
         }
-        if (qimgui_post_card_present()) {
+        if (post_card_lookup()) {
             return true;        /* the user's own card feeds the indicator */
         }
         object_child_foreach_recursive(object_get_root(), find_isa_bus, &bus);
@@ -964,16 +978,21 @@ bool qimgui_post_card_set(bool on)
             return false;
         }
         ui_post_card = dev;
+        post_card_checked = INT64_MIN;
     }
     return true;
 }
 
 bool qimgui_post_card_present(void)
 {
-    bool ambiguous = false;
+    static bool present;
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
 
-    return object_resolve_path_type("", TYPE_POST_CARD, &ambiguous) ||
-           ambiguous;
+    if (now - post_card_checked >= 1000) {
+        present = post_card_lookup();
+        post_card_checked = now;
+    }
+    return present;
 }
 
 size_t qimgui_post_history(QImguiPost *out, size_t max)
