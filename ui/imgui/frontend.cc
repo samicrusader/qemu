@@ -1066,7 +1066,8 @@ static void size_window(int w, int h)
     SDL_Rect r;
     int ww = w, wh = h;
     if (s.chrome) {
-        wh += (int)(menubar_height() + statusbar_height() +
+        wh += (int)((indicators_in_toolbar() ? 0 : menubar_height()) +
+                    statusbar_height() +
                     (s.set.toolbar ? toolbar_height() : 0));
     }
     if (SDL_GetDisplayUsableBounds(std::max(0, SDL_GetWindowDisplayIndex(s.win)),
@@ -1942,7 +1943,9 @@ void qimgui_draw_frame()
     native_menus_frame();
     s.hover = Target();
     if (s.chrome && !s.fullscreen) {
-        draw_menubar();
+        if (!indicators_in_toolbar()) {
+            draw_menubar();
+        }
         if (s.set.toolbar) {
             draw_toolbar();
         }

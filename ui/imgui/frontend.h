@@ -193,6 +193,7 @@ bool rides_main(const char *name, ImVec2 rel, ImVec2 *abs);
 float toolbar_height();
 float statusbar_height();
 void menubar_indicators();
+bool indicators_in_toolbar();      /* macOS menus: no dark bar     */
 void draw_toolbar();
 void draw_statusbar();
 void update_devices();
