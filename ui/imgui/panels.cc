@@ -1659,7 +1659,8 @@ static void panel_about()
 
         cute("a machine emulator, in a nicer frame", pink_ink, px::greet);
         kv("version", s.mach.qemu_version);
-        kv("ui", "dear imgui " IMGUI_VERSION ", sdl2, opengl");
+        kv("ui", s.metal ? "dear imgui " IMGUI_VERSION ", sdl2, metal"
+                         : "dear imgui " IMGUI_VERSION ", sdl2, opengl");
         dashed_rule();
         label("fonts");
         {
