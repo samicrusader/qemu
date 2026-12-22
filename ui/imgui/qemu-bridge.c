@@ -1008,7 +1008,9 @@ bool qimgui_post_card_present(void)
     static bool present;
     int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
 
-    if (now - post_card_checked >= 1000) {
+    /* INT64_MIN means "look now": now - INT64_MIN wraps (QEMU builds with
+     * -fwrapv) to a negative number, which never reached the second */
+    if (post_card_checked == INT64_MIN || now - post_card_checked >= 1000) {
         present = post_card_lookup();
         post_card_checked = now;
     }
