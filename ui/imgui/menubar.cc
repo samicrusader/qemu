@@ -329,9 +329,22 @@ static void on_activate(void *, int action)
     }
 }
 
+/* the application menu's own two, for the panels the help and tools
+ * menus open; read by the next frame, on this same (main) thread */
+static void on_about(void *)
+{
+    open_about_panel();
+}
+
+static void on_settings(void *)
+{
+    open_settings_panel();
+}
+
 static void install()
 {
-    static const QImguiMacMenuOps ops = { on_populate, on_activate };
+    static const QImguiMacMenuOps ops = { on_populate, on_activate,
+                                          on_about, on_settings };
     std::vector<std::string> titles;
     std::vector<const char *> ptrs;
     int help = -1;

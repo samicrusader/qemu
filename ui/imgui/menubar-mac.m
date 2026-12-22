@@ -10,6 +10,10 @@
  * has its own hotkeys, and AppKit eating the key of a ctrl+alt chord
  * would leave it a bare ctrl+alt, which lets the mouse go.
  *
+ * The application menu's About and Settings... open the frontend's own
+ * panels while ours are in (SDL's would show the system's About panel for
+ * a bare executable, a folder icon, and nothing at all).
+ *
  * SDL's Window menu is titled "window" while ours are in, to match, and
  * goes just before help, where a Mac app has it; it is still the
  * application's Windows menu, so macOS fills it in as before.
@@ -38,8 +42,14 @@
     NSMenuItem *window_item;    /* SDL's Window menu, retitled         */
     NSString *window_title;     /* what it was                         */
     NSInteger window_at;        /* and where                           */
+    NSMenuItem *about_item;     /* SDL's application menu items, and  */
+    NSMenuItem *settings_item;  /* what they did before                */
+    id about_target, settings_target;
+    SEL about_action, settings_action;
 }
 - (void)picked:(NSMenuItem *)item;
+- (void)appAbout:(id)sender;
+- (void)appSettings:(id)sender;
 @end
 
 static QImguiMenuBridge *g_bridge;
@@ -48,6 +58,8 @@ static QImguiMenuBridge *g_bridge;
 
 - (void)dealloc
 {
+    [about_item release];
+    [settings_item release];
     [tops release];
     [sdl_view release];
     [window_item release];
@@ -79,6 +91,20 @@ static QImguiMenuBridge *g_bridge;
 - (void)picked:(NSMenuItem *)item
 {
     ops.activate(opaque, (int)item.tag);
+}
+
+- (void)appAbout:(id)sender
+{
+    if (ops.about) {
+        ops.about(opaque);
+    }
+}
+
+- (void)appSettings:(id)sender
+{
+    if (ops.settings) {
+        ops.settings(opaque);
+    }
 }
 
 @end
@@ -183,6 +209,28 @@ bool qimgui_mac_menubar_install(const char *const *titles, int n,
             [main insertItem:win
                      atIndex:[main indexOfItem:g_bridge->tops[help_index]]];
         }
+
+        /* the application menu: About, and Settings... (SDL's has no
+         * action, so it is greyed out; ⌘, is the Mac's own for it) */
+        NSMenu *app = main.numberOfItems ? [main itemAtIndex:0].submenu : nil;
+        for (NSMenuItem *it in app.itemArray) {
+            if (!g_bridge->about_item &&
+                it.action == @selector(orderFrontStandardAboutPanel:)) {
+                g_bridge->about_item = [it retain];
+                g_bridge->about_target = it.target;
+                g_bridge->about_action = it.action;
+                it.target = g_bridge;
+                it.action = @selector(appAbout:);
+            } else if (!g_bridge->settings_item &&
+                       [it.keyEquivalent isEqualToString:@","]) {
+                g_bridge->settings_item = [it retain];
+                g_bridge->settings_target = it.target;
+                g_bridge->settings_action = it.action;
+                it.target = g_bridge;
+                it.action = @selector(appSettings:);
+                it.enabled = YES;
+            }
+        }
     }
     return true;
 }
@@ -222,6 +270,14 @@ void qimgui_mac_menubar_remove(void)
         }
         if (win && g_bridge->window_title) {
             retitle(win, g_bridge->window_title);
+        }
+        if (g_bridge->about_item) {
+            g_bridge->about_item.target = g_bridge->about_target;
+            g_bridge->about_item.action = g_bridge->about_action;
+        }
+        if (g_bridge->settings_item) {
+            g_bridge->settings_item.target = g_bridge->settings_target;
+            g_bridge->settings_item.action = g_bridge->settings_action;
         }
         [g_bridge release];
         g_bridge = nil;
