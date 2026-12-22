@@ -596,6 +596,26 @@ static BlockBackend *info_blk(BlockInfo *info)
     return NULL;
 }
 
+/*
+ * The file to name for a drive: its top node's filename, unless QEMU can
+ * only write that as json:{...} (a -blockdev chain with its backing files
+ * given by hand has no plain filename, and cutting it at the last '/' left
+ * the tail of the JSON), then the first node down its file links that has
+ * a plain one: the image itself.
+ */
+static char *shown_file(BlockBackend *blk, const char *fallback)
+{
+    BlockDriverState *bs = blk ? blk_bs(blk) : NULL;
+
+    while (bs && g_str_has_prefix(bs->filename, "json:") && bs->file) {
+        bs = bs->file->bs;
+    }
+    if (bs && bs->filename[0] && !g_str_has_prefix(bs->filename, "json:")) {
+        return g_strdup(bs->filename);
+    }
+    return g_strdup(fallback);
+}
+
 static DeviceState *info_owner(BlockInfo *info)
 {
     return drive_owner(info_blk(info));
@@ -650,9 +670,9 @@ char *qimgui_nvram_files(void)
         if (!is_nvram(dev, info_blk(info)) || !info->inserted) {
             continue;
         }
+        g_autofree char *file = shown_file(info_blk(info), info->inserted->file);
         g_string_append_printf(out, "%s%s: %s", out->len ? "\n" : "",
-                               object_get_typename(OBJECT(dev)),
-                               info->inserted->file);
+                               object_get_typename(OBJECT(dev)), file);
     }
     qapi_free_BlockInfoList(head);
     return out->len ? g_string_free(out, FALSE) : (g_string_free(out, TRUE), NULL);
@@ -708,7 +728,7 @@ int qimgui_media_list(QImguiMedia **out)
         }
         m.inserted = info->inserted != NULL;
         if (info->inserted) {
-            m.file = g_strdup(info->inserted->file);
+            m.file = shown_file(info_blk(info), info->inserted->file);
             m.read_only = info->inserted->ro;
         }
         m.locked = info->locked;
@@ -810,7 +830,7 @@ static void add_block_devices(GArray *arr)
         name_drive(&d.label, dev);
         d.present = d.kind == QIMGUI_DEV_DISK || info->inserted != NULL;
         if (info->inserted) {
-            d.file = g_strdup(info->inserted->file);
+            d.file = shown_file(blk, info->inserted->file);
             d.read_only = info->inserted->ro;
         }
         d.locked = info->locked;
@@ -1430,15 +1450,20 @@ static int collect_plugged(DeviceState *dev, void *opaque)
     }
     p.path = path;
     p.model = g_strdup(t);
+    blk = blk_by_dev(dev);
     if (dev->id) {
         p.label = g_strdup(dev->id);
+    } else if (blk && blk_name(blk)[0]) {
+        p.label = g_strdup(blk_name(blk));          /* -drive id=      */
+    } else if (blk && blk_bs(blk) && bdrv_get_node_name(blk_bs(blk))[0]) {
+        /* -blockdev node-name=: the name given for it, not device[2] */
+        p.label = g_strdup(bdrv_get_node_name(blk_bs(blk)));
     } else {
         const char *slash = strrchr(path, '/');
         p.label = g_strdup(slash ? slash + 1 : path);
     }
-    blk = blk_by_dev(dev);
     if (blk && blk_bs(blk)) {
-        p.file = g_strdup(blk_bs(blk)->filename);
+        p.file = shown_file(blk, blk_bs(blk)->filename);
     }
     g_array_append_val(arr, p);
     return 0;
