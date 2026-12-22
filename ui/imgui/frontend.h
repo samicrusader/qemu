@@ -219,6 +219,9 @@ void mtip(const char *text);        /* for the item just made      */
 void native_menus_frame();          /* once a frame, with the BQL  */
 bool native_menus_on();
 void draw_panels();
+/* open the about panel / the settings panel (macOS application menu) */
+void open_about_panel();
+void open_settings_panel();
 void open_file_picker(const char *device, const char *id, const char *label,
                       const char *model);
 std::string basename_of(const std::string &path);

@@ -2016,10 +2016,19 @@ extern "C" void qimgui_ui_run(void)
             qimgui_draw_frame();
             Uint64 ms = s.minimized ? 100 : (Uint64)g_frame_ms;
             next = next + ms > now ? next + ms : now + ms;
-            continue;
+            now = SDL_GetTicks64();
         }
+        /*
+         * Events every time round, without waiting when the next frame is
+         * already due. A frame can take its whole slot: with Metal the
+         * present waits for the display (16.7 ms at 60 Hz, more than the
+         * 16 ms slot), so the next frame was always due, the loop only
+         * drew, and the window server's events went unread: macOS put up
+         * the beach ball over a window that was drawing fine.
+         */
         SDL_Event ev;
-        if (SDL_WaitEventTimeout(&ev, (int)(next - now))) {
+        if (next > now ? SDL_WaitEventTimeout(&ev, (int)(next - now))
+                       : SDL_PollEvent(&ev)) {
             std::vector<SDL_Event> evs { ev };
             while (SDL_PollEvent(&ev)) {
                 evs.push_back(ev);

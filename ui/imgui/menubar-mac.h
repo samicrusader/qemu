@@ -28,6 +28,10 @@ typedef struct QImguiMacMenuOps {
     void (*populate)(void *opaque, int top, void *menu);
     /* an item with an action was picked, after the menu has closed */
     void (*activate)(void *opaque, int action);
+    /* the application menu's About and Settings... (SDL's, which would
+     * show the system's About panel and nothing at all) */
+    void (*about)(void *opaque);
+    void (*settings)(void *opaque);
 } QImguiMacMenuOps;
 
 /*

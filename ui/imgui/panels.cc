@@ -2417,6 +2417,16 @@ static void quit_confirm()
     ImGui::PopStyleColor();
 }
 
+void open_about_panel()
+{
+    g_about_open = true;
+}
+
+void open_settings_panel()
+{
+    st().set.p_settings = true;
+}
+
 void draw_panels()
 {
     State &s = st();
