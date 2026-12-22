@@ -27,8 +27,8 @@ static id<MTLCommandQueue> g_queue;
 static SDL_MetalView g_view;
 static CAMetalLayer *g_layer;
 static MTLRenderPassDescriptor *g_pass;
-static id<CAMetalDrawable> g_drawable;  /* this frame's, or nil       */
-static id<MTLTexture> g_offscreen;      /* NewFrame's target without one */
+static id<MTLTexture> g_offscreen;      /* the pass's target between frames */
+static bool g_draw_main;                /* this frame draws the main window */
 
 bool qimgui_metal_wanted(void)
 {
@@ -65,10 +65,9 @@ bool qimgui_metal_create(SDL_Window *win)
         g_layer.device = g_device;
         g_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         g_layer.framebufferOnly = YES;
-        /* the UI paces its own frames, as with a GL swap interval of 0 */
-        if (@available(macOS 10.13, *)) {
-            g_layer.displaySyncEnabled = NO;
-        }
+        /* display sync stays on (the default): in a window the compositor
+         * hands drawables back at the display's pace, and with it off they
+         * came back so late that -nextDrawable waited most of each frame */
         g_queue = [g_device newCommandQueue];
 
         g_pass = [MTLRenderPassDescriptor new];
@@ -98,28 +97,17 @@ bool qimgui_metal_imgui_init(void)
 
 void qimgui_metal_new_frame(bool draw_main)
 {
+    /*
+     * No drawable yet: this runs with the BQL held, while the interface is
+     * built, and -nextDrawable can wait (for the compositor, or a second
+     * for a window out of sight); waiting here stopped QEMU and every menu
+     * with it. ImGui's backend only reads the target's pixel format now:
+     * the offscreen texture has the drawable's. The drawable is taken in
+     * qimgui_metal_render, after the BQL is let go.
+     */
+    g_draw_main = draw_main;
     @autoreleasepool {
-        g_drawable = nil;
-        /* -nextDrawable waits a second for a window that is out of sight
-         * (behind others, on another Space); as ImGui's Metal backend
-         * does for the other windows, skip those */
-        if (draw_main && g_nswin &&
-            !(g_nswin.occlusionState & NSWindowOcclusionStateVisible) &&
-            g_nswin.visible) {
-            draw_main = false;
-        }
-        if (draw_main) {
-            int w = 0, h = 0;
-
-            SDL_Metal_GetDrawableSize(g_win, &w, &h);
-            if (w > 0 && h > 0) {
-                g_layer.drawableSize = CGSizeMake(w, h);
-                g_drawable = [g_layer nextDrawable];
-            }
-        }
-        /* the backend only reads the target's pixel format here */
-        g_pass.colorAttachments[0].texture =
-            g_drawable ? g_drawable.texture : g_offscreen;
+        g_pass.colorAttachments[0].texture = g_offscreen;
         ImGui_ImplMetal_NewFrame(g_pass);
     }
 }
@@ -127,18 +115,39 @@ void qimgui_metal_new_frame(bool draw_main)
 void qimgui_metal_render(ImDrawData *draw_data)
 {
     @autoreleasepool {
-        if (!g_drawable) {
+        int w = 0, h = 0;
+
+        /* a window out of sight (behind others, on another Space) is not
+         * drawn: -nextDrawable would wait a second for it, as ImGui's Metal
+         * backend notes for the other windows */
+        if (!g_draw_main || (g_nswin && g_nswin.visible &&
+                             !(g_nswin.occlusionState & NSWindowOcclusionStateVisible))) {
             return;
         }
+        SDL_Metal_GetDrawableSize(g_win, &w, &h);
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+        /* only on a change: setting it can throw away the layer's drawables */
+        if (g_layer.drawableSize.width != w || g_layer.drawableSize.height != h) {
+            g_layer.drawableSize = CGSizeMake(w, h);
+        }
+        id<CAMetalDrawable> drawable = [g_layer nextDrawable];
+        if (!drawable) {
+            return;
+        }
+        g_pass.colorAttachments[0].texture = drawable.texture;
         id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
         id<MTLRenderCommandEncoder> enc =
             [cmd renderCommandEncoderWithDescriptor:g_pass];
 
         ImGui_ImplMetal_RenderDrawData(draw_data, cmd, enc);
         [enc endEncoding];
-        [cmd presentDrawable:g_drawable];
+        [cmd presentDrawable:drawable];
         [cmd commit];
-        g_drawable = nil;
+        /* let go of the drawable's texture now, not when the next frame
+         * replaces it: a held drawable is one the layer can't hand out */
+        g_pass.colorAttachments[0].texture = g_offscreen;
     }
 }
 
