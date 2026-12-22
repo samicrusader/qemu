@@ -1659,7 +1659,8 @@ static void panel_about()
 
         cute("a machine emulator, in a nicer frame", pink_ink, px::greet);
         kv("version", s.mach.qemu_version);
-        kv("ui", "dear imgui " IMGUI_VERSION ", sdl2, opengl");
+        kv("ui", s.metal ? "dear imgui " IMGUI_VERSION ", sdl2, metal"
+                         : "dear imgui " IMGUI_VERSION ", sdl2, opengl");
         dashed_rule();
         label("fonts");
         {
@@ -2415,6 +2416,16 @@ static void quit_confirm()
     }
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
+}
+
+void open_about_panel()
+{
+    g_about_open = true;
+}
+
+void open_settings_panel()
+{
+    st().set.p_settings = true;
 }
 
 void draw_panels()
