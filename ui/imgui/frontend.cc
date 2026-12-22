@@ -825,6 +825,19 @@ static void wheel(int con, int b)
 static void hide_tool_windows(bool hide);
 static void raise_tool_windows();
 
+/* Metal (macOS 14+): frames come from the display's refresh (see
+ * render-metal.h); g_pace_ev is the SDL event that wakes the loop for one */
+static bool g_paced;
+static Uint32 g_pace_ev = (Uint32)-1;
+#ifdef QIMGUI_METAL
+static void pace_wake(void)
+{
+    SDL_Event e = {};
+    e.type = g_pace_ev;
+    SDL_PushEvent(&e);
+}
+#endif
+
 static void handle_event(const SDL_Event &ev)
 {
     State &s = g_state;
@@ -1066,7 +1079,8 @@ static void size_window(int w, int h)
     SDL_Rect r;
     int ww = w, wh = h;
     if (s.chrome) {
-        wh += (int)(menubar_height() + statusbar_height() +
+        wh += (int)((indicators_in_toolbar() ? 0 : menubar_height()) +
+                    statusbar_height() +
                     (s.set.toolbar ? toolbar_height() : 0));
     }
     if (SDL_GetDisplayUsableBounds(std::max(0, SDL_GetWindowDisplayIndex(s.win)),
@@ -1734,7 +1748,7 @@ extern "C" bool qimgui_ui_init(const QImguiOptions *o)
                                 );
     };
 #ifdef QIMGUI_METAL
-    /* macOS: Metal when there is a device (QEMU_IMGUI_RENDERER=gl: GL) */
+    /* macOS: Metal on 14+ with a device (QEMU_IMGUI_RENDERER=gl, or older: GL) */
     if (qimgui_metal_wanted()) {
         s.win = make_window(SDL_WINDOW_METAL);
         s.metal = s.win && qimgui_metal_create(s.win);
@@ -1819,6 +1833,12 @@ extern "C" bool qimgui_ui_init(const QImguiOptions *o)
 #ifdef __APPLE__
     /* everything a frame needs is up now */
     qimgui_mac_keep_drawing(::qimgui_draw_frame);
+#ifdef QIMGUI_METAL
+    if (s.metal) {
+        g_pace_ev = SDL_RegisterEvents(1);
+        g_paced = g_pace_ev != (Uint32)-1 && qimgui_metal_pace(pace_wake);
+    }
+#endif
     {
         ImGuiPlatformIO &pio = ImGui::GetPlatformIO();
         g_destroy_window = pio.Platform_DestroyWindow;
@@ -1942,7 +1962,9 @@ void qimgui_draw_frame()
     native_menus_frame();
     s.hover = Target();
     if (s.chrome && !s.fullscreen) {
-        draw_menubar();
+        if (!indicators_in_toolbar()) {
+            draw_menubar();
+        }
         if (s.set.toolbar) {
             draw_toolbar();
         }
@@ -2012,23 +2034,44 @@ extern "C" void qimgui_ui_run(void)
 
     for (;;) {
         Uint64 now = SDL_GetTicks64();
-        if (now >= next) {
+        /* paced: a frame per refresh, or every 50 ms if the display link
+         * goes quiet (it can stop for a window out of sight) */
+        bool tick = false;
+#ifdef QIMGUI_METAL
+        tick = g_paced && qimgui_metal_tick() && !s.minimized;
+#endif
+        if (tick || now >= next) {
             qimgui_draw_frame();
-            Uint64 ms = s.minimized ? 100 : (Uint64)g_frame_ms;
-            next = next + ms > now ? next + ms : now + ms;
-            continue;
+            Uint64 ms = s.minimized ? 100 : g_paced ? 50 : (Uint64)g_frame_ms;
+            /* paced, the 50 ms counts from this frame: from the last
+             * deadline it would run ahead a refresh at a time */
+            next = !g_paced && next + ms > now ? next + ms : now + ms;
+            now = SDL_GetTicks64();
         }
+        /*
+         * Events every time round, without waiting when the next frame is
+         * already due. A frame can take its whole slot: with Metal the
+         * present waits for the display (16.7 ms at 60 Hz, more than the
+         * 16 ms slot), so the next frame was always due, the loop only
+         * drew, and the window server's events went unread: macOS put up
+         * the beach ball over a window that was drawing fine.
+         */
         SDL_Event ev;
-        if (SDL_WaitEventTimeout(&ev, (int)(next - now))) {
-            std::vector<SDL_Event> evs { ev };
-            while (SDL_PollEvent(&ev)) {
-                evs.push_back(ev);
+        if (next > now ? SDL_WaitEventTimeout(&ev, (int)(next - now))
+                       : SDL_PollEvent(&ev)) {
+            std::vector<SDL_Event> evs;
+            do {
+                if (ev.type != g_pace_ev) {     /* only wakes the loop */
+                    evs.push_back(ev);
+                }
+            } while (SDL_PollEvent(&ev));
+            if (!evs.empty()) {
+                qimgui_lock();
+                for (const SDL_Event &e : evs) {
+                    handle_event(e);
+                }
+                qimgui_unlock();
             }
-            qimgui_lock();
-            for (const SDL_Event &e : evs) {
-                handle_event(e);
-            }
-            qimgui_unlock();
         }
     }
 }

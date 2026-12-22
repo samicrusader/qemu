@@ -9,6 +9,7 @@
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/QuartzCore.h>         /* CADisplayLink */
 
 #include <SDL.h>
 #include <SDL_metal.h>
@@ -30,6 +31,27 @@ static MTLRenderPassDescriptor *g_pass;
 static id<MTLTexture> g_offscreen;      /* the pass's target between frames */
 static bool g_draw_main;                /* this frame draws the main window */
 
+/* the display link (see render-metal.h): on the main run loop, default mode */
+static void (*g_wake)(void);
+static bool g_tick;
+
+API_AVAILABLE(macos(14.0))
+@interface QImguiPacer : NSObject
+- (void)refreshed:(CADisplayLink *)link;
+@end
+
+@implementation QImguiPacer
+- (void)refreshed:(CADisplayLink *)link
+{
+    if (!g_tick) {
+        g_tick = true;
+        g_wake();
+    }
+}
+@end
+
+static id g_pacer, g_link;
+
 bool qimgui_metal_wanted(void)
 {
     const char *r = getenv("QEMU_IMGUI_RENDERER");
@@ -37,9 +59,14 @@ bool qimgui_metal_wanted(void)
     if (r && !strcmp(r, "gl")) {
         return false;
     }
-    @autoreleasepool {
-        return MTLCreateSystemDefaultDevice() != nil;
+    /* Metal is paced by a view's display link (qimgui_metal_pace), which is
+     * macOS 14's; anything older draws with OpenGL instead */
+    if (@available(macOS 14.0, *)) {
+        @autoreleasepool {
+            return MTLCreateSystemDefaultDevice() != nil;
+        }
     }
+    return false;
 }
 
 bool qimgui_metal_create(SDL_Window *win)
@@ -90,9 +117,34 @@ const char *qimgui_metal_device_name(void)
     return g_device ? g_device.name.UTF8String : "";
 }
 
+/*
+ * A panel or console in its own window: ImGui's Metal backend sizes the
+ * drawable of a window that changes size by viewport->DpiScale, which the
+ * SDL2 backend leaves at 1 on Apple (it scales by FramebufferScale there).
+ * A window that resized after its first frame (the about panel, sizing
+ * itself to its contents) so got a drawable at half its backing size, drew
+ * at the full one into it, and showed its top-left quarter, magnified.
+ */
+static void set_window_size(ImGuiViewport *vp, ImVec2 size)
+{
+    void *h = vp->PlatformHandleRaw ? vp->PlatformHandleRaw : vp->PlatformHandle;
+    NSWindow *win = (__bridge NSWindow *)h;
+    CALayer *layer = win.contentView.layer;
+
+    if ([layer isKindOfClass:[CAMetalLayer class]]) {
+        CGFloat scale = win.backingScaleFactor;
+        ((CAMetalLayer *)layer).drawableSize =
+            CGSizeMake(size.x * scale, size.y * scale);
+    }
+}
+
 bool qimgui_metal_imgui_init(void)
 {
-    return ImGui_ImplMetal_Init(g_device);
+    if (!ImGui_ImplMetal_Init(g_device)) {
+        return false;
+    }
+    ImGui::GetPlatformIO().Renderer_SetWindowSize = set_window_size;
+    return true;
 }
 
 void qimgui_metal_new_frame(bool draw_main)
@@ -149,6 +201,42 @@ void qimgui_metal_render(ImDrawData *draw_data)
          * replaces it: a held drawable is one the layer can't hand out */
         g_pass.colorAttachments[0].texture = g_offscreen;
     }
+}
+
+bool qimgui_metal_pace(void (*wake)(void))
+{
+    const char *e = getenv("QEMU_IMGUI_PACE");
+
+    if (!wake || !g_view || (e && !strcmp(e, "0"))) {
+        return false;
+    }
+    /* always true here (qimgui_metal_wanted), but the compiler wants it */
+    if (@available(macOS 14.0, *)) {
+        @autoreleasepool {
+            NSView *view = (__bridge NSView *)g_view;
+            QImguiPacer *pacer = [QImguiPacer new];
+            /* a view's link follows its window from display to display */
+            CADisplayLink *link = [view displayLinkWithTarget:pacer
+                                                     selector:@selector(refreshed:)];
+            if (!link) {
+                return false;
+            }
+            g_wake = wake;
+            [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSDefaultRunLoopMode];
+            g_pacer = pacer;
+            g_link = link;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool qimgui_metal_tick(void)
+{
+    bool t = g_tick;
+
+    g_tick = false;
+    return t;
 }
 
 uintptr_t qimgui_metal_texture(uintptr_t old, int w, int h, bool bgra,
