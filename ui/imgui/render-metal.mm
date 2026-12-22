@@ -90,9 +90,34 @@ const char *qimgui_metal_device_name(void)
     return g_device ? g_device.name.UTF8String : "";
 }
 
+/*
+ * A panel or console in its own window: ImGui's Metal backend sizes the
+ * drawable of a window that changes size by viewport->DpiScale, which the
+ * SDL2 backend leaves at 1 on Apple (it scales by FramebufferScale there).
+ * A window that resized after its first frame (the about panel, sizing
+ * itself to its contents) so got a drawable at half its backing size, drew
+ * at the full one into it, and showed its top-left quarter, magnified.
+ */
+static void set_window_size(ImGuiViewport *vp, ImVec2 size)
+{
+    void *h = vp->PlatformHandleRaw ? vp->PlatformHandleRaw : vp->PlatformHandle;
+    NSWindow *win = (__bridge NSWindow *)h;
+    CALayer *layer = win.contentView.layer;
+
+    if ([layer isKindOfClass:[CAMetalLayer class]]) {
+        CGFloat scale = win.backingScaleFactor;
+        ((CAMetalLayer *)layer).drawableSize =
+            CGSizeMake(size.x * scale, size.y * scale);
+    }
+}
+
 bool qimgui_metal_imgui_init(void)
 {
-    return ImGui_ImplMetal_Init(g_device);
+    if (!ImGui_ImplMetal_Init(g_device)) {
+        return false;
+    }
+    ImGui::GetPlatformIO().Renderer_SetWindowSize = set_window_size;
+    return true;
 }
 
 void qimgui_metal_new_frame(bool draw_main)
