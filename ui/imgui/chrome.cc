@@ -160,6 +160,9 @@ static void tool_gap()
     ImGui::SameLine();
 }
 
+static float indicators_width();
+static void draw_indicators(float right, float cy, float top, float bottom);
+
 void draw_toolbar()
 {
     State &s = st();
@@ -173,6 +176,19 @@ void draw_toolbar()
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     if (ImGui::BeginViewportSideBar("##toolbar", vp, ImGuiDir_Up,
                                     toolbar_height(), bar_flags)) {
+        bool inds = indicators_in_toolbar();
+        float rule = std::round(S(2)), ind_pad = std::round(S(14));
+        if (inds) {
+            /* under the buttons: the dark block, then the lavender over it
+             * with its top-right corner rounded into the dark */
+            ImDrawList *bl = ImGui::GetWindowDrawList();
+            ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
+            float r = std::round(S(10));
+            float x0 = std::round(wp.x + ws.x - indicators_width() - ind_pad * 2);
+            bl->AddRectFilled(ImVec2(x0 - r, wp.y), ImVec2(wp.x + ws.x, wp.y + ws.y), chr);
+            bl->AddRectFilled(ImVec2(wp.x, wp.y), ImVec2(x0, wp.y + ws.y - rule), lav,
+                              r, ImDrawFlags_RoundCornersTopRight);
+        }
         if (tool_button("##power", IC_POWER, "power button", pink_ink)) {
             qimgui_vm_powerdown();
         }
@@ -216,6 +232,10 @@ void draw_toolbar()
         ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
         float t = std::round(S(2));
         dl->AddRectFilled(ImVec2(wp.x, wp.y + ws.y - t), ImVec2(wp.x + ws.x, wp.y + ws.y), chr);
+        if (inds) {
+            draw_indicators(wp.x + ws.x - ind_pad, wp.y + (ws.y - rule) * 0.5f,
+                            wp.y, wp.y + ws.y);
+        }
     }
     ImGui::End();
     ImGui::PopStyleVar(4);
@@ -873,13 +893,31 @@ static void post_history_tip(bool have_code, uint8_t code)
 /* ------------------------------------------------------------------ */
 /* The menu bar's indicators                                          */
 
-void menubar_indicators()
+/*
+ * power, disk and (with a POST card) post, right-aligned to `right` and
+ * centred on cy; top..bottom is the band their tooltips answer to.  The
+ * width of the whole group comes back from indicators_width().
+ */
+static float indicators_width()
+{
+    float lfs = S(12);
+    float lamp_w = std::round(S(10));
+    float dh = std::round(S(13)), dw = seg7_width(dh), dgap = std::round(S(3));
+    float bpad = std::round(S(5));
+    float box_w = dw * 2 + dgap + bpad * 2;
+    ImVec2 pw = text_size(MONO, lfs, "power"), dk = text_size(MONO, lfs, "disk"),
+           ps = text_size(MONO, lfs, "post");
+
+    return pw.x + S(5) + lamp_w + S(14) + dk.x + S(5) + lamp_w +
+           (qimgui_post_card_present() ? S(14) + ps.x + S(5) + box_w : 0);
+}
+
+static void draw_indicators(float right, float cy, float top, float bottom)
 {
     State &s = st();
     ImDrawList *dl = ImGui::GetWindowDrawList();
-    ImVec2 wp = ImGui::GetWindowPos();
-    float wh = ImGui::GetWindowHeight();
-    float cy = wp.y + wh * 0.5f;
+    ImVec2 wp(0, top);
+    float wh = bottom - top;
     double now = ImGui::GetTime();
     float lfs = S(12);
     float lamp_w = std::round(S(10)), lamp_h = std::round(S(6));
@@ -890,9 +928,7 @@ void menubar_indicators()
            ps = text_size(MONO, lfs, "post");
     /* the POST box only with a POST card in the machine */
     bool card = qimgui_post_card_present();
-    float total = pw.x + S(5) + lamp_w + S(14) + dk.x + S(5) + lamp_w +
-                  (card ? S(14) + ps.x + S(5) + box_w : 0);
-    float x = wp.x + ImGui::GetWindowWidth() - S(14) - total;
+    float x = right - indicators_width();
     const char *state = qimgui_vm_state();
     bool running = qimgui_vm_running();
     bool paused = !running && (!strcmp(state, "paused") || !strcmp(state, "debug") ||
@@ -963,6 +999,25 @@ void menubar_indicators()
             tip_end();
         }
     }
+}
+
+void menubar_indicators()
+{
+    ImVec2 wp = ImGui::GetWindowPos();
+    float wh = ImGui::GetWindowHeight();
+
+    draw_indicators(wp.x + ImGui::GetWindowWidth() - S(14), wp.y + wh * 0.5f,
+                    wp.y, wp.y + wh);
+}
+
+/*
+ * With the menus in the macOS menu bar the dark bar above the buttons held
+ * only the indicators; they go at the end of the button row instead, on a
+ * dark block that the title bar runs down into, and the bar goes.
+ */
+bool indicators_in_toolbar()
+{
+    return native_menus_on() && st().set.toolbar;
 }
 
 } /* namespace qimgui */
